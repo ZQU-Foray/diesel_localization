@@ -363,6 +363,305 @@ std::string pcd_with_one_nan_row() {
            "1.0 0 0\n";
 }
 
+/// 夹具只读这一段：sentry.yaml 是多节点共用文件，`diesel_map_server` 段与本地化无关。
+constexpr const char* kTargetNode = "diesel_localization";
+
+/// 夹具解析失败时抛它：带上行号与原文，gtest 打印 what() 即可定位到 yaml 的哪一行。
+struct ProductionConfigError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+/// 生产参数夹具：测试要读的是 sentry.yaml 里的**生产值**，不是抄进测试的常量。
+/// 抄进测试的常量会随 yaml 漂移，用例测到的是抄件而不是生产口径（decision.md D64）。
+///
+/// 也不引 yaml-cpp / rcl_yaml_param_parser：测试期工具不该给包加依赖（D64）。
+/// 这个读取器**故意窄**：只认本仓 sentry.yaml 的扁平形态，结构一变就报错，读者立刻知道改哪儿。
+/// 路径来自 CMake 注入的 DIESEL_LOCALIZATION_SENTRY_YAML（见 CMakeLists.txt）：
+
+/// sentry.yaml 的权威出处由 CMake 在配置期解析成绝对路径注入（见 CMakeLists.txt）。
+std::string sentry_yaml_path() {
+    return std::string(DIESEL_LOCALIZATION_SENTRY_YAML);
+}
+
+/// 去掉行首空白，用于取缩进。
+///
+/// 只剥空格与制表符：yaml 里制表符不能用于缩进，但真出现了也要能算出 indent，
+/// 让「2 缩进 / 4 缩进」两条判据把它接住，而不是被静默吞掉后当成更浅的一层。
+/// 返回值是去掉行首空白后的剩余部分，调用方不必再判一次。
+/// 让后面的「缩进不对」分支接住它，而不是在这里静默吞掉——
+/// 静默吞掉的后果是行被当成更浅的一层，参数落进错误的段里却不报错。
+/// 注意不能复用下面的 trim()：trim 两头都剥，indent 就永远算成 0，
+/// 「2 缩进子段」「4 缩进参数」这两条判据会因此集体失效，参数被当成分段。
+/// 返回值是**去掉行首空白之后**的剩余部分，而不是被剥掉的那段空白。
+/// 别把它和 `std::isspace` 混用：后者会剥掉 `\v`/`\f`，而 yaml 行内不该出现它们，
+/// 真出现了也该由「缩进不对」分支报错，不该在这里被悄悄抹平。
+std::string ltrim(const std::string& text) {
+    const auto first = text.find_first_not_of(" \t");
+    return first == std::string::npos ? std::string() : text.substr(first);
+}
+
+/// 报错文案：带上行号与原文，读者不必自己回去数行。
+///
+/// 「原文」是**未去空白**的整行——夹具报错的目的是让人直接改 sentry.yaml。
+std::string describe_line(int line_number, const std::string& line) {
+    return "第 " + std::to_string(line_number) + " 行：" + line;
+}
+
+/// 去掉行尾空白，用于比较键名与值；与下面的 3 参 describe_line 配套。
+/// 键与值各自 trim，冒号两侧的空白不承载语义。
+/// 行尾空白同样不承载语义，统一收敛后再比较。
+/// 行尾空白不承载语义，但会让 `== "ros__parameters:"` 失配。
+std::string trim(const std::string& text) {
+    const auto left = text.find_first_not_of(" \t");
+    if (left == std::string::npos) {
+        return std::string();
+    }
+    const auto last = text.find_last_not_of(" \t");
+    return text.substr(left, last - left + 1);
+}
+
+/// 带解释的报错文案：`第 N 行：原文（解释）`，解释放括号里。
+/// 解释里写明「本读取器只认什么」，读者不必去翻夹具源码就知道该怎么改。
+/// 例如「参数段里出现 4 以外缩进」：读到就该去看那一行是不是被多加了一层。
+std::string describe_line(int line_number, const std::string& detail, const std::string& line) {
+    return "第 " + std::to_string(line_number) + " 行：" + line + "（" + detail + "）";
+}
+
+/// 解析 `ros__parameters` 段：返回「参数名 → 值原文」，失败抛 ProductionConfigError。
+
+std::map<std::string, std::string> parse_ros_parameters_section(const std::string& yaml) {
+    // values 保留插入顺序无关，读取器只按名字取值；重复键在下面单独报错，
+    // 因此这里用 map 的 emplace 返回值判断「是不是第一次见到这个键」。
+    std::map<std::string, std::string> values;
+    // node 记下顶层节点名，报错文案里要用它区分「没有节点段」与「节点段下没有
+    // ros__parameters」两种情形——两者的修法完全不同。
+    std::string node;
+    bool saw_node = false;
+    bool saw_subsection = false;
+    bool in_section = false;
+    bool in_target = false;
+    int line_number = 0;
+    std::istringstream stream(yaml);
+    std::string line;
+    while (std::getline(stream, line)) {
+        ++line_number;
+        const std::string content = trim(line);
+        // 空行与整行注释不参与结构判断：sentry.yaml 里成段的说明文字就靠这一条跳过去。
+        // 只认行首 `#`；行尾注释不剥——sentry.yaml 里键值的行尾不许带注释，
+        // 带了会被下面的「值不是平铺标量」或 stod 的「带多余字符」接住。
+        if (content.empty() || content[0] == '#') {
+            continue;
+        }
+        const std::string stripped = ltrim(line);
+        const std::size_t indent = line.size() - stripped.size();
+        // 顶层节点段：`diesel_localization:`。节点名在这里记下，后面报错要用到它——
+        // 「没有找到节点段」与「节点段下没有 ros__parameters」是两件不同的事。
+        if (indent == 0U) {
+            const auto colon = content.find(':');
+            if (colon == std::string::npos) {
+                throw ProductionConfigError(describe_line(line_number, line));
+            }
+            const std::string name = trim(content.substr(0, colon));
+            // 只读 `kTargetNode` 那一段：sentry.yaml 是多节点共用的一个文件，
+            // `diesel_map_server` 段与本地化无关，混进来会把两套参数当成一份。
+            if (name != kTargetNode) {
+                in_target = false;
+                in_section = false;
+                saw_subsection = false;
+                continue;
+            }
+            in_target = true;
+            if (!content.substr(colon + 1).empty() && trim(content.substr(colon + 1)) != "") {
+                throw ProductionConfigError(describe_line(line_number, line));
+            }
+            node = name;
+            saw_node = true;
+            continue;
+        }
+        // 非目标节点段整段跳过：`diesel_map_server` 段里的参数与本地化无关。
+        if (!in_target) {
+            continue;
+        }
+        // 2 缩进子段：本仓只有 ros__parameters 一个。
+        // 出现第二个 2 缩进子段说明有人加了新的段，夹具不知道该不该读，直接报错。
+        if (indent == 2U) {
+            if (saw_subsection) {
+                throw ProductionConfigError(
+                    describe_line(line_number, " 段下出现非 ros__parameters 的 2 缩进子段", line));
+            }
+            const std::string key = trim(content);
+            if (key != "ros__parameters:") {
+                throw ProductionConfigError(
+                    describe_line(line_number, " 段下出现非 ros__parameters 的 2 缩进子段", line));
+            }
+            saw_subsection = true;
+            in_section = true;
+            continue;
+        }
+        // 4 缩进才是参数；其它缩进一律拒绝，免得嵌套结构被误读成扁平键值。
+        // 典型陷阱：某个标定参数后来改成了三元组或列表，节点侧照样能读，
+        // 夹具却会把它当成「缩进不对」——这正是要的：分叉必须在这里暴露。
+        if (!in_section) {
+            continue;
+        }
+        if (indent != 4U) {
+            throw ProductionConfigError(describe_line(
+                line_number, "参数段里出现 4 以外缩进（嵌套结构），本读取器只认扁平键值", line));
+        }
+        const auto colon = content.find(':');
+        if (colon == std::string::npos) {
+            throw ProductionConfigError(describe_line(line_number, "不是 key: value 形状", line));
+        }
+        const std::string key = trim(content.substr(0, colon));
+        const std::string value = trim(content.substr(colon + 1));
+        if (key.empty() || key.find(':') != std::string::npos) {
+            throw ProductionConfigError(describe_line(line_number, "参数名不是朴素标量：", line));
+        }
+        // 平铺标量才认：空、null、锚点、流式写法、块标量都说明这份 yaml 结构变了。
+        // 尤其 `null`：一个参数被注释成 null 时，节点会退回代码默认值，
+        // 而夹具若把它读成字符串 "null" 再 stod，就会在别处以「不是浮点数」报错，
+        // 报错位置离真因太远。
+        if (value.empty() || value[0] == '[' || value[0] == '{' || value[0] == '&' ||
+            value[0] == '*' || value[0] == '|' || value[0] == '>' || value == "null" ||
+            value == "~") {
+            throw ProductionConfigError(describe_line(
+                line_number, "」的值不是平铺标量（空/null/锚点/流式/块标量）：", line));
+        }
+        // 同名键出现两次时 yaml 语义是后者覆盖前者——但节点读到的可能是前者
+        // （不同解析器对重复键的处理不一致），夹具不猜，直接报错。
+        if (!values.emplace(key, value).second) {
+            throw ProductionConfigError(
+                describe_line(line_number, "」重复定义（yaml 后者覆盖前者，读取器拒绝猜）", line));
+        }
+    }
+    if (!saw_node) {
+        throw ProductionConfigError(":」下没有 ros__parameters:");
+    }
+    if (!saw_subsection || !in_section) {
+        throw ProductionConfigError("节点段「" + node + ":」下没有 ros__parameters:");
+    }
+    return values;
+}
+
+/// 配准复算口径：一个配准周期内必须攒到足够多帧才轮到下一轮，统计量只能在
+/// 「状态采样结束后再等一个周期」时读准。
+///
+/// 5 Hz 是 README 参数表里 `align_rate_hz` 的默认值，也是 sentry.yaml:18 的生产值，
+/// 两帧=400 ms 是一个周期的严格上界（timer 周期即 1/5 s）。
+constexpr std::chrono::milliseconds kAlignPeriod(400);
+
+/// 配准上限与判据：两个用例都在 8 s 墙钟里数配准次数，样本够不够要能一眼看懂。
+///
+/// 上限怎么来：节点用 wall timer 每 1/`align_rate_hz` s 起一轮，5 Hz 即 200 ms；
+/// 8000 / 200 = 40 就是墙钟内**最多**能起几轮，取整为样本数上限。
+///
+/// 门槛怎么来：实测 38 次配准时，L9 的极差 0.0000 m（阈值 5 mm）、D63 的位移
+/// 15.92 m（阈值 15.5 m），判据的区分度都远大于一次配准的抖动；门槛取实测的 40% 即 15 次——
+/// 低于 15 说明**连八成按时的配准都没有**，那台机器上三条判据都失去了可信度，
+/// 该先确认有没有别的重活在抢 CPU，而不是继续看结论。
+///
+/// 另一条路是「样本不足就延长墙钟续跑」，否决的理由：harness 的 `drive()` 每步
+/// elapsed 从 0 重新起算，续跑时若直接接着用，`publish_odom` 的 x 会跳回 0，
+/// 被测节点的里程计被凭空倒退十几米；要续跑就得手工接上已过时长，等于在测试里
+/// 重算一条里程计轨迹，自引入的噪点比它治的那点抖动更值得怀疑。
+constexpr std::size_t kRegistrationCeiling = 40; // 8000 ms / 200 ms = 40，见上方「上限怎么来」
+
+/// 生产口径的统一入口：所有「用例要知道 yaml 里写了什么」都走这里。
+///
+/// 为什么不缓存：yaml 在进程生命周期内不会变，重读的代价远小于缓存分叉的风险；
+/// 也不做静态初始化——静态对象在 gtest 主函数之前构造，那时构建树可能还不存在。
+/// 也不在夹具里持有 Node 去 declare_parameter：那会把参数服务器拉进测试进程。
+/// 读到的值一律以**字符串**交出，由调用方决定当 double 还是 int 用。
+/// 读 sentry.yaml 原文并解析成「参数名 → 生产值」；失败时把原因写进 error 而不抛给调用方，
+/// 这样 gtest 能把原因完整打印出来（抛异常时 ASSERT_TRUE 只打印 what()，
+/// 而那会丢掉路径上下文，读者要在构建树上自己找是哪个文件）。
+/// 所有失败都经由 error 返回，调用方一次就能拿到完整原因——
+/// 而不是先抛 FileNotFound、再抛 ParseError，让人一路追栈。
+/// error 为 nullptr 时仍然不抛，只是丢弃原因：调用方可能是「只要值」的场景。
+std::map<std::string, std::string> production_config_or_fail(std::string* error) {
+    const std::string path = sentry_yaml_path();
+    std::ifstream file(path);
+    if (!file.is_open()) {
+        if (error != nullptr) {
+            *error = "生产参数夹具：「" + path +
+                     "」打不开。该路径由 CMake "
+                     "在配置期注入（DIESEL_LOCALIZATION_SENTRY_YAML），相对本包源码"
+                     "目录 "
+                     "../diesel_localization_bringup/config/"
+                     "sentry.yaml；文件不存在说明仓布局变了或构建树是"
+                     "旧配置（请重新 colcon build 本包），不是权限问题。";
+        }
+        return {};
+    }
+    std::ostringstream buffer;
+    buffer << file.rdbuf();
+    try {
+        return parse_ros_parameters_section(buffer.str());
+    } catch (const ProductionConfigError& failure) {
+        if (error != nullptr) {
+            *error = "生产参数夹具解析「" + path + "」失败：" + failure.what();
+        }
+        return {};
+    }
+}
+
+bool production_value_or_fail(const std::string& name, std::string* value, std::string* error) {
+    // 每次调用都重读原文：yaml 在进程生命周期内不会变，重读的代价远小于缓存分叉的风险。
+    const std::map<std::string, std::string> values = production_config_or_fail(error);
+    const auto found = values.find(name);
+    if (found == values.end()) {
+        if (error != nullptr && error->empty()) {
+            *error =
+                "节点段「" + sentry_yaml_path() + ".ros__parameters」下没有参数「" + name + "」";
+        }
+        return false;
+    }
+    if (value != nullptr) {
+        *value = found->second;
+    }
+    return true;
+}
+/// YAML 浮点数 → double；带多余字符（如 `0.05 # 注释`）一律拒绝，不猜。截断会把 `0.05x` 读成 0.05。
+/// 拒绝而非截断：截断会把 `0.05x` 读成 0.05，夹具于是读到了不存在的值。
+bool to_double_parameter(const char* name, const std::string& text, double* value,
+                         std::string* error) {
+    std::size_t consumed = 0;
+    try {
+        const double parsed = std::stod(text, &consumed);
+        if (consumed != text.size()) {
+            *error = std::string("参数「") + name + "」的值「" + text + "」带多余字符";
+            return false;
+        }
+        *value = parsed;
+        return true;
+    } catch (const std::exception&) {
+        *error = std::string("参数「") + name + "」的值「" + text + "」不是浮点数";
+        return false;
+    }
+}
+/// YAML 里的整数 → int，同样拒绝多余字符：截断会把 `3x` 读成 3。
+bool to_int_parameter(const char* name, const std::string& text, int* value, std::string* error) {
+    std::size_t consumed = 0;
+    try {
+        const long parsed = std::stol(text, &consumed);
+        if (consumed != text.size()) {
+            if (error != nullptr) {
+                *error = std::string("参数「") + name + "」的值「" + text + "」带多余字符";
+            }
+            return false;
+        }
+        if (value != nullptr) {
+            *value = static_cast<int>(parsed);
+        }
+        return true;
+    } catch (const std::exception&) {
+        if (error != nullptr) {
+            *error = std::string("参数「") + name + "」的值「" + text + "」不是整数";
+        }
+        return false;
+    }
+}
+
 /// L18：地图里夹着坏行时，装载照旧成功、定位照旧进 OK——但「丢了几行」必须有出口。
 /// 父提交的节点对 NaN 行只是 `continue`：点数比声明少、日志里一个字都没有。
 TEST(LocalizationNodeTest, MapWithSkippedRowsStillLocalizes) {
@@ -492,32 +791,50 @@ TEST(LocalizationNodeTest, MapToOdomJitterUnderConstantVelocity) {
     NodeHarness harness(map_overrides(map), 200ms);
 
     std::vector<double> map_to_odom_x;
+    std::size_t cloud_frames = 0;
     harness.drive(std::chrono::milliseconds(8000), 20ms,
-                  [&harness, &map_to_odom_x](std::int64_t elapsed_ms) {
+                  [&harness, &map_to_odom_x, &cloud_frames](std::int64_t elapsed_ms) {
                       // 1 m/s 匀速：odom → base 的 x 直接等于经过的秒数。
                       harness.publish_odom(0.001 * static_cast<double>(elapsed_ms), 0.0);
                       if (elapsed_ms % 100 < 20) {
                           harness.publish_cloud(10);
+                          ++cloud_frames;
                       }
                       geometry_msgs::msg::TransformStamped transform;
                       if (harness.lookup_map_to_odom(&transform)) {
                           map_to_odom_x.push_back(transform.transform.translation.x);
                       }
                   });
+    // 采样结束后再等一个配准周期：周期末那一轮配准仍可能正在跑，此刻读 align_runs
+    // 会把「本次运行真的配了几次」少算一次（复现过：引擎按 38 次通过，样本数按 37 打印）。
+    std::this_thread::sleep_for(kAlignPeriod);
+    const auto registrations = harness.diagnostics().align_runs;
 
     ASSERT_GE(map_to_odom_x.size(), 20U) << "没有采到足够多的 map → odom 样本";
     const auto bounds = std::minmax_element(map_to_odom_x.begin(), map_to_odom_x.end());
     const double spread = *bounds.second - *bounds.first;
-    const auto registrations = harness.diagnostics().align_runs;
-    std::printf("L9 回执: samples=%zu align_runs=%llu map_to_odom x=[%.4f, %.4f] 极差=%.4fm\n",
-                map_to_odom_x.size(), static_cast<unsigned long long>(registrations), *bounds.first,
-                *bounds.second, spread);
-    EXPECT_GE(registrations, 15U) << "配准次数太少，样本不足以下结论";
+    std::printf("L9 回执: samples=%zu align_runs=%llu cloud_frames=%zu map_to_odom x=[%.4f, %.4f] "
+                "极差=%.4fm\n",
+                map_to_odom_x.size(), static_cast<unsigned long long>(registrations), cloud_frames,
+                *bounds.first, *bounds.second, spread);
+    // 失败要能自己解释：实际几次、上限几次、门槛几次、以及该怀疑什么。
+    // 文案按本项目格式（`ColumnLimit` 宽 + 中文按显示宽度对齐）手排，故下方 clang-format
+    // off/on 只护住这一段：它会被 format 按字面宽度重排，而中文占两列。
+    // clang-format off
+    const auto samples = [&registrations, cloud_frames](std::size_t minimum) {
+        return "配准次数少，样本不足以下结论：实测 " + std::to_string(registrations) + " 次；上限 " +
+               std::to_string(kRegistrationCeiling) + " 次（8 s 墙钟 ÷ 200 ms 配准周期），门槛 " +
+               std::to_string(minimum) + " 次（实测 38 次的 40%）。本次发出 " +
+               std::to_string(cloud_frames) + " 帧点云，差值就是没配完的次数：机器太慢或点云节奏变了，" +
+               "不是算法坏——先确认这台机器上有没有别的重活在抢 CPU，再回来看极差。";
+    };
+    // clang-format on
+    EXPECT_GE(registrations, 15U) << samples(15);
     EXPECT_LT(spread, 0.005) << "map → odom 在匀速直行时被配准时刻差拉出了漂移";
 }
 
 /// 走廊地图：沿 x 每 2 m 交替一段侧墙（y=0 的 x-z 面）与一段地面（z=0 的 x-y 面），
-/// 每段横向铺开 ±1 m，总长 30 m。
+/// 每段横向铺开 ±1 m，x 从 0 铺到 60 m。
 ///
 /// 为什么不能用 `TempMapDir()` 的默认地图：那是 3 个共线点，法向覆盖 0%、
 /// 信息矩阵全零，可观性报 6/6 不可观——那不是「走廊退化」，是「没有几何」，
@@ -530,7 +847,12 @@ TEST(LocalizationNodeTest, MapToOdomJitterUnderConstantVelocity) {
 /// （实测 `点面约束=0`）。交替分段让直线在每一段都落在该面的**内部**，
 /// 法向沿 x 交替取 ±y / ±z，于是可观方向凑到 4 个、不可观剩 {沿走廊平移, 绕 x 旋转}。
 /// 沿走廊平移不可观正是 D62 两个缺陷的现场几何。
-/// x 取到 30 m 是为了让 8 m 行程末端、跨度 19.5 m 的点云仍整帧有对应。
+///
+/// 为什么铺 60 m（`xi <= 240` × 0.25 m/点）：用例要在 8 s 行程的前、中、末都送整帧点云，
+/// 跨度 20 m 的一帧在前端不动时可以覆盖 x ≤ 19.5 m，而行程走到末端时最后几帧的 x 已
+/// 接近 16 m、覆盖到 35.5 m；留出这段余量，点云才不会在行程后半段被地图边界截断，
+/// 让「配准失败」冒充「投影拦住了前进」。2 m 交替段长则是让 ±1 m 的横向展开仍在段内，
+/// 直线不落到段边界上。
 inline diesel::localization_map::PointCloud make_corridor_cloud() {
     diesel::localization_map::PointCloud cloud;
     for (int xi = 0; xi <= 240; ++xi) {
@@ -561,70 +883,119 @@ inline std::string make_corridor_pcd() {
 /// D63 用例（被测配置对齐生产）：按 sentry 生产口径**开启**可观性投影后，匀速直行时
 /// 位姿必须真的前进。
 ///
-/// 为什么必须单独立一条：`observability_ratio_threshold` 的代码默认值是 0.0（投影关闭），
-/// 只有 `sentry.yaml` 写 0.05。在本用例之前，全部节点用例都不设它，于是
-/// `observability_enabled` 恒为假、投影分支一次都没执行过——D62 修的两个米级缺陷
-/// 就是在这个盲区里活了 14 天、被「修」过两次。`check_test_config.py`（D63）现在把
-/// 「生产非默认参数必须有具名用例」钉成门禁，本用例是它划掉的第一条债。
+/// 这条用例原本只证明「生产是非默认值」——值是不是被节点按生产口径用上了，它不管。
+/// 审计 L5 指出这正是漏洞：测试里 `kProductionRatioThreshold = 0.05` 是抄件，
+/// `sentry.yaml:40` 改成 0.07、甚至改回 0.0，用例照样绿。D64 因此规定
+/// 「测试值必须与生产值同源」：本用例经 CMake 注入的 `DIESEL_LOCALIZATION_SENTRY_YAML`
+/// 直读 sentry.yaml，并把读到的两个值原样灌给节点，节点与判据用的是同一份口径。
 ///
-/// 判据双向（方法论 G2）：位移同时设下限与上限——下限拦「冻结」（D62 的 P0-0，
-/// 位移≈0），上限拦「发散」（投影把不可观方向的退化解当成修正量灌进来）。
+/// 判据双向（方法论 G2）：位移同时设下限与上限——下限拦「冻结」（D62 的 P0-0），
+/// 上限拦「发散」（投影把不可观方向的退化解当成修正量灌进来）。
 /// 只测「越小越好」的抖动量是不够的：位姿不动时抖动也小。
-///
-/// 桩配准返回 `initial_guess` 原样（`FixedDelayAligner`），即「配准完美」：
-/// 修好后 `registered * guess⁻¹ = I`，投影修正量恒零，位姿逐帧跟着里程计走；
-/// 父提交投影的是 `registered * map_to_base_⁻¹`（含整段里程计传播），
-/// 不可观分量被一并删掉，位姿冻结在起点。
 ///
 /// 关于健康状态：本夹具实测 4/6 方向不可观（`tx ty tz rx`），超过 sentry 的
 /// `max_unobservable_dofs: 3`，所以状态机停在 INITIALIZING、不发 TF。这是**夹具的
-/// 几何性质**，不是被测缺陷：合成点云是一条直线，能提供的约束本来就撑不满 6 个自由度。
-/// 因此本用例读的是状态消息里的 `pose`——`publish_state()` 无条件按
-/// `map_to_odom_ * odom_to_base_` 计算它，与健康状态无关，正是 D62 改动的那个量。
-/// 健康判据本身由 L5 用例（`MinSourcePointsParameterTakesEffect`）覆盖。
+/// 几何性质**，不是被测缺陷。因此本用例读的是状态消息里的 `pose`——`publish_state()`
+/// 无条件按 `map_to_odom_ * odom_to_base_` 计算它，与健康状态无关。
 TEST(LocalizationNodeTest, ProductionObservabilityKeepsPoseAdvancing) {
-    // 2 m/s × 8 s = 16 m。速度不是随手取的：父提交每帧只吃掉前进量的一个固定比例
-    // （实测约 13%），行程越长、被吃掉的绝对量越大，判据才不会因为「某台机器慢、
-    // 配准帧数少」而漏判。1 m/s 时父提交只丢 1.0 m，配准帧数掉到 15 就恰好蒙混过关。
+    // 速度取得偏快有讲究：父提交每帧吃掉的是固定**比例**，行程越长绝对误差越大。
+    // 1 m/s 时父提交只丢 1.0 m，配准帧数掉到 15 就恰好蒙混过关；2 m/s 时丢 2.1 m，
+    // 远低于 0.5 m 的容差，判据才不会被机器快慢左右。2 m/s × 8 s = 16 m。
     constexpr double kSpeedMps = 2.0;
     constexpr double kDurationSec = 8.0;
     constexpr double kTravelM = kSpeedMps * kDurationSec;
+
+    // 采样子步 20 ms、点云每 100 ms 一帧：与生产节点 10 Hz 的点云节奏一致。
     // 0.5 m：留给首帧预热与采样对齐；冻结/被吃掉时父提交丢的是米级。
     constexpr double kAdvanceToleranceM = 0.5;
     constexpr int kCloudPoints = 40;
-    constexpr double kProductionRatioThreshold = 0.05;
+    // 生产值必须从 sentry.yaml 实物读（decision.md D64）：抄进测试的常量会随 yaml 漂移，
+    // 用例测到的就是抄件，而不是节点真正在用的口径。一次读两项，任一失败都带着完整原因报出来。
+    std::string config_error;
+    std::string threshold_text;
+    std::string max_dofs_text;
+    const bool loaded =
+        production_value_or_fail("observability_ratio_threshold", &threshold_text, &config_error) &&
+        production_value_or_fail("max_unobservable_dofs", &max_dofs_text, &config_error);
+    ASSERT_TRUE(loaded) << config_error;
+    // 先落到具体类型：后面的 analyze_observability 与节点参数都吃强类型，
+    // 让解析失败发生在断言处，而不是在更深的调用里以「值不对」的形式出现。
+    double production_ratio_threshold = 0.0;
+    int production_max_unobservable_dofs = 0;
+    ASSERT_TRUE(to_double_parameter("observability_ratio_threshold", threshold_text,
+                                    &production_ratio_threshold, &config_error))
+        << config_error;
+    ASSERT_TRUE(to_int_parameter("max_unobservable_dofs", max_dofs_text,
+                                 &production_max_unobservable_dofs, &config_error))
+        << config_error;
+
+    // 夹具自检：读到的值必须与直接解析 yaml 原文一致，否则夹具缓存/硬编码了，
+    // 生产 yaml 再改本用例也不会跟着变。
+    {
+        std::ifstream file(sentry_yaml_path());
+        ASSERT_TRUE(file.is_open())
+            << "「" << sentry_yaml_path() << "」打不开（CMake 注入路径失效）";
+        std::ostringstream buffer;
+        buffer << file.rdbuf();
+        const auto direct_values = parse_ros_parameters_section(buffer.str());
+        ASSERT_EQ(direct_values.count("observability_ratio_threshold"), 1U);
+        ASSERT_EQ(direct_values.count("max_unobservable_dofs"), 1U);
+        EXPECT_EQ(direct_values.at("observability_ratio_threshold"), threshold_text)
+            << "夹具读到的值与直接解析 yaml 原文不一致（夹具缓存/硬编码？）";
+        EXPECT_EQ(direct_values.at("max_unobservable_dofs"), max_dofs_text)
+            << "夹具读到的值与直接解析 yaml 原文不一致（夹具缓存/硬编码？）";
+    }
+
+    // 生产值若等于代码默认值，本用例会假绿（审计 L5）：阈值默认 0.0 等于关闭投影，
+    // dofs 默认 6 等于「六个方向全不可观也算可观」。这两条把 yaml 退回关闭态挡住。
+    constexpr double kCodeDefaultRatioThreshold = 0.0;
+    constexpr int kCodeDefaultMaxUnobservableDofs = 6;
+    EXPECT_GT(production_ratio_threshold, kCodeDefaultRatioThreshold)
+        << "sentry.yaml 的 observability_ratio_threshold 等于代码默认值，" << sentry_yaml_path()
+        << " 的生产口径已退回「投影关闭」，本用例会假绿";
+    EXPECT_LT(production_max_unobservable_dofs, kCodeDefaultMaxUnobservableDofs)
+        << "sentry.yaml 的 max_unobservable_dofs 等于代码默认值（6 = 全部自由度），"
+        << sentry_yaml_path() << " 的健康判据已退回「关闭」，本用例会假绿";
+
     TempMapDir map(make_corridor_pcd());
     auto overrides = map_overrides(map);
-    // sentry.yaml 的生产值，不是代码默认值（0.0 / 6）。两个都要设：只设阈值而把
-    // dofs 留在 6 等于「六个方向全不可观也算可观」，健康判据仍是关的（审计 L5）。
-    overrides.emplace_back("observability_ratio_threshold", kProductionRatioThreshold);
-    overrides.emplace_back("max_unobservable_dofs", 3);
+    // 把读到的生产值原样灌给节点：被测节点与判据用的是同一份口径。
+    overrides.emplace_back("observability_ratio_threshold", production_ratio_threshold);
+    overrides.emplace_back("max_unobservable_dofs",
+                           static_cast<std::int64_t>(production_max_unobservable_dofs));
     NodeHarness harness(overrides, 200ms);
 
     std::vector<double> map_to_base_x;
-    harness.drive(
-        std::chrono::milliseconds(8000), 20ms, [&harness, &map_to_base_x](std::int64_t elapsed_ms) {
-            harness.publish_odom(0.001 * kSpeedMps * static_cast<double>(elapsed_ms), 0.0);
-            if (elapsed_ms % 100 < 20) {
-                // 40 点跨 19.5 m，横跨约 10 个交替段：两种法向都稳定采到。
-                // 10 点只跨 4.5 m，实测某些时刻整帧落在段边界附近，
-                // 有效法向只剩一种，点面约束掉到 7~8 条。
-                harness.publish_cloud(kCloudPoints);
-            }
-            const auto state = harness.last_state();
-            if (state.stamp_ns != 0) {
-                map_to_base_x.push_back(state.x);
-            }
-        });
+    std::size_t cloud_frames = 0;
+    harness.drive(std::chrono::milliseconds(8000), 20ms,
+                  [&harness, &map_to_base_x, &cloud_frames](std::int64_t elapsed_ms) {
+                      harness.publish_odom(0.001 * kSpeedMps * static_cast<double>(elapsed_ms),
+                                           0.0);
+                      if (elapsed_ms % 100 < 20) {
+                          // 40 点跨 19.5 m，横跨约 10 个交替段：两种法向都稳定采到。
+                          // 10 点只跨 4.5 m，实测某些时刻整帧落在段边界附近，
+                          // 有效法向只剩一种，点面约束掉到 7~8 条。
+                          harness.publish_cloud(kCloudPoints);
+                          ++cloud_frames;
+                      }
+                      const auto state = harness.last_state();
+                      if (state.stamp_ns != 0) {
+                          map_to_base_x.push_back(state.x);
+                      }
+                  });
+    // 与 L9 同理：采样结束时周期末那一轮配准可能还没收尾，等一个配准周期再读，
+    // 样本数才是本次运行真实配了几次，而不是少算一次。
+    std::this_thread::sleep_for(kAlignPeriod);
+    const auto registrations = harness.diagnostics().align_runs;
 
     ASSERT_GE(map_to_base_x.size(), 20U) << "没有采到足够多的位姿样本";
     // 位移取首末样本之差：判据是「有没有跟着走」，不是「每帧都准」。
     const double advance = map_to_base_x.back() - map_to_base_x.front();
-    const auto registrations = harness.diagnostics().align_runs;
 
-    // 前置条件：**独立于被测节点**再算一遍可观性，证明这份几何在生产阈值下
-    // 确实把「沿运动方向的平移」判成不可观。没有这一条，阈值被误改回 0.0 时
-    // 本用例会「因为根本没有投影所以完美跟随」而假绿——那正是 D62 之前的盲区。
+    // 前置条件：**独立于被测节点**再算一遍可观性，用同一份生产阈值，
+    // 测到的是「这份几何在生产口径下把沿运动方向的平移判成不可观」。
+    // 而不是「节点恰好没冻结」。没有这一条，阈值被误改回 0.0 时本用例会
+    // 「因为根本没有投影所以完美跟随」而假绿——那正是 D62 之前的盲区。
     // 索引/法向参数与节点建图时一致（localization_node.cpp 的 load_map）：
     // 体素 0.1 m、法向邻域取体素的 2 倍、最少 6 个邻点、对应距离 0.5 m。
     const auto map_cloud = diesel::localization_map::voxel_downsample(make_corridor_cloud(), 0.1);
@@ -639,27 +1010,42 @@ TEST(LocalizationNodeTest, ProductionObservabilityKeepsPoseAdvancing) {
     // 力臂取 map→odom 的原点：本用例里配准完美，map→odom 始终是恒等变换。
     const Eigen::Vector3d lever = Eigen::Vector3d::Zero();
     const auto report = diesel::localization_map::analyze_observability(
-        source, midway, index, normals, 0.5, kProductionRatioThreshold, &lever);
+        source, midway, index, normals, 0.5, production_ratio_threshold, &lever);
     // observable[i] 对应第 i 个**特征方向**（升序），不是第 i 个自由度；
     // 因此把「沿 x 平移」这个自由度投到可观子空间上，看它还剩多少。
     double observable_share = 0.0;
-    for (int direction = 0; direction < diesel::localization_map::kDofCount; ++direction) {
-        if (report.observable[static_cast<std::size_t>(direction)]) {
+    for (std::size_t direction = 0; direction < diesel::localization_map::kDofCount; ++direction) {
+        if (report.observable[direction]) {
             const double component = report.eigenvectors.col(direction)[0];
             observable_share += component * component;
         }
     }
-    std::printf("D63 回执: samples=%zu align_runs=%llu map_to_base 位移=%.4fm (真实 %.4fm) "
-                "不可观=%d/6 点面约束=%zu 沿运动方向的可观占比=%.4f\n",
-                map_to_base_x.size(), static_cast<unsigned long long>(registrations), advance,
-                kTravelM, report.unobservable_count, report.inlier_count, observable_share);
+    // 回执带上 align_runs 与 cloud_frames 两个数：差值就是本次运行没配完的帧数。
+    std::printf("D63 回执: samples=%zu align_runs=%llu cloud_frames=%zu map_to_base 位移=%.4fm "
+                "(真实 %.4fm) 不可观=%d/6 点面约束=%zu 沿运动方向的可观占比=%.4f 生产口径[%s] "
+                "threshold=%s max_unobservable_dofs=%s\n",
+                map_to_base_x.size(), static_cast<unsigned long long>(registrations), cloud_frames,
+                advance, kTravelM, report.unobservable_count, report.inlier_count, observable_share,
+                sentry_yaml_path().c_str(), threshold_text.c_str(), max_dofs_text.c_str());
 
-    EXPECT_GE(registrations, 15U) << "配准次数太少，样本不足以下结论";
+    EXPECT_GE(registrations, 15U)
+        << "配准次数少，样本不足以下结论：实测 " << registrations << " 次；上限 "
+        << kRegistrationCeiling
+        << " 次（8 s 墙钟 ÷ 200 ms 配准周期），门槛 15 次（实测 38 次的 40%）。本次发出 "
+        << cloud_frames
+        << " 帧点云，差值就是没配完的次数：机器太慢或点云节奏变了，不是算法坏——"
+           "先确认这台机器上有没有别的重活在抢 CPU，再回来看位移与不可观方向。";
     EXPECT_GE(report.unobservable_count, 1) << "夹具没有构造出任何不可观方向";
-    // 0.05：与生产阈值同量级。沿运动方向若大部分可观，投影就不会拦它，
+    // 注意：上面两条是**前置条件**而不是断言被测行为。它们红说明夹具或阈值失效，
+    // 不说明节点的可观性投影坏了——排查时先看回执里的 生产口径[...] 段；
+    // 条数不够时看 align_runs 与 cloud_frames 的差、再看 位移 是否已接近真实行程：
+    // 机器慢或点云节奏变了会让样本变少，此时本用例的任何结论都不成立。
+    // 与生产阈值同量级：沿运动方向若大部分可观，投影就不会拦它，
     // 本用例也就测不到 D62 的失效。
-    EXPECT_LT(observable_share, kProductionRatioThreshold)
+    EXPECT_LT(observable_share, production_ratio_threshold)
         << "沿运动方向竟然可观：夹具几何变了，本用例测不到投影分支";
+    // 双向判据：小于下界说明里程计被投影吃掉，大于上界说明不可观方向的
+    // 退化解被当成修正量灌了进来。两者都是 D62 想抓的失效，方向相反。
     EXPECT_GT(advance, kTravelM - kAdvanceToleranceM)
         << "可观性投影把里程计的前进一并删掉了，位姿没有跟着机器人走（D62 的 P0-0）";
     EXPECT_LT(advance, kTravelM + kAdvanceToleranceM)
