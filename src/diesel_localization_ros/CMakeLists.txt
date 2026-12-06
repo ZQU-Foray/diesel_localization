@@ -105,6 +105,13 @@ if(BUILD_TESTING)
         TIMEOUT 180
     )
     target_link_libraries(test_localization_node ${PROJECT_NAME}_lib)
+    # 生产参数夹具（D63，评审意见 3）：用例必须从 sentry.yaml 实物读生产值，不能再手抄。
+    # 路径在配置期由 CMake 解析成绝对路径注入，不依赖运行时 cwd，也不走 ament 资源路径
+    # ——sentry.yaml 的权威出处是 bringup 包，而 ament 前缀只含「已安装」的那一份，
+    # colcon test 直接在 build 树里跑时它可能不存在或落后于源文件。
+    target_compile_definitions(test_localization_node PRIVATE
+        DIESEL_LOCALIZATION_SENTRY_YAML="${CMAKE_CURRENT_SOURCE_DIR}/../diesel_localization_bringup/config/sentry.yaml"
+    )
 
     # 地图失败用例单独成文件：它们不依赖慢配准，跑得比 L1 的 12 s 用例快得多。
     ament_add_gtest(
