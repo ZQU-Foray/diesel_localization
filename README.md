@@ -178,7 +178,8 @@ include 本仓 launch 时用 `PushRosNamespace` 注入**，本仓的 `localizati
 必须有至少一条具名测试覆盖它**；暂时补不上的要登记在该脚本的债务台账里，写明为什么测不到
 与什么条件下必须补，且台账只许缩不许长（`decision.md` D63）。
 这条约束的来历是 D62：`observability_ratio_threshold` 的代码默认值是 `0.0`（投影关闭），
-只有 `sentry.yaml` 写 `0.05`，于是全部节点用例都在投影关闭下跑，两个米级缺陷在盲区里活了 14 天。
+只有 `sentry.yaml` 把它打开，于是全部节点用例都在投影关闭下跑，两个米级缺陷在盲区里活了 14 天。
+生产值只在兵种配置里写一次，本段与测试用例都不复述具体数值（`decision.md` D64）。
 
 #### 本地化节点参数（`diesel_localization`）
 

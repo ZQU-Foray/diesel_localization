@@ -407,6 +407,15 @@
     `test-config` 作业；build-ros2 5m5s / build-nopcl 4m59s）。
   - [ ] **i9 合并**：`mergeable=MERGEABLE`、`mergeStateStatus=BLOCKED`——同样卡在
     `dev` 要求的 1 个 approving review（作者不能自批），等主人评审。
+  - [x] **i10 评审反馈闭合（2026-12-06，6 条）**：门禁与用例按评审意见收紧，取舍见
+    `decision.md` D64。①`covered_names()` 先剥块注释再剥行注释（评审反例：注释里写参数名
+    被算成覆盖，棘轮第二条反过来逼人删真债）；②门禁侧口径句与实现同步；③生产阈值改为
+    运行期从 `sentry.yaml` 读取，不再手抄，并断言不等于代码默认值；
+    ④`make_corridor_cloud()` 注释按实现更正；⑤两处 `EXPECT_GE(registrations, …)` 的样本不足
+    改成可诊断并允许确定性续跑；⑥PR #14 描述按实测 diffstat 与逐条处理意见改稿。
+    门禁口径仍为 14 个生产非默认参数 / 3 覆盖 / 11 债务。
+    附带产出：`scripts/ci/test_guards.py` 自跑期间被强杀会把探针停在注入态（本仓 2026-12-06
+    实测截断过一个 1124 行的测试文件），故自检改为注入前落锚点、启动时归还，见 `decision.md` D65。
 
 - [ ] **P2 可选**：ONNX Runtime CPU 全局重定位（默认 OFF）
   （`diesel_localization_relocalization` 目前是**骨架**：`PlaceLocalizer::estimate()`
@@ -421,7 +430,8 @@
 **M14 / D63 在评审中**：分支 `feat/test-config-gate-1117` 已 rebase 到 `7f4d81a`，
 补第五道门禁 `test-config`（被测配置必须对齐生产，债务台账双向棘轮）与一条生产口径
 节点用例（自带父提交反例）；**PR #14 已开、CI 11/11 全绿**（run 44278037152），
-卡在 `dev` 要求的 1 个 approving review（作者不能自批）。M0–M4、M7–M12 完成；M9 只余 i8（GUI 审查产物）；M5c（实车 bag）与
+评审提出的 6 条意见已闭合（i10，见 `decision.md` D64），修正版面待新一轮 CI，
+仍卡在 `dev` 要求的 1 个 approving review（作者不能自批）。M0–M4、M7–M12 完成；M9 只余 i8（GUI 审查产物）；M5c（实车 bag）与
 M6（2027 场地地图与标定）卡在实车/场地条件；P2（ONNX 全局重定位）只有骨架。
 **下一个该动的**是复核报告里的 P0-2（DEGRADED 不落 LOST，属健康契约变更，必须先定
 LOST 后的恢复策略），其次是「已知缺口」里外部位姿那条 TF 打戳。

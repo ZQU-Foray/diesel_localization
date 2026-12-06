@@ -48,7 +48,7 @@
 │       ├── check_params.py        README 参数表 ↔ declare_parameter ↔ 兵种配置三方一致
 │       ├── check_test_config.py   生产非默认参数必须有具名测试覆盖（债务台账只许缩）
 │       ├── check_tree_doc.py      本文件与实际跟踪文件双向一致
-│       ├── test_guards.py         门禁自检：注入已知缺陷，证明每个门禁真的会红
+│       ├── test_guards.py         门禁自检：注入已知缺陷，证明每个门禁真的会红；注入前落锚点
 │       └── test_ros_results.py    把 colcon 的 gtest 结果汇总成覆盖清单（pytest 收集）
 │
 ├── docs/
