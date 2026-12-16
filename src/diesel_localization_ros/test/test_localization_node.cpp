@@ -10,12 +10,18 @@
 #include <diesel/localization_map/observability.hpp>
 #include <diesel/localization_map/point_cloud.hpp>
 #include <gtest/gtest.h>
+#include <rcl/time.h>
+#include <rclcpp/exceptions.hpp>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace diesel::localization_ros::test_support {
@@ -26,6 +32,57 @@ using diesel_localization_ros::msg::LocalizationState;
 std::vector<rclcpp::Parameter> map_overrides(const TempMapDir& map) {
     return {rclcpp::Parameter("map_manifest", map.manifest_path())};
 }
+
+/// 用独立于输入与执行器的单调时钟驱动被测节点和数据发布端（decision.md D68）。
+class SteadyRosClock {
+  public:
+    explicit SteadyRosClock(NodeHarness& harness)
+        : clocks_{harness.node().get_clock(), harness.spy().get_clock()} {
+        const auto epoch_ns = clocks_.front()->now().nanoseconds();
+        const auto start = std::chrono::steady_clock::now();
+        for (const auto& clock : clocks_) {
+            std::lock_guard<std::mutex> lock(clock->get_clock_mutex());
+            auto* handle = clock->get_clock_handle();
+            check(rcl_set_ros_time_override(handle, epoch_ns));
+            check(rcl_enable_ros_time_override(handle));
+        }
+        ticker_ = std::thread([this, epoch_ns, start]() {
+            // 时钟采样间隔低于测试输入的 5 ms 节拍，且不受配准执行器阻塞。
+            constexpr auto kClockPeriod = 1ms;
+            while (!stop_.load(std::memory_order_relaxed)) {
+                const auto elapsed = std::chrono::steady_clock::now() - start;
+                const auto now_ns =
+                    epoch_ns + std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+                for (const auto& clock : clocks_) {
+                    std::lock_guard<std::mutex> lock(clock->get_clock_mutex());
+                    error_ = rcl_set_ros_time_override(clock->get_clock_handle(), now_ns);
+                    if (error_ != RCL_RET_OK) {
+                        return;
+                    }
+                }
+                std::this_thread::sleep_for(kClockPeriod);
+            }
+        });
+    }
+
+    ~SteadyRosClock() {
+        stop_.store(true, std::memory_order_relaxed);
+        ticker_.join();
+        EXPECT_EQ(error_, RCL_RET_OK) << "无法推进节点测试的 ROS 时钟";
+    }
+
+  private:
+    static void check(rcl_ret_t result) {
+        if (result != RCL_RET_OK) {
+            rclcpp::exceptions::throw_from_rcl_error(result, "初始化节点测试的 ROS 时钟");
+        }
+    }
+
+    std::array<rclcpp::Clock::SharedPtr, 2> clocks_;
+    std::atomic_bool stop_{false};
+    rcl_ret_t error_{RCL_RET_OK};
+    std::thread ticker_;
+};
 
 /// 为慢配准与忙等负载测试持续供给里程计和点云，跨预热与观测共用点云截止时刻。
 void publish_alignment_test_inputs(NodeHarness& harness,
@@ -87,6 +144,7 @@ TEST(LocalizationNodeTest, SlowAlignmentKeepsHealthOk) {
         rclcpp::Parameter("odom_timeout_sec", 0.5),
     };
     NodeHarness harness(overrides, std::chrono::milliseconds(200));
+    SteadyRosClock clock(harness);
 
     // 先喂到 OK（health 要求连续 warmup_frames=3 帧合格配准）。
     bool became_ok = false;
@@ -169,6 +227,7 @@ TEST(LocalizationNodeTest, AlgorithmPathDoesNotStarveTheOdomPath) {
         // 150 ms 忙等 @ 5 Hz：算法路径占掉 75% 的一个核心。
         NodeHarness harness(overrides, std::chrono::milliseconds(150), threads,
                             /*busy_align=*/true);
+        SteadyRosClock clock(harness);
         LoadOutcome outcome;
         auto next_cloud = std::chrono::steady_clock::now();
         harness.drive(std::chrono::milliseconds(2000), std::chrono::milliseconds(5),
