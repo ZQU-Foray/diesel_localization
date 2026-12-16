@@ -365,7 +365,7 @@
     合并前 `mergeStateStatus=BLOCKED` 的原因是 `dev` 分支保护要求 1 个 approving review
     而作者不能自批——不是技术问题。M14 的分支随后已 rebase 到该基线。
 
-- [ ] **M14 被测配置对齐生产（方法论 B1+B2）**（2026-11-17，分支 `feat/test-config-gate-1117`；
+- [x] **M14 被测配置对齐生产（方法论 B1+B2）**（2026-11-17，分支 `feat/test-config-gate-1117`；
   取舍见 `decision.md` D63；堆叠在 `fix/projection-scope-1117` 之上，因为新用例需要 D62 的修复）
   复盘 git 历史得到的共性问题：86 个非 merge 提交里 29 个 fix，19 个都在改
   `localization_node.cpp`。D62 那两个米级缺陷的成因不是「没人测」，而是
@@ -405,8 +405,7 @@
     `lint-python` 红（noqa 抑制了未启用的 E402 + black 未折行，run 44276711406），
     其余 10 个绿；`f222373` 修好后 **11/11 全绿**（run 44278037152，含新增的
     `test-config` 作业；build-ros2 5m5s / build-nopcl 4m59s）。
-  - [ ] **i9 合并**：`mergeable=MERGEABLE`、`mergeStateStatus=BLOCKED`——同样卡在
-    `dev` 要求的 1 个 approving review（作者不能自批），等主人评审。
+  - [x] **i9 合并**：PR #14 已合入 `dev`，见「当前 Agent State」。
   - [x] **i10 评审反馈闭合（2026-12-06，6 条）**：门禁与用例按评审意见收紧，取舍见
     `decision.md` D64。①`covered_names()` 先剥块注释再剥行注释（评审反例：注释里写参数名
     被算成覆盖，棘轮第二条反过来逼人删真债）；②门禁侧口径句与实现同步；③生产阈值改为
@@ -424,17 +423,19 @@
 
 ## 当前 Agent State
 
-**NOW（2026-11-18）**：`dev` @ `7f4d81a`（PR #1–#13 全合并）。
+**本轮复核基准（2026-12-16）**为 `dev` @ `ec3da245e0e129b566ba43bf430cdea88eb616b3`。
 **M13 / D62 已合并**：可观性投影的两处错——投影对象含整段里程计传播（P0-0）、
 力臂口径不一致（P0-1）——代码 + 单测 + 门禁 + 实链二进制 A/B 全部交付，PR #13 CI 10/10 全绿后合入。
-**M14 / D63 在评审中**：分支 `feat/test-config-gate-1117` 已 rebase 到 `7f4d81a`，
-补第五道门禁 `test-config`（被测配置必须对齐生产，债务台账双向棘轮）与一条生产口径
-节点用例（自带父提交反例）；**PR #14 已开、CI 11/11 全绿**（run 44278037152），
-评审提出的 6 条意见已闭合（i10，见 `decision.md` D64），修正版面待新一轮 CI，
-仍卡在 `dev` 要求的 1 个 approving review（作者不能自批）。M0–M4、M7–M12 完成；M9 只余 i8（GUI 审查产物）；M5c（实车 bag）与
+**M14 已合并**，见 `decision.md` D63–D65。M0–M4、M7–M12 完成；M9 只余 i8（GUI 审查产物）；M5c（实车 bag）与
 M6（2027 场地地图与标定）卡在实车/场地条件；P2（ONNX 全局重定位）只有骨架。
-**下一个该动的**是复核报告里的 P0-2（DEGRADED 不落 LOST，属健康契约变更，必须先定
-LOST 后的恢复策略），其次是「已知缺口」里外部位姿那条 TF 打戳。
+
+**F5 已修改，待独立复测**。取舍见 `decision.md` D66。复跑
+`LocalizationNodeTest.SlowAlignmentKeepsHealthOk` 和
+`LocalizationNodeTest.AlgorithmPathDoesNotStarveTheOdomPath`，核对负载下的健康与发布节拍，
+并确认单线程对照仍满足饥饿判据。仓外模型和空载、负载复测见《定位复核与六类修改验收方案》§2 F5。
+
+后续仍需确认复核报告里的 P0-2（DEGRADED 不落 LOST，属健康契约变更，必须先定
+LOST 后的恢复策略），以及「已知缺口」里外部位姿的 TF 打戳。
 
 DELIVERED：5 个 package 全部位于 `src/`（仓根即 colcon 空间根），重定位包已更名为
 `diesel_localization_relocalization`。2026-10-27 按「只保留核心定位算法」移除合成仿真与

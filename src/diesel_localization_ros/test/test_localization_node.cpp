@@ -27,6 +27,20 @@ std::vector<rclcpp::Parameter> map_overrides(const TempMapDir& map) {
     return {rclcpp::Parameter("map_manifest", map.manifest_path())};
 }
 
+/// 为慢配准与忙等负载测试持续供给里程计和点云，跨预热与观测共用点云截止时刻。
+void publish_alignment_test_inputs(NodeHarness& harness,
+                                   std::chrono::steady_clock::time_point& next_cloud) {
+    constexpr auto kCloudPeriod = 100ms;  // README「接口 / 话题」的点云输入频率。
+    harness.publish_odom(0.0, 0.0);
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= next_cloud) {
+        harness.publish_cloud(10);
+        // 落后时只发一帧，直接推进到原节拍的下一个未来截止时刻。
+        const auto overdue = std::chrono::steady_clock::now() - next_cloud;
+        next_cloud += (overdue / kCloudPeriod + 1) * kCloudPeriod;
+    }
+}
+
 /// 基建冒烟：节点能在测试进程里被构造、按节拍发状态、收里程计并真的跑配准。
 /// 这条用例存在本身就是证据——父提交的节点没有进库，测试根本链接不到它。
 TEST(LocalizationNodeTest, HarnessPublishesStateAndRunsAlignment) {
@@ -76,12 +90,9 @@ TEST(LocalizationNodeTest, SlowAlignmentKeepsHealthOk) {
 
     // 先喂到 OK（health 要求连续 warmup_frames=3 帧合格配准）。
     bool became_ok = false;
-    int cloud_tick = 0;
+    auto next_cloud = std::chrono::steady_clock::now();
     harness.drive(std::chrono::milliseconds(6000), std::chrono::milliseconds(5), [&](std::int64_t) {
-        harness.publish_odom(0.0, 0.0);
-        if (++cloud_tick % 20 == 0) {
-            harness.publish_cloud(10);
-        }
+        publish_alignment_test_inputs(harness, next_cloud);
         became_ok = became_ok || harness.last_state().state == LocalizationState::STATE_OK;
     });
     // 预热阶段的计数也要打出来：父提交下本用例的失败点就在这几项上
@@ -106,12 +117,7 @@ TEST(LocalizationNodeTest, SlowAlignmentKeepsHealthOk) {
     const std::size_t states_before = harness.state_count();
     const auto diagnostics_before = harness.diagnostics();
     harness.drive(std::chrono::milliseconds(6000), std::chrono::milliseconds(5),
-                  [&](std::int64_t elapsed_ms) {
-                      harness.publish_odom(0.0, 0.0);
-                      if (elapsed_ms % 100 < 5) {
-                          harness.publish_cloud(10);
-                      }
-                  });
+                  [&](std::int64_t) { publish_alignment_test_inputs(harness, next_cloud); });
     const auto diagnostics = harness.diagnostics();
     const std::size_t published = harness.state_count() - states_before;
     const double observed_state_hz = static_cast<double>(published) / 6.0;
@@ -164,25 +170,17 @@ TEST(LocalizationNodeTest, AlgorithmPathDoesNotStarveTheOdomPath) {
         NodeHarness harness(overrides, std::chrono::milliseconds(150), threads,
                             /*busy_align=*/true);
         LoadOutcome outcome;
-        int cloud_tick = 0;
+        auto next_cloud = std::chrono::steady_clock::now();
         harness.drive(std::chrono::milliseconds(2000), std::chrono::milliseconds(5),
                       [&](std::int64_t) {
-                          harness.publish_odom(0.0, 0.0);
-                          if (++cloud_tick % 20 == 0) {
-                              harness.publish_cloud(10);
-                          }
+                          publish_alignment_test_inputs(harness, next_cloud);
                           outcome.became_ok = outcome.became_ok || harness.last_state().state ==
                                                                        LocalizationState::STATE_OK;
                       });
 
         const std::size_t states_before = harness.state_count();
         harness.drive(std::chrono::milliseconds(2000), std::chrono::milliseconds(5),
-                      [&](std::int64_t elapsed_ms) {
-                          harness.publish_odom(0.0, 0.0);
-                          if (elapsed_ms % 100 < 5) {
-                              harness.publish_cloud(10);
-                          }
-                      });
+                      [&](std::int64_t) { publish_alignment_test_inputs(harness, next_cloud); });
         const auto diagnostics = harness.diagnostics();
         outcome.state_hz = static_cast<double>(harness.state_count() - states_before) / 2.0;
         outcome.max_odom_lag_sec = diagnostics.max_odom_lag_sec;
