@@ -135,8 +135,10 @@ class LocalizationNode : public rclcpp::Node {
                           std::chrono::milliseconds timeout, Eigen::Isometry3d* base_from_child);
     /// 雷达位姿是否还新鲜（`lidar_timeout_sec` 内收到过点云）。调用方须持有 `mutex_`。
     bool lidar_available_locked(std::int64_t now_ns) const;
-    /// 外部位姿是否还新鲜（`odom_timeout_sec` 内收到过一帧）。调用方须持有 `mutex_`。
-    bool external_available_locked(std::int64_t now_ns) const;
+    /// 外部位姿量测戳在节点时钟的当前有效窗口内（decision.md D69）。
+    bool external_stamp_is_fresh(std::int64_t stamp_ns, std::int64_t now_ns) const;
+    /// 外部位姿校正过期时结束当前预热或保持已建立的失锁。调用方须持有 `mutex_`。
+    void expire_external_pose_locked(std::int64_t now_ns);
 
     rclcpp::Publisher<diesel_localization_ros::msg::LocalizationState>::SharedPtr state_pub_;
     rclcpp::Publisher<diesel_localization_ros::msg::MapMeta>::SharedPtr map_meta_pub_;
@@ -207,9 +209,10 @@ class LocalizationNode : public rclcpp::Node {
     Eigen::Isometry3d map_to_base_{Eigen::Isometry3d::Identity()};
     Eigen::Isometry3d map_to_odom_{Eigen::Isometry3d::Identity()};
     std::int64_t last_valid_ns_{0};
-    /// 最近一次被接受的外部位姿时间戳（decision.md D38）：位姿源仲裁要用它判新鲜度，
-    /// 父提交没有任何「外部位姿还在不在」的状态，于是接管之后永远翻不回来。
+    /// 最近接纳的外部量测戳，用于新鲜度和严格递增检查（decision.md D69）。
     std::int64_t last_external_ns_{0};
+    /// 当前校正来自外部位姿，且其过期尚未计入健康状态。
+    bool has_current_external_correction_{false};
     diesel::localization::HealthStatus health_status_;
     /// 最近一次配准的样本与逐方向可观性（decision.md D43）。状态消息要把「这个位姿有多准」
     /// 和位姿一起发出去，而这两样东西原本只是 `on_align_timer()` 的局部变量，配准结束即丢弃。

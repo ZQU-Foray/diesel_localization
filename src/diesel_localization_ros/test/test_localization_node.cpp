@@ -811,6 +811,87 @@ TEST(LocalizationNodeTest, AutoPolicySwitchesBackToLidarWhenItReturns) {
     EXPECT_EQ(state.source, LocalizationState::SOURCE_SENTRY_LIDAR);
 }
 
+TEST(LocalizationNodeTest, ExternalPoseWarmupIgnoresRepeatedAndInvalidStamps) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("pose_source", "external");
+    overrides.emplace_back("warmup_frames", 2);
+    // 给两段各 100 ms 的输入留出余量，区分无效戳拒绝与正常断流。
+    overrides.emplace_back("odom_timeout_sec", 0.8);
+    NodeHarness harness(overrides, 5ms);
+    SteadyRosClock clock(harness);
+
+    const auto first = harness.spy().now();
+    harness.drive(100ms, 10ms, [&](std::int64_t) {
+        harness.publish_external_pose_at(1.0, 0.0, first);
+    });
+    ASSERT_TRUE(harness.wait_until([&] {
+        const auto state = harness.last_state();
+        return state.source == LocalizationState::SOURCE_EXTERNAL_ODOM && state.x == 1.0;
+    }, 300ms));
+
+    const auto slightly_earlier = first - rclcpp::Duration(0, 20'000'000);
+    const auto clock_offset = rclcpp::Duration(5, 0);
+    harness.drive(100ms, 10ms, [&](std::int64_t) {
+        harness.publish_external_pose_at(2.0, 0.0, first);
+        harness.publish_external_pose_at(3.0, 0.0, slightly_earlier);
+        harness.publish_external_pose_at(4.0, 0.0, first - clock_offset);
+        harness.publish_external_pose_at(5.0, 0.0, first + clock_offset);
+    });
+    const auto warmup = harness.last_state();
+    EXPECT_FALSE(warmup.pose_valid);
+    EXPECT_EQ(warmup.state, LocalizationState::STATE_INITIALIZING);
+    EXPECT_DOUBLE_EQ(warmup.x, 1.0);
+
+    harness.publish_external_pose(6.0, 0.0);
+    EXPECT_TRUE(harness.wait_until([&] {
+        const auto state = harness.last_state();
+        return state.pose_valid && state.x == 6.0;
+    }, 300ms));
+}
+
+TEST(LocalizationNodeTest, ExternalPoseExpiryRestartsWarmupThenLatchesLoss) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("pose_source", "external");
+    overrides.emplace_back("warmup_frames", 2);
+    // 断流窗口跟随仓库默认值，确保用例区分到期前后的行为。
+    NodeHarness harness(overrides, 5ms);
+    SteadyRosClock clock(harness);
+
+    const auto send_and_wait = [&](double x) {
+        const auto stamp = harness.spy().now();
+        return harness.wait_until([&] {
+            if (harness.last_state().x == x) {
+                return true;
+            }
+            harness.publish_external_pose_at(x, 0.0, stamp);
+            return false;
+        }, 300ms);
+    };
+    const auto wait_for_loss = [&]() {
+        return harness.wait_until([&] {
+            const auto state = harness.last_state();
+            return state.source == LocalizationState::SOURCE_UNKNOWN &&
+                   state.state == LocalizationState::STATE_LOST;
+        }, 1000ms);
+    };
+
+    ASSERT_TRUE(send_and_wait(1.0));
+    ASSERT_TRUE(wait_for_loss());
+    ASSERT_TRUE(send_and_wait(2.0));
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    ASSERT_TRUE(send_and_wait(3.0));
+    ASSERT_TRUE(harness.last_state().pose_valid);
+
+    ASSERT_TRUE(wait_for_loss());
+    EXPECT_DOUBLE_EQ(harness.last_state().confidence, 0.0);
+    ASSERT_TRUE(send_and_wait(4.0));
+    ASSERT_TRUE(send_and_wait(5.0));
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_LOST);
+}
+
 std::vector<rclcpp::Parameter> with_min_source_points(const TempMapDir& map, int minimum) {
     auto overrides = map_overrides(map);
     overrides.emplace_back("min_source_points", minimum);

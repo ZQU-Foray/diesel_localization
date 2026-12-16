@@ -486,7 +486,10 @@ void LocalizationNode::on_external_pose(
 
     std::lock_guard<std::mutex> lock(mutex_);
     const std::int64_t now_ns = now().nanoseconds();
-    // 仲裁（decision.md D38）：显式 kExternal 一律接受；kAuto 只在雷达位姿确实断流时
+    if (stamp_ns <= last_external_ns_ || !external_stamp_is_fresh(stamp_ns, now_ns)) {
+        return;
+    }
+    // 仲裁（decision.md D38）：显式 kExternal 接纳有效量测；kAuto 只在雷达位姿确实断流时
     // 才把控制权交给外部位姿。父提交只挡了 kLidar，于是三份兵种配置的 `auto` 里，
     // 一路外部位姿会把雷达配准结果整条覆盖掉。
     if (policy_ == diesel::localization::PoseSourcePolicy::kAuto &&
@@ -496,14 +499,19 @@ void LocalizationNode::on_external_pose(
         return;
     }
 
+    // 定时器尚未来得及看到断流时，下一帧也必须从过期后的健康状态开始。
+    if (has_current_external_correction_ && !external_stamp_is_fresh(last_external_ns_, now_ns)) {
+        expire_external_pose_locked(now_ns);
+    }
     map_to_base_ = map_to_base;
     // 外部位姿是 `map → base` 的量测，和配准结果同一类观测：据此反推 `map → odom`。
     // 不再像父提交那样把 odom_to_base_ 重置成单位阵——那会把里程计链路一起改掉。
     map_to_odom_ = map_to_base_ * odom_to_base_.inverse();
     last_valid_ns_ = stamp_ns;
     last_external_ns_ = stamp_ns;
+    has_current_external_correction_ = true;
     // 外部位姿模式下 `map → odom` 不依赖里程计，所以 odom 新鲜度按「刚刚收到」传入；
-    // 真正要判的是外部位姿自己是否还在时限内（external_available_locked）。
+    // 此处每个已接纳的量测只喂一次健康状态，定时器独立检查过期。
     health_status_ = health_.update(sample, now_ns, now_ns, 0.0);
 }
 
@@ -519,16 +527,27 @@ bool LocalizationNode::lidar_available_locked(std::int64_t now_ns) const {
            health_config_.lidar_timeout_sec;
 }
 
-bool LocalizationNode::external_available_locked(std::int64_t now_ns) const {
+bool LocalizationNode::external_stamp_is_fresh(std::int64_t stamp_ns,
+                                               std::int64_t now_ns) const {
     // 外部位姿的「断流」沿用 odom_timeout_sec：都属于「位姿流断了」这一类成因，
     // 不新增参数（D28 第三条纪律）。
-    if (last_external_ns_ <= 0) {
+    if (stamp_ns <= 0 || stamp_ns > now_ns) {
         return false;
     }
     if (health_config_.odom_timeout_sec <= 0.0) {
         return true;
     }
-    return static_cast<double>(now_ns - last_external_ns_) / 1e9 <= health_config_.odom_timeout_sec;
+    return static_cast<double>(now_ns - stamp_ns) / 1e9 <= health_config_.odom_timeout_sec;
+}
+
+void LocalizationNode::expire_external_pose_locked(std::int64_t now_ns) {
+    if (!health_.ever_ok()) {
+        // 启动期的连续预热帧不能跨越断流。成功后仍由 D57 的显式重定位解除 LOST。
+        health_.reset();
+    }
+    health_status_ = health_.enter_lost("external pose stale", now_ns);
+    last_external_ns_ = 0;
+    has_current_external_correction_ = false;
 }
 
 void LocalizationNode::maybe_flush_profile(std::int64_t now_ns) {
@@ -692,6 +711,7 @@ void LocalizationNode::on_align_timer() {
             map_to_odom_ = map_to_base_ * odom_to_base_at_cloud.inverse();
         }
         last_valid_ns_ = stamp_ns;
+        has_current_external_correction_ = false;
     }
 }
 
@@ -702,7 +722,7 @@ void LocalizationNode::publish_state() {
     // 不是「历史上谁接管过」。父提交只在收到外部位姿时改一次 active_source_，雷达恢复后
     // 也翻不回来，`pose_source: auto` 于是退化成「谁先到谁永久接管」。
     const bool lidar_available = lidar_available_locked(now_ns);
-    const bool external_available = external_available_locked(now_ns);
+    const bool external_available = external_stamp_is_fresh(last_external_ns_, now_ns);
     // TF 失败记录写在回调线程（`lookup_base_from()`），这里是定时器线程：裸读是数据竞争，
     // 必须先在 `tf_error_mutex_` 下取快照。锁序固定为 `mutex_ → tf_error_mutex_`，
     // 反向路径不存在（`lookup_base_from()` 从不在持有 `mutex_` 时调用）。
@@ -713,21 +733,18 @@ void LocalizationNode::publish_state() {
     }
     active_source_ =
         diesel::localization::select_pose_source(policy_, lidar_available, external_available);
+    const bool check_lidar_health =
+        active_source_ != diesel::localization::PoseSource::kExternalOdom;
     // 地图不可用是最靠前的成因：没有地图就没有配准，`on_align_timer()` 会在 `!has_map_`
     // 处提前返回、从不喂健康状态机，所以必须在这里按节拍显式喂 LOST（decision.md D36）。
     if (!has_map_) {
         health_status_ = health_.enter_lost(
             "map unavailable: " + (map_error_.empty() ? std::string("unknown") : map_error_),
             now_ns);
-    } else if (active_source_ == diesel::localization::PoseSource::kExternalOdom) {
-        diesel::localization::RegistrationSample sample;
-        sample.stamp_ns = last_external_ns_;
-        sample.valid = true;
-        sample.has_registration_quality = false;
-        sample.mean_residual_m = 0.0;
-        sample.inlier_ratio = 0.0;
-        health_status_ = health_.update(sample, now_ns, now_ns, 0.0);
-    } else if (!tf_error.empty()) {
+    } else if (active_source_ == diesel::localization::PoseSource::kUnknown &&
+               has_current_external_correction_) {
+        expire_external_pose_locked(now_ns);
+    } else if (check_lidar_health && !tf_error.empty()) {
         // TF 缺失：点云与里程计在 `lookup_base_from()` 处就被丢掉，一个样本都喂不进状态机，
         // 于是下面的 odom 超时分支（要求 `has_odom_`）与激光断流分支都不会命中，
         // 状态永久冻在 INITIALIZING——现场只能看到每 2 s 一条 WARN（审计 L3）。
@@ -736,7 +753,7 @@ void LocalizationNode::publish_state() {
         // 记录由下一次 `lookup_base_from()` 成功清除，所以健康系统里它每帧都会被抹掉。
         // 这类故障还没有任何配准证据，`ever_ok()` 为假，TF 补上后健康状态机会自恢复（D57）。
         health_status_ = health_.enter_lost("tf unavailable: " + tf_error, now_ns);
-    } else if (has_odom_ && health_config_.odom_timeout_sec > 0.0 &&
+    } else if (check_lidar_health && has_odom_ && health_config_.odom_timeout_sec > 0.0 &&
                static_cast<double>(now_ns - last_odom_ns_) / 1e9 >
                    health_config_.odom_timeout_sec) {
         diesel::localization::RegistrationSample sample;
@@ -745,7 +762,7 @@ void LocalizationNode::publish_state() {
         sample.mean_residual_m = 0.0;
         sample.inlier_ratio = 0.0;
         health_status_ = health_.update(sample, now_ns, last_odom_ns_, max_odom_lag_sec_);
-    } else if (has_odom_ && !lidar_available) {
+    } else if (check_lidar_health && has_odom_ && !lidar_available) {
         // 激光断流：点云停下后配准回调不再运行（!has_cloud_ 提前 return），
         // 若这里不显式喂不可用样本，健康状态会冻结在 OK，TF 会按旧 map→odom 继续外推，
         // 正是 README 明令禁止的「静默外推」。状态机自身负责 DEGRADED→LOST 的时限。
@@ -889,6 +906,8 @@ void LocalizationNode::on_relocalize(
         health_.reset();
         health_status_ = diesel::localization::HealthStatus{};
         health_status_.state = diesel::localization::HealthState::kInitializing;
+        last_external_ns_ = 0;
+        has_current_external_correction_ = false;
         map_to_base_ = initial;
         map_to_odom_ = initial * odom_to_base_.inverse();
         // 硬切：重定位注入的是人工确认的位姿，滤波器必须整体重置而不是慢慢收敛。

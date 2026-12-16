@@ -233,6 +233,7 @@ struct StateRecord {
     std::uint8_t state{0};
     std::uint8_t source{0};
     bool pose_valid{false};
+    double confidence{0.0};
     std::string reason;
     double x{0.0};
     std::int64_t stamp_ns{0};
@@ -326,6 +327,7 @@ class NodeHarness {
                 record.state = message->state;
                 record.source = message->source;
                 record.pose_valid = message->pose_valid;
+                record.confidence = message->confidence;
                 record.reason = message->reason;
                 record.x = message->pose.pose.position.x;
                 record.covariance = message->pose.covariance;
@@ -408,7 +410,12 @@ class NodeHarness {
     }
 
     void publish_external_pose(double x, double y, const std::string& frame = "map") {
-        const auto stamp = spy_->now();
+        publish_external_pose_at(x, y, spy_->now(), frame);
+    }
+
+    /// 发布具名时刻的外部位姿，供重放、乱序和时钟差用例使用。
+    void publish_external_pose_at(double x, double y, const rclcpp::Time& stamp,
+                                  const std::string& frame = "map") {
         const auto message = make_external_pose_msg(frame, stamp, x, y);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (!external_pub_) {
