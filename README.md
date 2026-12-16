@@ -142,6 +142,9 @@ include 本仓 launch 时用 `PushRosNamespace` 注入**，本仓的 `localizati
 `external_pose_topic`）仍是绝对名参数，由 launch 覆盖；TF 帧名（`map` / `odom` /
 `base_footprint` / `body`）不进 namespace。
 
+`config_name` 选中的兵种配置按节点名读取各自的 `ros__parameters`，在根命名空间和外层注入
+命名空间时均生效。文件无法读取或待启动节点缺少有效的参数映射时，launch 报错并停止启动。
+
 ### 服务
 
 | 名称 | 类型 | 说明 |
@@ -237,7 +240,7 @@ include 本仓 launch 时用 `PushRosNamespace` 注入**，本仓的 `localizati
 > 阈值均以 2027 赛季 12 m × 8 m 场地与 MID360 噪声水平为初值，
 > 赛前用录包标定后写入 `bringup/config/*.yaml`，**魔法数字必须注明来源**。
 > 兵种配置只需给出「非 launch 提供」的那些参数；`map_manifest` 与 `verify_map_hashes`
-> 由 launch 参数注入，配置里出现属于覆盖，不出现也合法。
+> 由 launch 参数注入，优先于兵种配置中的同名值。
 
 ## 地图
 

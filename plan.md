@@ -426,13 +426,16 @@
 **本轮复核基准（2026-12-16）**为 `dev` @ `ec3da245e0e129b566ba43bf430cdea88eb616b3`。
 **M13 / D62 已合并**：可观性投影的两处错——投影对象含整段里程计传播（P0-0）、
 力臂口径不一致（P0-1）——代码 + 单测 + 门禁 + 实链二进制 A/B 全部交付，PR #13 CI 10/10 全绿后合入。
-**M14 已合并**，见 `decision.md` D63–D65。M0–M4、M7–M12 完成；M9 只余 i8（GUI 审查产物）；M5c（实车 bag）与
-M6（2027 场地地图与标定）卡在实车/场地条件；P2（ONNX 全局重定位）只有骨架。
+**M14 的 PR #14 已合入复核基准**，见 `decision.md` D63–D65。M0–M4、M7–M12 完成；
+M9 只余 i8（GUI 审查产物）；M5c（实车 bag）与 M6（2027 场地地图与标定）卡在实车/场地条件；
+P2（ONNX 全局重定位）只有骨架。
 
-**F5 已修改，待独立复测**。取舍见 `decision.md` D66。复跑
-`LocalizationNodeTest.SlowAlignmentKeepsHealthOk` 和
-`LocalizationNodeTest.AlgorithmPathDoesNotStarveTheOdomPath`，核对负载下的健康与发布节拍，
-并确认单线程对照仍满足饥饿判据。仓外模型和空载、负载复测见《定位复核与六类修改验收方案》§2 F5。
+**F5 固定流程已由测试方复核**（候选基准 `1fe232a`）。取舍见 `decision.md` D66。
+重复负载复测仍按《定位复核与六类修改验收方案》§2 F5 执行。
+
+**启动复核 A1 已实现，待独立验收**，见 `decision.md` D67。运行 `test_localization_launch`
+和仓外 `check_launch.py`，核对三份配置、根与嵌套启动、显式覆盖及错误配置。实机装配仍见
+M12 i6 和「Acceptance Criteria」。此项沿用复核报告编号，原 M7b 的可执行文件安装事项见其里程碑条目。
 
 后续仍需确认复核报告里的 P0-2（DEGRADED 不落 LOST，属健康契约变更，必须先定
 LOST 后的恢复策略），以及「已知缺口」里外部位姿的 TF 打戳。
@@ -515,5 +518,4 @@ M5b 的承接方 `diesel_simulation` 已建成并取证（首次 `OK` 3.78 s、�
 - [ ] 动态物体检出率 ≥ 90%（标注集）
   ——无标注集，本仓只做「残差聚类 + 持续时间」的几何检出，检出率需在 M5c 现场统计
 - [ ] 兵种 launch 可分别启动（3v3：步兵/哨兵），参数错误有明确报错
-  ——三份 `bringup/config/*.yaml` 与 `localization.launch.py` 的 `config_name` 已就位、
-  `param-contract` 看守三处一致，但**没有 launch 级集成测试**（同 M7b P2 C3），未实证
+  ——参数展开回归与独立启动对照见「当前 Agent State」A1。实际装配启动仍待验证（同 M7b P2 C3）。
