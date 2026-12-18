@@ -543,6 +543,8 @@ void LocalizationNode::on_external_pose(
     last_valid_ns_ = stamp_ns;
     last_external_ns_ = stamp_ns;
     has_current_external_correction_ = true;
+    accepted_correction_ = CorrectionMetadata{diesel::localization::PoseSource::kExternalOdom, sample};
+    last_registration_accepted_ = false;
     // 外部位姿模式下 `map → odom` 不依赖里程计，所以 odom 新鲜度按「刚刚收到」传入；
     // 此处每个已接纳的量测只喂一次健康状态，定时器独立检查过期。
     health_status_ = health_.update(sample, now_ns, now_ns, 0.0);
@@ -763,13 +765,6 @@ void LocalizationNode::on_align_timer() {
     sample.source_points = cloud.size();
     sample.condition_number = observability_enabled ? observability.condition_number : 0.0;
     sample.unobservable_count = observability_enabled ? observability.unobservable_count : 0;
-    // 位姿与它的可信度必须一起发布（decision.md D43 / D72）：拒绝样本无可用配准质量；
-    // 可接纳样本的残差、内点率与逐方向可观性留在成员里用于协方差，
-    // 不能随本函数返回而消失。不可观测性关闭时，6 个方向都按「有约束」处理。
-    last_sample_ = sample;
-    observable_ = observability_enabled ? observability.observable
-                                        : std::array<bool, diesel::localization_map::kDofCount>{
-                                              true, true, true, true, true, true};
     // 健康评估以当前时间进行：odom_ns 是最近一次里程计时间戳，更新快于点云，
     // 与点云时间戳相比会天然反序，若直接传入会误判为里程计断流。
     const std::int64_t eval_ns = now().nanoseconds();
@@ -777,6 +772,7 @@ void LocalizationNode::on_align_timer() {
     health_status_ = health_.update(sample, eval_ns, odom_ns, max_odom_lag_sec_);
 
     // LOST 粘滞：只有人工重定位 reset 后才重新接受配准结果。
+    last_registration_accepted_ = false;
     if (health_status_.state != diesel::localization::HealthState::kLost &&
         admissible) {
         if (observability_enabled) {
@@ -800,6 +796,13 @@ void LocalizationNode::on_align_timer() {
         } else {
             map_to_odom_ = map_to_base_ * odom_to_base_at_cloud.inverse();
         }
+        // 校正值、其来源及质量、有效时间和配准 TF 戳在同一临界区提交（D73）。
+        accepted_correction_ = CorrectionMetadata{diesel::localization::PoseSource::kSentryLidar,
+                                                   sample};
+        if (observability_enabled) {
+            accepted_correction_.observable = observability.observable;
+        }
+        last_registration_accepted_ = true;
         last_align_stamp_ns_ = stamp_ns;
         last_valid_ns_ = stamp_ns;
         has_current_external_correction_ = false;
@@ -882,13 +885,15 @@ void LocalizationNode::publish_state() {
     // 「不知道有多好」，而不是退回 0 方差假装绝对准确。
     PoseUncertainty uncertainty;
     uncertainty.has_registration_quality =
-        active_source_ != diesel::localization::PoseSource::kExternalOdom && last_sample_.valid &&
-        last_sample_.has_registration_quality &&
+        active_source_ != diesel::localization::PoseSource::kExternalOdom &&
+        last_registration_accepted_ &&
+        accepted_correction_.source == diesel::localization::PoseSource::kSentryLidar &&
+        accepted_correction_.sample.valid && accepted_correction_.sample.has_registration_quality &&
         (status.state == diesel::localization::HealthState::kOk ||
          status.state == diesel::localization::HealthState::kDegraded);
-    uncertainty.mean_residual_m = last_sample_.mean_residual_m;
-    uncertainty.inlier_ratio = last_sample_.inlier_ratio;
-    uncertainty.observable = observable_;
+    uncertainty.mean_residual_m = accepted_correction_.sample.mean_residual_m;
+    uncertainty.inlier_ratio = accepted_correction_.sample.inlier_ratio;
+    uncertainty.observable = accepted_correction_.observable;
     uncertainty.unobservable_scale = unobservable_noise_scale_;
     state_pub_->publish(to_msg_state(status, pose, active_source_, now_ns, uncertainty));
 }
@@ -934,6 +939,8 @@ LocalizationNode::Diagnostics LocalizationNode::diagnostics() {
     snapshot.max_align_ms = max_align_ms_;
     snapshot.tf_published = tf_published_;
     snapshot.skipped_pcd_lines = skipped_pcd_lines_;
+    snapshot.accepted_correction = accepted_correction_;
+    snapshot.last_registration_accepted = last_registration_accepted_;
     return snapshot;
 }
 
@@ -999,6 +1006,8 @@ void LocalizationNode::on_relocalize(
         health_status_.state = diesel::localization::HealthState::kInitializing;
         last_external_ns_ = 0;
         has_current_external_correction_ = false;
+        accepted_correction_ = CorrectionMetadata{};
+        last_registration_accepted_ = false;
         map_to_base_ = initial;
         map_to_odom_ = initial * odom_to_base_.inverse();
         // 硬切：重定位注入的是人工确认的位姿，滤波器必须整体重置而不是慢慢收敛。

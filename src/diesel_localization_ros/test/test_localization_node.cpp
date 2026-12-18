@@ -1046,6 +1046,95 @@ TEST(LocalizationNodeTest, RegistrationRejectsBadUpdateAndAcceptsDegraded) {
     }, 500ms));
 }
 
+/// E4：拒绝不能让已接纳校正的质量/来源与仍在发布的 TF 失去对应关系。
+TEST(LocalizationNodeTest, RejectedRegistrationPreservesAcceptedCorrectionMetadata) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("pose_source", "lidar");
+    overrides.emplace_back("warmup_frames", 1);
+    overrides.emplace_back("odom_timeout_sec", 2.0);
+    overrides.emplace_back("lidar_timeout_sec", 2.0);
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* controlled = aligner.get();
+    AlignResult good;
+    good.converged = true;
+    good.fitness = 0.8;
+    good.inlier_ratio = 0.9;
+    good.mean_residual_m = 0.06;
+    good.transform.translation().x() = 0.25;
+    controlled->set_result(good);
+    NodeHarness harness(overrides, 0ms, 0, false, std::move(aligner));
+    SteadyRosClock clock(harness);
+    harness.drive(500ms, 20ms, [&](std::int64_t) {
+        const auto stamp = harness.spy().now();
+        harness.publish_odom_at(0.0, 0.0, stamp);
+        harness.publish_cloud_at(10, stamp);
+    });
+    geometry_msgs::msg::TransformStamped tf;
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.last_state().state == LocalizationState::STATE_OK &&
+               harness.lookup_map_to_odom(&tf) &&
+               rclcpp::Time(tf.header.stamp).nanoseconds() == harness.last_cloud_stamp_ns();
+    }, 500ms));
+    const auto first = harness.diagnostics().accepted_correction;
+    ASSERT_EQ(first.source, diesel::localization::PoseSource::kSentryLidar);
+    ASSERT_EQ(first.sample.stamp_ns, harness.last_cloud_stamp_ns());
+    EXPECT_DOUBLE_EQ(first.sample.mean_residual_m, good.mean_residual_m);
+    EXPECT_DOUBLE_EQ(first.sample.inlier_ratio, good.inlier_ratio);
+    EXPECT_DOUBLE_EQ(first.sample.fitness, good.fitness);
+    EXPECT_NEAR(tf.transform.translation.x, 0.25, 1e-6);
+
+    auto zero = good;
+    zero.inlier_ratio = 0.0;
+    zero.mean_residual_m = 0.45;
+    zero.transform.translation().x() = 9.0;
+    controlled->set_result(zero);
+    auto stamp = harness.spy().now();
+    harness.publish_odom_at(0.0, 0.0, stamp);
+    harness.publish_cloud_at(10, stamp);
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.last_state().state == LocalizationState::STATE_DEGRADED &&
+               !harness.diagnostics().last_registration_accepted;
+    }, 500ms));
+    const auto retained = harness.diagnostics().accepted_correction;
+    EXPECT_EQ(retained.source, first.source);
+    EXPECT_EQ(retained.sample.stamp_ns, first.sample.stamp_ns);
+    EXPECT_TRUE(retained.sample.valid);
+    EXPECT_DOUBLE_EQ(retained.sample.mean_residual_m, first.sample.mean_residual_m);
+    EXPECT_DOUBLE_EQ(retained.sample.inlier_ratio, first.sample.inlier_ratio);
+    EXPECT_DOUBLE_EQ(retained.sample.fitness, first.sample.fitness);
+    EXPECT_EQ(retained.observable, first.observable);
+    EXPECT_TRUE(harness.last_state().pose_valid);
+    EXPECT_DOUBLE_EQ(harness.last_state().confidence, 0.0);
+    EXPECT_DOUBLE_EQ(harness.last_state().covariance[0], 1000.0);
+    ASSERT_TRUE(harness.lookup_map_to_odom(&tf));
+    EXPECT_EQ(rclcpp::Time(tf.header.stamp).nanoseconds(), first.sample.stamp_ns);
+    EXPECT_NEAR(tf.transform.translation.x, 0.25, 1e-6);
+
+    good.transform.translation().x() = 0.70;
+    good.mean_residual_m = 0.12;
+    good.inlier_ratio = 0.65;
+    good.fitness = 0.5;
+    controlled->set_result(good);
+    stamp = harness.spy().now();
+    harness.publish_odom_at(0.0, 0.0, stamp);
+    harness.publish_cloud_at(10, stamp);
+    ASSERT_TRUE(harness.wait_until([&] {
+        return std::abs(harness.last_state().x - 0.70) < 1e-6 &&
+               harness.lookup_map_to_odom(&tf) &&
+               rclcpp::Time(tf.header.stamp).nanoseconds() == stamp.nanoseconds();
+    }, 500ms));
+    const auto latest = harness.diagnostics();
+    EXPECT_TRUE(latest.last_registration_accepted);
+    EXPECT_EQ(latest.accepted_correction.source, first.source);
+    EXPECT_EQ(latest.accepted_correction.sample.stamp_ns, stamp.nanoseconds());
+    EXPECT_DOUBLE_EQ(latest.accepted_correction.sample.mean_residual_m, good.mean_residual_m);
+    EXPECT_DOUBLE_EQ(latest.accepted_correction.sample.inlier_ratio, good.inlier_ratio);
+    EXPECT_DOUBLE_EQ(latest.accepted_correction.sample.fitness, good.fitness);
+    EXPECT_NEAR(tf.transform.translation.x, 0.70, 1e-6);
+    EXPECT_NEAR(harness.last_state().covariance[0], 0.12 * 0.12 / 0.65, 1e-6);
+}
+
 /// L9 用例：1 m/s 匀速直线时 `map → odom` 必须是一条水平线。
 /// 父提交在配准结束（此处 200 ms 后）才读 odom_to_base_，于是每一次配准都把 v·Δ
 /// 记进 `map → odom`，40 次配准能漂出几米；本提交锁内快照后应当保持在毫米级。

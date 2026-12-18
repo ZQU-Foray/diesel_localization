@@ -50,7 +50,16 @@ class LocalizationNode : public rclcpp::Node {
     explicit LocalizationNode(const rclcpp::NodeOptions& options,
                               std::unique_ptr<diesel::localization_map::Aligner> aligner = nullptr);
 
-    /// 运行期计数快照（decision.md D29）。只服务于测试与现场排障，不参与任何控制逻辑。
+    /// 最近接纳的传感器校正的来源、量测时间与质量（decision.md D73）。
+    /// 与当前输入可用性的来源仲裁、最近一次配准尝试的健康判据独立。
+    struct CorrectionMetadata {
+        diesel::localization::PoseSource source{diesel::localization::PoseSource::kUnknown};
+        diesel::localization::RegistrationSample sample;
+        std::array<bool, diesel::localization_map::kDofCount> observable{true, true, true,
+                                                                      true, true, true};
+    };
+
+    /// 运行期计数和校正快照（decision.md D29/D73）。只服务于测试与现场排障，不参与任何控制逻辑。
     /// 读的时候持锁，所以拿到的是同一时刻的一致快照。
     struct Diagnostics {
         /// 里程计回调进入次数（含随后被校验丢弃的帧）。
@@ -68,6 +77,8 @@ class LocalizationNode : public rclcpp::Node {
         /// 先验地图里被跳过的 ascii 行数（字段数不足或 x/y/z 非有限）。非 0 时装载期已告警，
         /// 这里再暴露一个可断言的出口：审计 L18 要证明「丢点」不再只是日志里的一句话。
         std::size_t skipped_pcd_lines{0};
+        CorrectionMetadata accepted_correction;
+        bool last_registration_accepted{false};
     };
     Diagnostics diagnostics();
 
@@ -230,11 +241,10 @@ class LocalizationNode : public rclcpp::Node {
     /// 当前校正来自外部位姿，且其过期尚未计入健康状态。
     bool has_current_external_correction_{false};
     diesel::localization::HealthStatus health_status_;
-    /// 最近一次配准的样本与逐方向可观性（decision.md D43）。状态消息要把「这个位姿有多准」
-    /// 和位姿一起发出去，而这两样东西原本只是 `on_align_timer()` 的局部变量，配准结束即丢弃。
-    diesel::localization::RegistrationSample last_sample_;
-    std::array<bool, diesel::localization_map::kDofCount> observable_{true, true, true,
-                                                                      true, true, true};
+    /// 接纳校正元数据只在传感器校正更新时提交，拒绝帧保留该快照（D73）。
+    CorrectionMetadata accepted_correction_;
+    /// 最近的配准是否真正提交校正。拒绝时仍按 D72 发布未知协方差。
+    bool last_registration_accepted_{false};
     /// `filter_unobservable_noise_scale` 的原值。不可观方向的方差倍数与融合层共用同一个旋钮。
     double unobservable_noise_scale_{1.0};
     std::atomic<bool> relocalize_pending_{false};
