@@ -94,6 +94,7 @@ class LocalizationNode : public rclcpp::Node {
     void on_align_timer();
     bool odometry_at_locked(std::int64_t stamp_ns, Eigen::Isometry3d* pose) const;
     void match_pending_clouds_locked(std::chrono::steady_clock::time_point now);
+    void match_external_correction_locked(std::int64_t now_ns);
     void on_obstacle_timer();
     void
     on_relocalize(const std::shared_ptr<diesel_localization_ros::srv::Relocalize::Request> request,
@@ -240,9 +241,10 @@ class LocalizationNode : public rclcpp::Node {
     };
     std::deque<PendingCloud> pending_clouds_;
     std::optional<MatchedCloud> matched_cloud_;
-    /// 最近一次接纳配准校正的点云时间戳（ns）。TF `map → odom` 用它打戳（audit L6）：
-    /// 位姿是配准在那一刻算出来的，标成 `now()` 等于把最多 200 ms 前的解当成当前解。
-    std::int64_t last_align_stamp_ns_{0};
+    /// 当前可发布的 map → odom 校正量测戳；无同戳里程计时为 0（D75）。
+    std::int64_t correction_tf_stamp_ns_{0};
+    /// 每次外部位姿接管递增，用于丢弃接管前已启动的配准。
+    std::uint64_t external_correction_epoch_{0};
     std::map<std::int64_t, Eigen::Isometry3d> odom_history_;
     Eigen::Isometry3d odom_to_base_{Eigen::Isometry3d::Identity()};
     std::int64_t last_odom_ns_{0};

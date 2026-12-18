@@ -558,6 +558,7 @@ void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr
     has_odom_ = true;
     ++odom_processed_;
     match_pending_clouds_locked(std::chrono::steady_clock::now());
+    match_external_correction_locked(now().nanoseconds());
     // 处理时刻与消息时间戳同为节点时钟，可以直接相减：这个差就是「帧在队列里等了多久」。
     const double lag_sec = static_cast<double>(now().nanoseconds() - stamp_ns) / 1e9;
     if (lag_sec > max_odom_lag_sec_) {
@@ -615,17 +616,35 @@ void LocalizationNode::on_external_pose(
         expire_external_pose_locked(now_ns);
     }
     map_to_base_ = map_to_base;
-    // 外部位姿是 `map → base` 的量测，和配准结果同一类观测：据此反推 `map → odom`。
-    // 不再像父提交那样把 odom_to_base_ 重置成单位阵——那会把里程计链路一起改掉。
-    map_to_odom_ = map_to_base_ * odom_to_base_.inverse();
+    // 新外部量测即使没有同戳里程计也可以提供 state；此时不得发布旧校正或伪造 TF。
+    correction_tf_stamp_ns_ = 0;
+    ++external_correction_epoch_;
+    pending_clouds_.clear();
+    matched_cloud_.reset();
     last_valid_ns_ = stamp_ns;
     last_external_ns_ = stamp_ns;
     has_current_external_correction_ = true;
     accepted_correction_ = CorrectionMetadata{diesel::localization::PoseSource::kExternalOdom, sample};
     last_registration_accepted_ = false;
-    // 外部位姿模式下 `map → odom` 不依赖里程计，所以 odom 新鲜度按「刚刚收到」传入；
+    match_external_correction_locked(now_ns);
+    // 外部位姿的 state 不依赖里程计，所以 odom 新鲜度按「刚刚收到」传入；
     // 此处每个已接纳的量测只喂一次健康状态，定时器独立检查过期。
     health_status_ = health_.update(sample, now_ns, now_ns, 0.0);
+}
+
+void LocalizationNode::match_external_correction_locked(std::int64_t now_ns) {
+    if (!has_current_external_correction_ || correction_tf_stamp_ns_ != 0 ||
+        !external_stamp_is_fresh(last_external_ns_, now_ns) ||
+        (policy_ == diesel::localization::PoseSourcePolicy::kAuto && lidar_available_locked(now_ns))) {
+        return;
+    }
+    Eigen::Isometry3d odom_at_external;
+    if (odometry_at_locked(last_external_ns_, &odom_at_external)) {
+        // 量测与规范化里程计都在同一时刻。迟到的包围样本只补 TF，不重复累计健康帧。
+        map_to_odom_ = map_to_base_ * odom_at_external.inverse();
+        correction_tf_stamp_ns_ = last_external_ns_;
+        pose_filter_.reset(map_to_odom_);
+    }
 }
 
 bool LocalizationNode::lidar_available_locked(std::int64_t now_ns) const {
@@ -763,6 +782,7 @@ void LocalizationNode::on_align_timer() {
     std::int64_t odom_ns = 0;
     // 人工重定位注入的是完整先验位姿，此时不该做方向约束——用户明确要的就是这一帧的解。
     bool relocalizing = false;
+    std::uint64_t external_epoch = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         match_pending_clouds_locked(std::chrono::steady_clock::now());
@@ -770,6 +790,12 @@ void LocalizationNode::on_align_timer() {
             return;
         }
         stamp_ns = matched_cloud_->cloud.stamp_ns;
+        if (accepted_correction_.source == diesel::localization::PoseSource::kExternalOdom &&
+            stamp_ns <= accepted_correction_.sample.stamp_ns) {
+            matched_cloud_.reset();
+            return;
+        }
+        external_epoch = external_correction_epoch_;
         cloud = *matched_cloud_->cloud.points;
         odom_to_base_at_cloud = matched_cloud_->odom_to_base;
         odom_ns = last_odom_ns_;
@@ -834,6 +860,10 @@ void LocalizationNode::on_align_timer() {
     if (align_ms > max_align_ms_) {
         max_align_ms_ = align_ms;
     }
+    if (external_epoch != external_correction_epoch_) {
+        // 配准在外部接管前启动，结果不得改写新校正、健康预热或质量快照。
+        return;
+    }
     diesel::localization::RegistrationSample sample;
     sample.stamp_ns = stamp_ns;
     sample.valid = admissible;
@@ -881,7 +911,7 @@ void LocalizationNode::on_align_timer() {
             accepted_correction_.observable = observability.observable;
         }
         last_registration_accepted_ = true;
-        last_align_stamp_ns_ = stamp_ns;
+        correction_tf_stamp_ns_ = stamp_ns;
         last_valid_ns_ = stamp_ns;
         has_current_external_correction_ = false;
     }
@@ -985,13 +1015,16 @@ void LocalizationNode::publish_tf() {
     const diesel::localization::HealthState state = health_status_.state;
     if ((state != diesel::localization::HealthState::kOk &&
          state != diesel::localization::HealthState::kDegraded) ||
-        !has_odom_) {
+        !has_odom_ || correction_tf_stamp_ns_ == 0) {
+        return;
+    }
+    if (accepted_correction_.source == diesel::localization::PoseSource::kExternalOdom &&
+        !external_stamp_is_fresh(correction_tf_stamp_ns_, now().nanoseconds())) {
         return;
     }
     geometry_msgs::msg::TransformStamped message;
-    // 用接纳校正的点云时间戳而不是 `now()`（audit L6 / D72）：20 Hz 的 TF 流里，位姿只在配准成功
-    // 那一刻变化，把它标成当前时刻会让下游以为「这个解是刚刚算出来的」。
-    message.header.stamp = rclcpp::Time(last_align_stamp_ns_, RCL_ROS_TIME);
+    // 使用当前校正值的量测戳，即接纳雷达云或具有同戳里程计的外部量测（D75）。
+    message.header.stamp = rclcpp::Time(correction_tf_stamp_ns_, RCL_ROS_TIME);
     message.header.frame_id = map_frame_;
     message.child_frame_id = odom_frame_;
     const Eigen::Isometry3d& transform = map_to_odom_;
@@ -1085,6 +1118,7 @@ void LocalizationNode::on_relocalize(
         last_external_ns_ = 0;
         has_current_external_correction_ = false;
         accepted_correction_ = CorrectionMetadata{};
+        correction_tf_stamp_ns_ = 0;
         last_registration_accepted_ = false;
         map_to_base_ = initial;
         map_to_odom_ = initial * odom_to_base_.inverse();

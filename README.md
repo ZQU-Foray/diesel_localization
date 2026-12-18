@@ -139,8 +139,8 @@ CI 的 `dir-layout` 作业按同一规则校验。
 为 `external` 时采用有效外部量测；为 `auto` 时**只在雷达位姿断流超过 `lidar_timeout_sec` 期间**采用，
 雷达恢复后位姿源自动翻回雷达（`decision.md` D38）。外部位姿没有可测的配准质量，
 所以它不参与残差/内点率判据，健康状态只判它是否新鲜。注意它由本体/外部位姿模块提供，
-不是本仓发布的；纯外部位姿部署（无点云）目前只保证 `state`/`pose` 可用，`map → odom`
-的 TF 打戳有已知缺口，见文末「已知缺口」。
+不是本仓发布的。纯外部位姿模式不订阅里程计，只提供 `state`/`pose`；`auto` 接管时只有取得
+外部量测同戳的规范化里程计，才发布 `map → odom`，见「TF」。
 
 本仓自己发布的 3 个话题与 1 个服务都是**相对名**，由节点 namespace 决定全名：根命名空间下即
 `/localization/state`，实机按 `/diesel/<robot>` 注入后为 `/diesel/sentry/localization/state`
@@ -168,6 +168,12 @@ include 本仓 launch 时用 `PushRosNamespace` 注入**，本仓的 `localizati
 | `camera_init → aft_mapped` | `point_lio`（启用 TF 时） | 上游频率 |
 | `base_footprint → lidar` | URDF / `robot_state_publisher`（静态） | — |
 | `base_footprint → <里程计 child_frame>` | 本体侧（URDF 静态或仿真链） | — |
+
+`map → odom` 使用实际生成该校正的量测戳。雷达采用接纳云戳；`auto` 外部接管时用外部
+量测戳处的里程计（同戳或双侧连续插值）计算校正。缺少匹配时外部 `state`/`pose` 照常
+按新鲜度和健康状态发布，暂停 TF；该量测仍新鲜且仍由外部接管时可在迟到的包围里程计到达后
+补发。旧配准不得覆盖新的外部校正；雷达重新接纳时恢复雷达校正和云戳。重复发布保留真实
+量测戳，外部量测过期或 `LOST` 时停止发相应 TF。消费者须检查 `pose_valid` 和量测年龄。
 
 里程计 `Odometry.pose` 定义为 `header.frame_id → child_frame_id`。本节点的目标为
 `odom_frame → base_frame`，按量测戳求 `T(odom←parent) · T(parent←child) · T(base←child)⁻¹`。
@@ -381,17 +387,12 @@ ascii 段里字段数不足的行、以及 x/y/z 为 NaN/inf 的点会被跳过�
 
 ## 已知缺口
 
-**本仓已知的三条行为缺口**（细节与待修清单见 [`plan.md`](plan.md) 的「模糊点与待确认项」，
+**本仓已知的行为缺口**（细节与待修清单见 [`plan.md`](plan.md) 的「模糊点与待确认项」，
 这里只写下游需要知道的契约边界）：
 
-1. **纯外部位姿部署下 `map → odom` 不可用。** `pose_source: external` 时本仓不发有意义的
-   TF（戳为 0），且「只有外部位姿、没有里程计」的配置一帧 TF 都不发——此时只能消费
-   `localization/state` 的 `pose`/`pose_valid`，**不要查 TF**。`auto` 模式下雷达断流被
-   外部位姿接管期间，TF 戳会停在最后一次配准时刻并重复发布，下游按 `now()` 查会
-   extrapolation 失败，需把 `pose_valid`/`age_sec` 作为唯一判据。
-2. **`LOST` 的 odom 断流 `reason` 可能失真**：进程曾出现过处理积压后，后续「真的没收到帧」
+1. **`LOST` 的 odom 断流 `reason` 可能失真**：进程曾出现过处理积压后，后续「真的没收到帧」
    也会被标成 `processing backlog`。排查时以 `age_sec` 与上游是否真在发为准。
-3. **`diesel_localization_relocalization` 不可用**：全局重定位只有接口骨架，推理未实现，
+2. **`diesel_localization_relocalization` 不可用**：全局重定位只有接口骨架，推理未实现，
    也没有节点引用它；当前的重定位手段只有 `localization/relocalize` 服务注入初值。
 
 ## 参考

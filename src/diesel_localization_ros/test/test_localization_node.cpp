@@ -853,6 +853,75 @@ TEST(LocalizationNodeTest, AutoPolicySwitchesBackToLidarWhenItReturns) {
     EXPECT_EQ(state.source, LocalizationState::SOURCE_SENTRY_LIDAR);
 }
 
+// E2: 同戳插值后补 TF，不重复接纳外部帧，也不能使用最新里程计冒充量测时刻。
+TEST(LocalizationNodeTest, ExternalHandoverWaitsForBracketingOdometry) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("warmup_frames", 1);
+    overrides.emplace_back("odom_timeout_sec", 2.0);
+    NodeHarness harness(overrides, 5ms);
+    SteadyRosClock clock(harness);
+    const auto stamp = harness.node().now();
+    const auto before = stamp - rclcpp::Duration(100ms);
+    const auto after = stamp + rclcpp::Duration(100ms);
+    harness.drive(150ms, 20ms, [&](std::int64_t) { harness.publish_odom_at(1.0, 0.0, before); });
+    ASSERT_GT(harness.diagnostics().odom_processed, 0U);
+    harness.drive(150ms, 20ms, [&](std::int64_t) {
+        harness.publish_external_pose_at(5.0, 0.0, stamp);
+    });
+    ASSERT_TRUE(harness.wait_until([&] {
+        const auto state = harness.last_state();
+        return state.pose_valid && state.source == LocalizationState::SOURCE_EXTERNAL_ODOM;
+    }, 500ms));
+    EXPECT_NEAR(harness.last_state().x, 5.0, 1e-6);
+    EXPECT_EQ(harness.diagnostics().tf_published, 0U);
+    harness.drive(150ms, 20ms, [&](std::int64_t) { harness.publish_odom_at(3.0, 0.0, after); });
+    geometry_msgs::msg::TransformStamped tf;
+    ASSERT_TRUE(harness.wait_until([&] { return harness.lookup_map_to_odom(&tf); }, 500ms));
+    EXPECT_EQ(rclcpp::Time(tf.header.stamp), stamp);
+    EXPECT_NEAR(tf.transform.translation.x, 3.0, 1e-6);
+    EXPECT_NEAR(harness.last_state().x, 5.0, 1e-6);
+    EXPECT_EQ(harness.diagnostics().accepted_correction.sample.stamp_ns, stamp.nanoseconds());
+}
+
+TEST(LocalizationNodeTest, ExternalHandoverDiscardsAlignmentStartedBeforeTakeover) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("warmup_frames", 1);
+    overrides.emplace_back("odom_timeout_sec", 3.0);
+    overrides.emplace_back("lidar_timeout_sec", 0.2);
+    NodeHarness harness(overrides, 1200ms, 4);
+    SteadyRosClock clock(harness);
+    const auto cloud_stamp = harness.node().now();
+    harness.drive(150ms, 20ms, [&](std::int64_t) {
+        harness.publish_odom_at(0.0, 0.0, cloud_stamp);
+        harness.publish_cloud_at(10, cloud_stamp);
+    });
+    ASSERT_TRUE(harness.wait_until([&] { return !harness.align_log()->source_sizes().empty(); },
+                                   1000ms));
+    std::this_thread::sleep_for(250ms);
+    const auto external_stamp = harness.node().now();
+    harness.drive(100ms, 20ms, [&](std::int64_t) {
+        harness.publish_odom_at(2.0, 0.0, external_stamp);
+        harness.publish_external_pose_at(5.0, 0.0, external_stamp);
+    });
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.diagnostics().accepted_correction.sample.stamp_ns ==
+               external_stamp.nanoseconds();
+    }, 500ms));
+    ASSERT_EQ(harness.diagnostics().align_runs, 0U);
+    ASSERT_TRUE(harness.wait_until([&] { return harness.diagnostics().align_runs > 0; }, 1500ms));
+    const auto diagnostics = harness.diagnostics();
+    EXPECT_EQ(diagnostics.accepted_correction.source,
+              diesel::localization::PoseSource::kExternalOdom);
+    EXPECT_EQ(diagnostics.accepted_correction.sample.stamp_ns, external_stamp.nanoseconds());
+    EXPECT_FALSE(diagnostics.last_registration_accepted);
+    geometry_msgs::msg::TransformStamped tf;
+    ASSERT_TRUE(harness.wait_until([&] { return harness.lookup_map_to_odom(&tf); }, 500ms));
+    EXPECT_EQ(rclcpp::Time(tf.header.stamp), external_stamp);
+    EXPECT_NEAR(tf.transform.translation.x, 3.0, 1e-6);
+}
+
 TEST(LocalizationNodeTest, ExternalPoseWarmupIgnoresRepeatedAndInvalidStamps) {
     TempMapDir map;
     auto overrides = map_overrides(map);

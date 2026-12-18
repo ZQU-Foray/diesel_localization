@@ -427,7 +427,8 @@
   现场插值精度、时钟切段与乱序策略待后续对应编号。
 - [x] 定位复核 D5：配准结果接纳（D72），已获独立本地验收 PASS；现场标定待补。
 - [x] 定位复核 E4：接纳校正元数据、拒绝帧时间一致性（D73），已获独立本地验收 PASS。
-- [ ] 定位复核 B6：父子帧规范化及独立 TF（D74），候选待固定套件及独立验收；实装父系/本体外参待取证。
+- [x] 定位复核 B6：父子帧规范化及独立 TF（D74），已获独立本地验收 PASS；实装父系/本体外参待取证。
+- [ ] 定位复核 E2：切源校正与同戳 TF（D75），候选待正式验证及独立验收；真实装配待取证。
 
 
 **初轮复核基准（2026-12-16）**为 `dev` @ `ec3da245e0e129b566ba43bf430cdea88eb616b3`。
@@ -451,7 +452,7 @@ M12 i6 和「Acceptance Criteria」。此项沿用复核报告编号，原 M7b �
 现场验证见「Acceptance Criteria」，其余已知缺口见 `README.md`。
 
 后续仍需确认复核报告里的 P0-2（DEGRADED 不落 LOST，属健康契约变更，必须先定
-LOST 后的恢复策略），以及「已知缺口」里外部位姿的 TF 打戳。
+LOST 后的恢复策略）；E2 见 D75。
 
 DELIVERED：5 个 package 全部位于 `src/`（仓根即 colcon 空间根），重定位包已更名为
 `diesel_localization_relocalization`。2026-10-27 按「只保留核心定位算法」移除合成仿真与
@@ -494,14 +495,7 @@ M5b 的承接方 `diesel_simulation` 已建成并取证（首次 `OK` 3.78 s、�
   见 `foray_docs/algorithm_structure.md` §12）；保留为预留配置，不参与验收
 - 2027 场地地图需赛前场地窗口实测；当前以录制包回放验证（无实车，M5 未完成）
 - 自动全局重定位（ONNX）为 P2，默认关闭；许可证决策不在本期范围
-- **已知缺口（2026-11-16 审计确认，未修复）**：纯外部位姿 / 外部位姿接管期间
-  `map → odom` 的 TF 打戳不可用——`publish_tf()`（`localization_node.cpp:812`）用只在
-  `on_align_timer()`（`:593`）赋值的 `last_align_stamp_ns_` 打戳，而 `kExternal` 策略下该
-  定时器首行即返回（`:563-565`），戳恒为 0；`:806` 的 `!has_odom_` 闸门又让「只有外部位姿」
-  的部署一帧 TF 都不发，同时 `state` 报 `OK` / `pose_valid=true`。现有三条外部位姿用例
-  （`test_localization_node.cpp:392/412/432`）无 TF 断言。**链路以雷达为主时不受影响**，
-  补齐外部位姿部署前必须修
-- **已知缺口（同上）**：`max_odom_lag_sec_`（`localization_node.cpp:452-453`）只增不减，
+- **已知缺口（2026-11-16 审计确认）**：`max_odom_lag_sec_`（`localization_node.cpp:452-453`）只增不减，
   一次处理积压会让此后所有 odom 断流的 `reason` 永久标成 `processing backlog`
 - 许可证口径不统一：`core` / `map` / `ros` 三个 `package.xml` 的 `<license>` 是 `TODO`，
   `bringup` / `relocalization` 已写 `Proprietary`；等《专利与许可证决策》结论后一次性拉平
