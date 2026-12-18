@@ -70,6 +70,11 @@ MID360 点云 ──► point_lio（仅里程计）──► T_odom_lidar
   `-DDIESEL_WITH_PCL=OFF` 时退回内置点到点 ICP（精度较低，仅用于无 PCL 环境与降级排查）。
 - **融合**：`diesel_localization_ros` 由 `T_map_lidar` 与 `T_odom_lidar` 合成
   `map → odom`，以 20 Hz 发布；`LocalizationState` 以 50 Hz 发布。
+  配准初值与校正同用点云量测戳的里程计。优先取同戳，或在前后包围样本间线性插值平移与
+  最短弧球面插值旋转。里程计历史覆盖 `odom_timeout_sec + lidar_timeout_sec`，插值不得跨越
+  `odom_timeout_sec` 的断段；没有包围样本时在点云接收后最多等待 `lidar_timeout_sec`（配准节拍检查），
+  超时丢弃并记录云戳。状态发布仍与最新里程计合成。此处时限为已有断流契约的连续性上界，
+  插值精度与实际采样间隙待录包评估。
 - **位姿滤波**：融合层对 `map → odom` 做 EKF（`decision.md` D24）。配准是 5 Hz 的离散量测，
   两次量测之间的 200 ms 全靠里程计外推；不滤波时每次配准都会让 `map → odom` 阶跃跳变。
   滤波器以「`map → odom` 在两次配准之间应保持常数」为预测模型，量测噪声按残差与各方向可观性

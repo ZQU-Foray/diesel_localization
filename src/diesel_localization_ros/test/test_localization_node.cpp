@@ -921,6 +921,22 @@ TEST(LocalizationNodeTest, MinSourcePointsParameterTakesEffect) {
     EXPECT_EQ(state.reason, "insufficient source points");
 }
 
+/// C1: a cloud arriving after the last odometry must wait for a bracketing sample.
+TEST(LocalizationNodeTest, CloudWaitsForBracketingOdometry) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("odom_timeout_sec", 2.0);
+    overrides.emplace_back("lidar_timeout_sec", 2.0);
+    NodeHarness harness(overrides, 5ms);
+    SteadyRosClock clock(harness);
+    harness.drive(300ms, 10ms, [&](std::int64_t) { harness.publish_odom(0.0, 0.0); });
+    ASSERT_GT(harness.diagnostics().odom_processed, 0U);
+    harness.drive(300ms, 20ms, [&](std::int64_t) { harness.publish_cloud(10); });
+    EXPECT_EQ(harness.diagnostics().align_runs, 0U);
+    harness.drive(300ms, 10ms, [&](std::int64_t) { harness.publish_odom(0.0, 0.0); });
+    EXPECT_TRUE(harness.wait_until([&] { return harness.diagnostics().align_runs > 0; }, 500ms));
+}
+
 /// L9 用例：1 m/s 匀速直线时 `map → odom` 必须是一条水平线。
 /// 父提交在配准结束（此处 200 ms 后）才读 odom_to_base_，于是每一次配准都把 v·Δ
 /// 记进 `map → odom`，40 次配准能漂出几米；本提交锁内快照后应当保持在毫米级。

@@ -129,7 +129,7 @@
 │   │   ├── include/diesel/localization_ros/
 │   │   │   ├── adapters.hpp           点云/里程计/外部位姿校验与转换
 │   │   │   ├── conversion.hpp         ROS ↔ core/map 类型转换
-│   │   │   ├── localization_node.hpp  主节点
+│   │   │   ├── localization_node.hpp  主节点与按戳查询的里程计历史
 │   │   │   └── map_server_node.hpp    地图服务节点
 │   │   ├── src/
 │   │   │   ├── adapters.cpp

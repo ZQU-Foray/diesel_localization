@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <functional>
+#include <iterator>
 #include <utility>
 
 namespace diesel::localization_ros {
@@ -399,6 +400,7 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
     // 激光活性用“接收时刻”判定，不用消息 stamp：实车驱动的时间戳可能与节点时钟不同源
     // （use_sim_time、传感器上电时刻），跨时钟域比较会把健康状态直接判成断流。
     last_cloud_rx_ns_ = now().nanoseconds();
+    cloud_received_at_ = std::chrono::steady_clock::now();
     has_cloud_ = true;
 }
 
@@ -442,6 +444,16 @@ void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr
     // 两次配准之间协方差随时间长大：里程计外推越久，下一帧量测就该越被重视。
     if (last_odom_ns_ > 0 && stamp_ns > last_odom_ns_) {
         pose_filter_.predict(static_cast<double>(stamp_ns - last_odom_ns_) / 1e9);
+    }
+    // Keep one predecessor beyond the retention window for interpolation at its boundary.
+    odom_history_.emplace(stamp_ns, odom_to_base);
+    const auto newest = odom_history_.rbegin()->first;
+    const double history_sec = std::max(0.0, health_config_.odom_timeout_sec) +
+                               std::max(0.0, health_config_.lidar_timeout_sec);
+    while (odom_history_.size() > 1 &&
+           static_cast<double>(newest - std::next(odom_history_.begin())->first) / 1e9 >
+               history_sec) {
+        odom_history_.erase(odom_history_.begin());
     }
     odom_to_base_ = odom_to_base;
     last_odom_ns_ = stamp_ns;
@@ -578,6 +590,39 @@ void LocalizationNode::maybe_flush_profile(std::int64_t now_ns) {
     profile_ = ProfileTotals{};
 }
 
+bool LocalizationNode::odometry_at_locked(std::int64_t stamp_ns, Eigen::Isometry3d* pose) const {
+    if (odom_history_.empty()) {
+        return false;
+    }
+    const double history_sec = std::max(0.0, health_config_.odom_timeout_sec) +
+                               std::max(0.0, health_config_.lidar_timeout_sec);
+    if (static_cast<double>(odom_history_.rbegin()->first - stamp_ns) / 1e9 > history_sec) {
+        return false;
+    }
+    const auto after = odom_history_.lower_bound(stamp_ns);
+    if (after != odom_history_.end() && after->first == stamp_ns) {
+        *pose = after->second;
+        return true;
+    }
+    if (after == odom_history_.begin() || after == odom_history_.end()) {
+        return false;
+    }
+    const auto before = std::prev(after);
+    const auto interval_ns = after->first - before->first;
+    // The configured odometry loss interval is an upper bound on continuity.
+    if (static_cast<double>(interval_ns) / 1e9 > health_config_.odom_timeout_sec) {
+        return false;
+    }
+    const double ratio = static_cast<double>(stamp_ns - before->first) / interval_ns;
+    pose->translation() = (1.0 - ratio) * before->second.translation() +
+                          ratio * after->second.translation();
+    pose->linear() = Eigen::Quaterniond(before->second.linear())
+                         .slerp(ratio, Eigen::Quaterniond(after->second.linear()))
+                         .normalized()
+                         .toRotationMatrix();
+    return true;
+}
+
 void LocalizationNode::on_align_timer() {
     if (policy_ == diesel::localization::PoseSourcePolicy::kExternal) {
         return;
@@ -599,18 +644,27 @@ void LocalizationNode::on_align_timer() {
     bool relocalizing = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!has_map_ || !has_cloud_ || !has_odom_) {
+        if (!has_map_ || !has_cloud_) {
+            return;
+        }
+        stamp_ns = latest_cloud_stamp_ns_;
+        if (!odometry_at_locked(stamp_ns, &odom_to_base_at_cloud)) {
+            const double waited_sec = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - cloud_received_at_).count();
+            if (waited_sec >= health_config_.lidar_timeout_sec) {
+                has_cloud_ = false;
+                RCLCPP_WARN(get_logger(), "丢弃点云：缺少云戳 %ld 的同戳或连续包围里程计",
+                            static_cast<long>(stamp_ns));
+            }
             return;
         }
         cloud = latest_cloud_;
-        stamp_ns = latest_cloud_stamp_ns_;
         odom_ns = last_odom_ns_;
         // 在放锁之前就把这一帧记成「已消费」并留下它的时间戳（audit L6）：父提交在配准结束
         // 之后才清 `has_cloud_`，于是配准期间到达的新帧被当成「已消费」丢掉；TF 需要的
         // 「这帧点云的时刻」也在这里唯一地确定下来，后面不再受 `now()` 影响。
         has_cloud_ = false;
         last_align_stamp_ns_ = stamp_ns;
-        odom_to_base_at_cloud = odom_to_base_;
         map_to_odom_origin = map_to_odom_.translation();
         if (relocalize_pending_.exchange(false)) {
             guess = pending_map_to_base_;
