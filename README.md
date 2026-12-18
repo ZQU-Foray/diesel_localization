@@ -317,9 +317,14 @@ ascii 段里字段数不足的行、以及 x/y/z 为 NaN/inf 的点会被跳过�
 公开 source 仍按位姿源可用性仲裁；拒绝时公开协方差仍按前述未知质量契约，
 不将历史接纳质量视为拒绝帧的实测质量。
 
-`LOST` 的 `reason` 区分三种成因：`no odometry received`（从未收到里程计）、
-`odometry stale: <age>s (no samples)`（真的没有新帧）、
-`odometry stale: <age>s (processing backlog <lag>s)`（帧在队列里积压，即本节点处理不及）。
+`LOST` 的里程计判据使用最新有效量测戳，`reason` 同时区分独立观察到的时序证据（D76）：
+`no odometry received`（从未观察到回调）、`no valid odometry`（尚无有效量测）、
+`odometry stale: <age>s (no samples)`（单调时钟上回调停止超过时限）、
+`odometry stale: <age>s (processing backlog <lag>s)`（近期回调内处理延迟超限）、
+`measurement stamp stale; callback recent/arrival unknown`（量测过期但近期有回调或缺少到达证据），
+以及未来戳或节点时钟与单调时钟经过时长明显不一致。回调停止只说明本节点观察范围内无新回调，
+无法区分上游断发、传输延迟和执行器回调前的排队。单调接收/处理时刻、量测戳和处理时节点时钟
+分别记录；历史消息年龄峰值仅统计，不参与归因。已处于里程计超时 LOST 时可更新诊断原因，恢复仍依显式重定位。
 
 `DEGRADED`/`OK` 的残差与内点率判据只适用于带配准质量的位姿源；外部位姿没有可测质量，
 在有外部位姿的配置里健康状态只判新鲜度，`confidence` 按状态给 0.5/1.0（`decision.md` D38）。
@@ -390,9 +395,7 @@ ascii 段里字段数不足的行、以及 x/y/z 为 NaN/inf 的点会被跳过�
 **本仓已知的行为缺口**（细节与待修清单见 [`plan.md`](plan.md) 的「模糊点与待确认项」，
 这里只写下游需要知道的契约边界）：
 
-1. **`LOST` 的 odom 断流 `reason` 可能失真**：进程曾出现过处理积压后，后续「真的没收到帧」
-   也会被标成 `processing backlog`。排查时以 `age_sec` 与上游是否真在发为准。
-2. **`diesel_localization_relocalization` 不可用**：全局重定位只有接口骨架，推理未实现，
+1. **`diesel_localization_relocalization` 不可用**：全局重定位只有接口骨架，推理未实现，
    也没有节点引用它；当前的重定位手段只有 `localization/relocalize` 服务注入初值。
 
 ## 参考

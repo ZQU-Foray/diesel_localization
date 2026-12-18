@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace diesel::localization {
@@ -63,18 +64,28 @@ struct HealthStatus {
     std::string reason;
 };
 
-/// 有状态健康监视器。非线程安全，由节点在单线程内调用。
+/// 由里程计接收端独立提供的时序证据（秒，D76）。缺值表示未观测到该项证据。
+struct OdometryTiming {
+    /// 单调时钟上的最近一次回调到达年龄；+inf 表示已观测但从未进入回调。
+    std::optional<double> arrival_age_sec;
+    /// 自最近有效处理以来，节点时钟经过时长减单调时钟经过时长。
+    std::optional<double> clock_elapsed_delta_sec;
+};
+
+/// 有状态健康监视器。非线程安全，由节点在互斥区内调用。
 class HealthMonitor {
   public:
     explicit HealthMonitor(HealthConfig config = {});
 
     /// 输入最近一帧配准结果、当前时间与最近一次里程计时间。
-    /// `last_odom_ns == 0` 表示尚未收到里程计。
-    /// `odom_backlog_sec` 是最近一个窗口内「里程计帧在队列里等了多久」的最大值：
-    /// 它把「根本没有里程计」和「里程计来了但 executor 忙着配准、没人处理」区分开，
-    /// 否则两种完全不同的故障会共用同一句 reason（decision.md D30）。
+    /// `last_odom_ns == 0` 表示尚无有效里程计量测。消息戳只用于量测新鲜度判定。
+    /// `odom_backlog_sec` 是近期独立观察到的处理延迟，不能传入消息年龄或历史峰值。
+    /// 缺少回调到达证据时只报告量测过期，不推断未收到样本（D76）。
     HealthStatus update(const RegistrationSample& sample, Timestamp now_ns, Timestamp last_odom_ns,
-                        double odom_backlog_sec = 0.0);
+                        double odom_backlog_sec = 0.0, const OdometryTiming& timing = {});
+
+    /// 用与 update 相同的量测年龄判据检查里程计，包括超容差的未来戳。
+    bool odometry_stale(Timestamp now_ns, Timestamp last_odom_ns) const;
 
     /// 显式进入 LOST，幂等。用于没有配准帧可喂的失效（地图没加载成功、TF 查不到等）：
     /// 这类故障在 update() 里永远进不来，健康状态会永久停在 INITIALIZING。

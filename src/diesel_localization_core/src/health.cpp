@@ -43,19 +43,33 @@ double clamp01(double value) {
     return std::clamp(value, 0.0, 1.0);
 }
 
-/// 里程计失效有三种完全不同的成因，必须能被现场区分开（decision.md D30）：
-/// 从来没收到过 / 收到过但现在长时间没新帧 / 帧在队列里积压着没人处理。
-/// 第三种是「本节点算得太慢」，把它写成 odometry timeout 会把排查方向直接带偏。
-std::string odom_failure_reason(double odom_age_sec, double odom_backlog_sec, double timeout_sec) {
-    if (!std::isfinite(odom_age_sec)) {
+/// 量测年龄、回调到达与处理耗时是独立证据（D76）。
+std::string odom_failure_reason(Timestamp now_ns, Timestamp last_odom_ns, double odom_age_sec,
+                                double odom_backlog_sec, double timeout_sec,
+                                const OdometryTiming& timing) {
+    if (last_odom_ns > now_ns && !std::isfinite(odom_age_sec)) {
+        return "odometry timestamp ahead of node clock";
+    }
+    if (timing.clock_elapsed_delta_sec &&
+        std::abs(*timing.clock_elapsed_delta_sec) > to_seconds(kTimestampSkewToleranceNs)) {
+        return "odometry stale: node clock discontinuity or rate mismatch";
+    }
+    if (last_odom_ns <= 0 && timing.arrival_age_sec &&
+        std::isinf(*timing.arrival_age_sec)) {
         return "no odometry received";
     }
-    char text[128];
-    if (odom_backlog_sec > 0.5 * timeout_sec) {
+    char text[160];
+    if (last_odom_ns <= 0) {
+        std::snprintf(text, sizeof(text), "no valid odometry (%s)",
+                      timing.arrival_age_sec ? "callback observed" : "arrival unknown");
+    } else if (odom_backlog_sec > 0.5 * timeout_sec) {
         std::snprintf(text, sizeof(text), "odometry stale: %.3fs (processing backlog %.3fs)",
                       odom_age_sec, odom_backlog_sec);
-    } else {
+    } else if (timing.arrival_age_sec && *timing.arrival_age_sec > timeout_sec) {
         std::snprintf(text, sizeof(text), "odometry stale: %.3fs (no samples)", odom_age_sec);
+    } else {
+        std::snprintf(text, sizeof(text), "odometry stale: %.3fs (measurement stamp stale; %s)",
+                      odom_age_sec, timing.arrival_age_sec ? "callback recent" : "arrival unknown");
     }
     return text;
 }
@@ -190,8 +204,14 @@ SampleQuality evaluate_quality(const RegistrationSample& sample, const HealthCon
 
 } // namespace
 
+bool HealthMonitor::odometry_stale(Timestamp now_ns, Timestamp last_odom_ns) const {
+    const double age = age_seconds(now_ns, last_odom_ns);
+    return !std::isfinite(age) || age > config_.odom_timeout_sec;
+}
+
 HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp now_ns,
-                                   Timestamp last_odom_ns, double odom_backlog_sec) {
+                                   Timestamp last_odom_ns, double odom_backlog_sec,
+                                   const OdometryTiming& timing) {
     if (start_ns_ == 0) {
         start_ns_ = now_ns;
         state_since_ns_ = now_ns;
@@ -199,11 +219,14 @@ HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp n
 
     // 里程计断流是最高优先级失效：没有 odom 就没有 map->odom 的合成基础。
     const double odom_age = age_seconds(now_ns, last_odom_ns);
-    if (!std::isfinite(odom_age) || odom_age > config_.odom_timeout_sec) {
+    if (odometry_stale(now_ns, last_odom_ns)) {
+        const auto reason = odom_failure_reason(now_ns, last_odom_ns, odom_age, odom_backlog_sec,
+                                                config_.odom_timeout_sec, timing);
         if (state_ != HealthState::kLost) {
-            transition(HealthState::kLost,
-                       odom_failure_reason(odom_age, odom_backlog_sec, config_.odom_timeout_sec),
-                       now_ns);
+            transition(HealthState::kLost, reason, now_ns);
+        } else if (reason_.rfind("odometry stale:", 0) == 0) {
+            // 只更新已失效里程计的诊断；LOST 粘滞和其他首发故障原因保持。
+            reason_ = reason;
         }
         last_confidence_ = 0.0;
         return snapshot(now_ns);

@@ -52,7 +52,8 @@ class SteadyRosClock {
             while (!stop_.load(std::memory_order_relaxed)) {
                 const auto elapsed = std::chrono::steady_clock::now() - start;
                 const auto now_ns =
-                    epoch_ns + std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+                    epoch_ns + std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() +
+                    offset_ns_.load(std::memory_order_relaxed);
                 for (const auto& clock : clocks_) {
                     std::lock_guard<std::mutex> lock(clock->get_clock_mutex());
                     error_ = rcl_set_ros_time_override(clock->get_clock_handle(), now_ns);
@@ -63,6 +64,10 @@ class SteadyRosClock {
                 std::this_thread::sleep_for(kClockPeriod);
             }
         });
+    }
+
+    void jump_by(std::chrono::nanoseconds offset) {
+        offset_ns_.fetch_add(offset.count(), std::memory_order_relaxed);
     }
 
     ~SteadyRosClock() {
@@ -80,6 +85,7 @@ class SteadyRosClock {
 
     std::array<rclcpp::Clock::SharedPtr, 2> clocks_;
     std::atomic_bool stop_{false};
+    std::atomic<std::int64_t> offset_ns_{0};
     rcl_ret_t error_{RCL_RET_OK};
     std::thread ticker_;
 };
@@ -920,6 +926,106 @@ TEST(LocalizationNodeTest, ExternalHandoverDiscardsAlignmentStartedBeforeTakeove
     ASSERT_TRUE(harness.wait_until([&] { return harness.lookup_map_to_odom(&tf); }, 500ms));
     EXPECT_EQ(rclcpp::Time(tf.header.stamp), external_stamp);
     EXPECT_NEAR(tf.transform.translation.x, 3.0, 1e-6);
+}
+
+// F3: old measurements arriving now are not an input outage; the historical message-age peak
+// remains available, but cannot mislabel a later genuine callback outage after recovery.
+TEST(LocalizationNodeTest, OldOdometryStampAndLaterCallbackOutageHaveDifferentReasons) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("warmup_frames", 1);
+    overrides.emplace_back("odom_timeout_sec", 0.5);
+    overrides.emplace_back("lidar_timeout_sec", 2.0);
+    NodeHarness harness(overrides, 5ms);
+    SteadyRosClock clock(harness);
+    const auto old = harness.node().now() - rclcpp::Duration::from_seconds(2.846);
+    harness.drive(100ms, 10ms, [&](std::int64_t) { harness.publish_odom_at(0.0, 0.0, old); });
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.last_state().reason.find("measurement stamp stale; callback recent") !=
+               std::string::npos;
+    }, 500ms));
+    ASSERT_TRUE(harness.wait_until([&] {
+        const auto d = harness.diagnostics();
+        return d.last_odom_processed_steady_ns >= d.last_odom_arrival_steady_ns;
+    }, 200ms));
+    const auto old_diag = harness.diagnostics();
+    EXPECT_GT(old_diag.max_odom_lag_sec, 2.8);
+    EXPECT_LT(old_diag.recent_odom_backlog_sec, 0.25);
+    EXPECT_EQ(old_diag.last_odom_measurement_ns, old.nanoseconds());
+    EXPECT_GT(old_diag.last_odom_arrival_steady_ns, 0);
+    EXPECT_GE(old_diag.last_odom_processed_steady_ns, old_diag.last_odom_arrival_steady_ns);
+
+    const auto fresh = harness.node().now();
+    harness.drive(100ms, 10ms, [&](std::int64_t) {
+        harness.publish_odom_at(0.0, 0.0, fresh);
+        harness.publish_cloud_at(10, fresh);
+    });
+    ASSERT_TRUE(harness.wait_until([&] { return harness.last_state().pose_valid; }, 400ms));
+    ASSERT_TRUE(harness.wait_until([&] {
+        const auto state = harness.last_state();
+        return state.state == LocalizationState::STATE_LOST &&
+               state.reason.find("no samples") != std::string::npos;
+    }, 1200ms));
+    const auto final_diag = harness.diagnostics();
+    EXPECT_NE(harness.last_state().reason.find("no samples"), std::string::npos);
+    EXPECT_EQ(harness.last_state().reason.find("processing backlog"), std::string::npos);
+    EXPECT_GT(final_diag.max_odom_lag_sec, 2.8);
+    EXPECT_DOUBLE_EQ(final_diag.recent_odom_backlog_sec, 0.0);
+}
+
+TEST(LocalizationNodeTest, SlowAlignmentHealthUsesOdometryProcessedDuringAlignment) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("warmup_frames", 1);
+    overrides.emplace_back("odom_timeout_sec", 0.3);
+    overrides.emplace_back("lidar_timeout_sec", 2.0);
+    NodeHarness harness(overrides, 850ms, 4);
+    SteadyRosClock clock(harness);
+    const auto stamp = harness.node().now();
+    harness.drive(100ms, 10ms, [&](std::int64_t) {
+        harness.publish_odom_at(0.0, 0.0, stamp);
+        harness.publish_cloud_at(10, stamp);
+    });
+    bool completed = false;
+    harness.drive(1300ms, 10ms, [&](std::int64_t) {
+        harness.publish_odom(0.0, 0.0);
+        completed = completed || harness.diagnostics().align_runs > 0;
+    });
+    ASSERT_TRUE(completed);
+    const auto diag = harness.diagnostics();
+    EXPECT_GT(diag.last_odom_measurement_ns - stamp.nanoseconds(), 800000000LL);
+    EXPECT_TRUE(diag.last_registration_accepted);
+    EXPECT_EQ(diag.accepted_correction.sample.stamp_ns, stamp.nanoseconds());
+    EXPECT_TRUE(harness.last_state().pose_valid);
+    EXPECT_FALSE(harness.has_reason("odometry stale"));
+}
+
+TEST(LocalizationNodeTest, ForwardClockJumpDoesNotReportCallbackOutage) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("warmup_frames", 1);
+    overrides.emplace_back("odom_timeout_sec", 0.5);
+    overrides.emplace_back("lidar_timeout_sec", 2.0);
+    NodeHarness harness(overrides, 5ms);
+    SteadyRosClock clock(harness);
+    const auto stamp = harness.node().now();
+    harness.drive(100ms, 10ms, [&](std::int64_t) {
+        harness.publish_odom_at(0.0, 0.0, stamp);
+        harness.publish_cloud_at(10, stamp);
+    });
+    ASSERT_TRUE(harness.wait_until([&] { return harness.last_state().pose_valid; }, 350ms));
+    // Re-prime arrival just before the clock step so this cannot be a real callback outage.
+    const auto before = harness.diagnostics().odom_processed;
+    harness.publish_odom(0.0, 0.0);
+    ASSERT_TRUE(harness.wait_until([&] { return harness.diagnostics().odom_processed > before; },
+                                  150ms));
+    clock.jump_by(3s);
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.last_state().state == LocalizationState::STATE_LOST;
+    }, 200ms));
+    EXPECT_EQ(harness.last_state().reason,
+              "odometry stale: node clock discontinuity or rate mismatch");
+    EXPECT_FALSE(harness.last_state().pose_valid);
 }
 
 TEST(LocalizationNodeTest, ExternalPoseWarmupIgnoresRepeatedAndInvalidStamps) {

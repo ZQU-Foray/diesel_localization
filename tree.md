@@ -61,7 +61,7 @@
 │   │   ├── cmake/diesel_localization_coreConfig.cmake.in
 │   │   ├── include/diesel/localization/
 │   │   │   ├── geometry.hpp           SE(3)/yaw/坐标变换
-│   │   │   ├── health.hpp             健康状态机与位姿源仲裁
+│   │   │   ├── health.hpp             健康状态机、里程计时序证据与位姿源仲裁
 │   │   │   ├── manifest.hpp           地图 manifest 解析/校验
 │   │   │   ├── pose.hpp               Pose3D / RegistrationSample 等值类型
 │   │   │   ├── pose_ekf.hpp           融合层 6 维误差状态 EKF
@@ -142,7 +142,7 @@
 │   │       ├── localization_node_test_support.hpp  节点级测试夹具（临时地图/注入后端/话题驱动）
 │   │       ├── test_adapters.cpp
 │   │       ├── test_conversion.cpp
-│   │       ├── test_localization_node.cpp          在进程内验证主节点状态、配准及接纳、配对时序、位姿仲裁和切源 TF
+│   │       ├── test_localization_node.cpp          在进程内验证主节点状态、配准及接纳、配对时序、位姿仲裁、切源 TF 和超时归因
 │   │       └── test_localization_node_map_errors.cpp  地图不可用时一帧 TF 都不发
 │   │
 │   ├── diesel_localization_relocalization/  全局重定位骨架（接口就位、推理未实现，P2 预留，默认 OFF）

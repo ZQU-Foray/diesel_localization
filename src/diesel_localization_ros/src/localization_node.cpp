@@ -16,6 +16,7 @@
 #include <cmath>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -37,6 +38,18 @@ constexpr double kDefaultStateRateHz = 50.0;
 constexpr double kDefaultTfRateHz = 20.0;
 constexpr double kDefaultAlignRateHz = 5.0;
 constexpr double kDefaultObstacleRateHz = 10.0;
+
+std::int64_t steady_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// 回调组互斥，任何提前拒绝也必须清除正在处理标记。
+struct OdomCallbackCompletion {
+    std::atomic<std::int64_t>& pending;
+    ~OdomCallbackCompletion() { pending.store(0); }
+};
 
 diesel::localization::PoseSourcePolicy parse_policy(const std::string& value) {
     if (value == "lidar") {
@@ -496,6 +509,10 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
 void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr odometry) {
     // 进入即计数，且不持锁：若在锁后才累加，「进入次数」就永远等于「处理次数」，
     // 反而看不出帧在队列里等过头（decision.md D29）。
+    const auto arrival_ns = steady_now_ns();
+    last_odom_arrival_steady_ns_.store(arrival_ns);
+    odom_pending_steady_ns_.store(arrival_ns);
+    const OdomCallbackCompletion callback_completion{odom_pending_steady_ns_};
     odom_received_.fetch_add(1, std::memory_order_relaxed);
     std::string error;
     if (!validate_odometry(*odometry, &error)) {
@@ -559,11 +576,44 @@ void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr
     ++odom_processed_;
     match_pending_clouds_locked(std::chrono::steady_clock::now());
     match_external_correction_locked(now().nanoseconds());
-    // 处理时刻与消息时间戳同为节点时钟，可以直接相减：这个差就是「帧在队列里等了多久」。
-    const double lag_sec = static_cast<double>(now().nanoseconds() - stamp_ns) / 1e9;
-    if (lag_sec > max_odom_lag_sec_) {
-        max_odom_lag_sec_ = lag_sec;
+    last_odom_processed_steady_ns_ = steady_now_ns();
+    last_odom_processed_ros_ns_ = now().nanoseconds();
+    last_odom_processing_delay_sec_ =
+        static_cast<double>(last_odom_processed_steady_ns_ - arrival_ns) / 1e9;
+    // 消息年龄包含传感器时基和上游传输，只保留峰值作历史统计。
+    const double lag_sec = static_cast<double>(last_odom_processed_ros_ns_ - stamp_ns) / 1e9;
+    max_odom_lag_sec_ = std::max(max_odom_lag_sec_, lag_sec);
+}
+
+double LocalizationNode::recent_odom_backlog_locked(std::int64_t steady_ns) const {
+    double delay = 0.0;
+    if (last_odom_processed_steady_ns_ > 0 &&
+        static_cast<double>(steady_ns - last_odom_processed_steady_ns_) / 1e9 <=
+            health_config_.odom_timeout_sec) {
+        delay = last_odom_processing_delay_sec_;
     }
+    const auto pending = odom_pending_steady_ns_.load();
+    if (pending > 0) {
+        delay = std::max(delay, static_cast<double>(steady_ns - pending) / 1e9);
+    }
+    return delay;
+}
+
+void LocalizationNode::update_lidar_health_locked(
+    const diesel::localization::RegistrationSample& sample, std::int64_t now_ns) {
+    const auto steady_ns = steady_now_ns();
+    const auto arrival = last_odom_arrival_steady_ns_.load();
+    diesel::localization::OdometryTiming timing;
+    timing.arrival_age_sec = arrival > 0
+                                 ? std::max(0.0, static_cast<double>(steady_ns - arrival) / 1e9)
+                                 : std::numeric_limits<double>::infinity();
+    if (last_odom_processed_steady_ns_ > 0) {
+        timing.clock_elapsed_delta_sec =
+            static_cast<double>(now_ns - last_odom_processed_ros_ns_) / 1e9 -
+            static_cast<double>(steady_ns - last_odom_processed_steady_ns_) / 1e9;
+    }
+    health_status_ = health_.update(sample, now_ns, last_odom_ns_,
+                                    recent_odom_backlog_locked(steady_ns), timing);
 }
 
 void LocalizationNode::on_external_pose(
@@ -779,7 +829,6 @@ void LocalizationNode::on_align_timer() {
     // 掩码会给出与下游对不上的结论（审计 L15）。同样在放锁前快照。
     Eigen::Vector3d map_to_odom_origin = Eigen::Vector3d::Zero();
     std::int64_t stamp_ns = 0;
-    std::int64_t odom_ns = 0;
     // 人工重定位注入的是完整先验位姿，此时不该做方向约束——用户明确要的就是这一帧的解。
     bool relocalizing = false;
     std::uint64_t external_epoch = 0;
@@ -798,7 +847,6 @@ void LocalizationNode::on_align_timer() {
         external_epoch = external_correction_epoch_;
         cloud = *matched_cloud_->cloud.points;
         odom_to_base_at_cloud = matched_cloud_->odom_to_base;
-        odom_ns = last_odom_ns_;
         // 只消费快照的已匹配帧，后续点云可以在慢配准期间继续匹配（D70）。
         matched_cloud_.reset();
         map_to_odom_origin = map_to_odom_.translation();
@@ -873,11 +921,8 @@ void LocalizationNode::on_align_timer() {
     sample.source_points = cloud.size();
     sample.condition_number = observability_enabled ? observability.condition_number : 0.0;
     sample.unobservable_count = observability_enabled ? observability.unobservable_count : 0;
-    // 健康评估以当前时间进行：odom_ns 是最近一次里程计时间戳，更新快于点云，
-    // 与点云时间戳相比会天然反序，若直接传入会误判为里程计断流。
-    const std::int64_t eval_ns = now().nanoseconds();
-    // 把里程计积压一并交给状态机：同一句「odom 过期」必须能区分「没数据」和「来不及处理」。
-    health_status_ = health_.update(sample, eval_ns, odom_ns, max_odom_lag_sec_);
+    // 配准已结束并重新持锁：健康判活用现在的最新有效里程计，校正仍用开算时的同云戳快照。
+    update_lidar_health_locked(sample, now().nanoseconds());
 
     // LOST 粘滞：只有人工重定位 reset 后才重新接受配准结果。
     last_registration_accepted_ = false;
@@ -956,14 +1001,13 @@ void LocalizationNode::publish_state() {
         // 这类故障还没有任何配准证据，`ever_ok()` 为假，TF 补上后健康状态机会自恢复（D57）。
         health_status_ = health_.enter_lost("tf unavailable: " + tf_error, now_ns);
     } else if (check_lidar_health && has_odom_ && health_config_.odom_timeout_sec > 0.0 &&
-               static_cast<double>(now_ns - last_odom_ns_) / 1e9 >
-                   health_config_.odom_timeout_sec) {
+               health_.odometry_stale(now_ns, last_odom_ns_)) {
         diesel::localization::RegistrationSample sample;
         sample.stamp_ns = now_ns;
         sample.valid = false;
         sample.mean_residual_m = 0.0;
         sample.inlier_ratio = 0.0;
-        health_status_ = health_.update(sample, now_ns, last_odom_ns_, max_odom_lag_sec_);
+        update_lidar_health_locked(sample, now_ns);
     } else if (check_lidar_health && has_odom_ && !lidar_available) {
         // 激光断流：点云停下后配准回调不再运行（无已匹配点云时提前 return），
         // 若这里不显式喂不可用样本，健康状态会冻结在 OK，TF 会按旧 map→odom 继续外推，
@@ -973,7 +1017,7 @@ void LocalizationNode::publish_state() {
         sample.valid = false;
         sample.mean_residual_m = 0.0;
         sample.inlier_ratio = 0.0;
-        health_status_ = health_.update(sample, now_ns, last_odom_ns_, max_odom_lag_sec_);
+        update_lidar_health_locked(sample, now_ns);
     }
 
     diesel::localization::Pose3D pose;
@@ -1046,6 +1090,12 @@ LocalizationNode::Diagnostics LocalizationNode::diagnostics() {
     snapshot.odom_received = odom_received_.load(std::memory_order_relaxed);
     snapshot.odom_processed = odom_processed_;
     snapshot.max_odom_lag_sec = max_odom_lag_sec_;
+    snapshot.last_odom_arrival_steady_ns = last_odom_arrival_steady_ns_.load();
+    snapshot.last_odom_processed_steady_ns = last_odom_processed_steady_ns_;
+    snapshot.last_odom_measurement_ns = last_odom_ns_;
+    snapshot.last_odom_processed_ros_ns = last_odom_processed_ros_ns_;
+    snapshot.last_odom_processing_delay_sec = last_odom_processing_delay_sec_;
+    snapshot.recent_odom_backlog_sec = recent_odom_backlog_locked(steady_now_ns());
     snapshot.align_runs = align_runs_;
     snapshot.max_align_ms = max_align_ms_;
     snapshot.tf_published = tf_published_;

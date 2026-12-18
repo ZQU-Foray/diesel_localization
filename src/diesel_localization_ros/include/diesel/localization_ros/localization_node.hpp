@@ -69,8 +69,15 @@ class LocalizationNode : public rclcpp::Node {
         std::uint64_t odom_received{0};
         /// 完成状态更新的里程计帧数；与上一项之差即被丢弃的帧数。
         std::uint64_t odom_processed{0};
-        /// 处理里程计帧时 `now - header.stamp` 的峰值（秒）。两者都是节点时钟，可直接相减。
+        /// 处理时消息年龄峰值（秒），包含上游时基差，仅用于历史统计。
         double max_odom_lag_sec{0.0};
+        /// 最近回调到达、有效处理完成的单调时钟戳，以及有效量测与处理的节点时钟戳。
+        std::int64_t last_odom_arrival_steady_ns{0};
+        std::int64_t last_odom_processed_steady_ns{0};
+        std::int64_t last_odom_measurement_ns{0};
+        std::int64_t last_odom_processed_ros_ns{0};
+        double last_odom_processing_delay_sec{0.0};
+        double recent_odom_backlog_sec{0.0};
         /// 实际发生的配准次数，无论后端是真配准还是注入的桩。
         std::uint64_t align_runs{0};
         /// 单次配准耗时峰值（毫秒，steady_clock）。
@@ -94,6 +101,10 @@ class LocalizationNode : public rclcpp::Node {
     void on_align_timer();
     bool odometry_at_locked(std::int64_t stamp_ns, Eigen::Isometry3d* pose) const;
     void match_pending_clouds_locked(std::chrono::steady_clock::time_point now);
+    /// D76：在状态锁内基于最新有效里程计及独立到达/处理证据判活。
+    void update_lidar_health_locked(const diesel::localization::RegistrationSample& sample,
+                                    std::int64_t now_ns);
+    double recent_odom_backlog_locked(std::int64_t steady_now_ns) const;
     void match_external_correction_locked(std::int64_t now_ns);
     void on_obstacle_timer();
     void
@@ -269,7 +280,12 @@ class LocalizationNode : public rclcpp::Node {
     /// Diagnostics 的计数成员。`odom_received_` 用原子量：它要在持有 `mutex_` 之前累加，
     /// 否则「进入次数」就等价于「处理次数」，区分不出排队与丢弃。其余计数都在 `mutex_` 内更新。
     std::atomic<std::uint64_t> odom_received_{0};
+    std::atomic<std::int64_t> last_odom_arrival_steady_ns_{0};
+    std::atomic<std::int64_t> odom_pending_steady_ns_{0};
     std::uint64_t odom_processed_{0};
+    std::int64_t last_odom_processed_steady_ns_{0};
+    std::int64_t last_odom_processed_ros_ns_{0};
+    double last_odom_processing_delay_sec_{0.0};
     double max_odom_lag_sec_{0.0};
     std::uint64_t align_runs_{0};
     double max_align_ms_{0.0};
