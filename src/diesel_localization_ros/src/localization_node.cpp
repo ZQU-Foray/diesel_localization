@@ -395,13 +395,31 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
-    latest_cloud_ = std::move(points);
+    latest_cloud_ = std::make_shared<const diesel::localization_map::PointCloud>(std::move(points));
     latest_cloud_stamp_ns_ = stamp_ns;
     // 激光活性用“接收时刻”判定，不用消息 stamp：实车驱动的时间戳可能与节点时钟不同源
     // （use_sim_time、传感器上电时刻），跨时钟域比较会把健康状态直接判成断流。
     last_cloud_rx_ns_ = now().nanoseconds();
-    cloud_received_at_ = std::chrono::steady_clock::now();
-    has_cloud_ = true;
+    const auto received_at = std::chrono::steady_clock::now();
+    match_pending_clouds_locked(received_at);
+    PendingCloud pending{latest_cloud_, stamp_ns, received_at};
+    Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+    if (odometry_at_locked(stamp_ns, &pose)) {
+        matched_cloud_ = MatchedCloud{std::move(pending), pose};
+        pending_clouds_.clear();
+    } else if (health_config_.lidar_timeout_sec > 0.0) {
+        // 与点云订阅使用相同的 SensorDataQoS 深度，限制积压；已匹配帧独立保留。
+        const auto depth = rclcpp::SensorDataQoS().get_rmw_qos_profile().depth;
+        if (pending_clouds_.size() >= depth) {
+            RCLCPP_WARN(get_logger(), "待匹配点云队列满，丢弃云戳 %ld",
+                        static_cast<long>(pending_clouds_.front().stamp_ns));
+            pending_clouds_.pop_front();
+        }
+        pending_clouds_.push_back(std::move(pending));
+    } else {
+        RCLCPP_WARN(get_logger(), "丢弃点云：云戳 %ld 缺少包围里程计且等待已禁用",
+                    static_cast<long>(stamp_ns));
+    }
 }
 
 void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr odometry) {
@@ -459,6 +477,7 @@ void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr
     last_odom_ns_ = stamp_ns;
     has_odom_ = true;
     ++odom_processed_;
+    match_pending_clouds_locked(std::chrono::steady_clock::now());
     // 处理时刻与消息时间戳同为节点时钟，可以直接相减：这个差就是「帧在队列里等了多久」。
     const double lag_sec = static_cast<double>(now().nanoseconds() - stamp_ns) / 1e9;
     if (lag_sec > max_odom_lag_sec_) {
@@ -528,7 +547,7 @@ void LocalizationNode::on_external_pose(
 }
 
 bool LocalizationNode::lidar_available_locked(std::int64_t now_ns) const {
-    // 「可用」= 时限内收到过点云。不用 has_cloud_：配准消费掉它之后雷达仍然是活的。
+    // 「可用」= 时限内收到过点云。不用配准队列：配准消费掉它之后雷达仍然是活的。
     if (last_cloud_rx_ns_ <= 0) {
         return false;
     }
@@ -623,6 +642,26 @@ bool LocalizationNode::odometry_at_locked(std::int64_t stamp_ns, Eigen::Isometry
     return true;
 }
 
+void LocalizationNode::match_pending_clouds_locked(std::chrono::steady_clock::time_point now) {
+    for (auto it = pending_clouds_.begin(); it != pending_clouds_.end();) {
+        const double waited_sec = std::chrono::duration<double>(now - it->received_at).count();
+        if (waited_sec > health_config_.lidar_timeout_sec) {
+            RCLCPP_WARN(get_logger(), "丢弃点云：云戳 %ld 等待包围里程计超时",
+                        static_cast<long>(it->stamp_ns));
+            it = pending_clouds_.erase(it);
+            continue;
+        }
+        Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+        if (odometry_at_locked(it->stamp_ns, &pose)) {
+            // 保留最新已匹配帧，淘汰比它更早到达的帧；未匹配的新帧继续等待。
+            matched_cloud_ = MatchedCloud{*it, pose};
+            it = pending_clouds_.erase(pending_clouds_.begin(), std::next(it));
+        } else {
+            ++it;
+        }
+    }
+}
+
 void LocalizationNode::on_align_timer() {
     if (policy_ == diesel::localization::PoseSourcePolicy::kExternal) {
         return;
@@ -644,26 +683,16 @@ void LocalizationNode::on_align_timer() {
     bool relocalizing = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!has_map_ || !has_cloud_) {
+        match_pending_clouds_locked(std::chrono::steady_clock::now());
+        if (!has_map_ || !matched_cloud_) {
             return;
         }
-        stamp_ns = latest_cloud_stamp_ns_;
-        if (!odometry_at_locked(stamp_ns, &odom_to_base_at_cloud)) {
-            const double waited_sec = std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - cloud_received_at_).count();
-            if (waited_sec >= health_config_.lidar_timeout_sec) {
-                has_cloud_ = false;
-                RCLCPP_WARN(get_logger(), "丢弃点云：缺少云戳 %ld 的同戳或连续包围里程计",
-                            static_cast<long>(stamp_ns));
-            }
-            return;
-        }
-        cloud = latest_cloud_;
+        stamp_ns = matched_cloud_->cloud.stamp_ns;
+        cloud = *matched_cloud_->cloud.points;
+        odom_to_base_at_cloud = matched_cloud_->odom_to_base;
         odom_ns = last_odom_ns_;
-        // 在放锁之前就把这一帧记成「已消费」并留下它的时间戳（audit L6）：父提交在配准结束
-        // 之后才清 `has_cloud_`，于是配准期间到达的新帧被当成「已消费」丢掉；TF 需要的
-        // 「这帧点云的时刻」也在这里唯一地确定下来，后面不再受 `now()` 影响。
-        has_cloud_ = false;
+        // 只消费快照的已匹配帧，后续点云可以在慢配准期间继续匹配（D70）。
+        matched_cloud_.reset();
         last_align_stamp_ns_ = stamp_ns;
         map_to_odom_origin = map_to_odom_.translation();
         if (relocalize_pending_.exchange(false)) {
@@ -817,7 +846,7 @@ void LocalizationNode::publish_state() {
         sample.inlier_ratio = 0.0;
         health_status_ = health_.update(sample, now_ns, last_odom_ns_, max_odom_lag_sec_);
     } else if (check_lidar_health && has_odom_ && !lidar_available) {
-        // 激光断流：点云停下后配准回调不再运行（!has_cloud_ 提前 return），
+        // 激光断流：点云停下后配准回调不再运行（无已匹配点云时提前 return），
         // 若这里不显式喂不可用样本，健康状态会冻结在 OK，TF 会按旧 map→odom 继续外推，
         // 正是 README 明令禁止的「静默外推」。状态机自身负责 DEGRADED→LOST 的时限。
         diesel::localization::RegistrationSample sample;
@@ -915,12 +944,12 @@ void LocalizationNode::on_obstacle_timer() {
     std::int64_t received_ns = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        // 聚类处理的是「最近收到的那帧点云」，不是「等待配准的那帧」：`has_cloud_` 在配准
-        // 取走数据的瞬间就被清掉（audit L6），用它当闸门会让 10 Hz 的聚类几乎每拍都提前返回。
+        // 聚类处理的是「最近收到的那帧点云」，不是「等待配准的那帧」：配准消费独立的已匹配帧，
+        // 聚类仍使用最新收到的点云（audit L6）。
         if (!has_map_ || last_cloud_rx_ns_ <= 0) {
             return;
         }
-        cloud = latest_cloud_;
+        cloud = *latest_cloud_;
         current_map_to_base = map_to_base_;
         stamp_ns = latest_cloud_stamp_ns_;
         received_ns = last_cloud_rx_ns_;

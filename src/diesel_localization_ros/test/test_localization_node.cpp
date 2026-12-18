@@ -103,13 +103,15 @@ void publish_alignment_test_inputs(NodeHarness& harness,
 TEST(LocalizationNodeTest, HarnessPublishesStateAndRunsAlignment) {
     TempMapDir map;
     NodeHarness harness(map_overrides(map), 5ms);
+    SteadyRosClock clock(harness);
 
     ASSERT_TRUE(harness.wait_until([&harness]() { return harness.state_count() > 5; }, 3000ms))
         << "节点没有按 state_rate_hz 发布状态";
     EXPECT_FALSE(harness.states().empty());
 
-    harness.publish_odom(0.0, 0.0);
-    harness.publish_cloud(10);
+    const auto stamp = harness.spy().now();
+    harness.publish_odom_at(0.0, 0.0, stamp);
+    harness.publish_cloud_at(10, stamp);
 
     ASSERT_TRUE(harness.wait_until(
         [&harness]() {
@@ -935,6 +937,29 @@ TEST(LocalizationNodeTest, CloudWaitsForBracketingOdometry) {
     EXPECT_EQ(harness.diagnostics().align_runs, 0U);
     harness.drive(300ms, 10ms, [&](std::int64_t) { harness.publish_odom(0.0, 0.0); });
     EXPECT_TRUE(harness.wait_until([&] { return harness.diagnostics().align_runs > 0; }, 500ms));
+}
+
+/// C1：连续 1:1 供样且最新云始终没有右样本，前一帧已经可以匹配。
+/// 20 ms 输入节拍下用 21 ms 云戳偏移，避免测试结果依赖配准 timer 碰巧落在两个发布之间。
+TEST(LocalizationNodeTest, ContinuousCloudPhaseDoesNotStarveAlignment) {
+    TempMapDir map;
+    NodeHarness harness(map_overrides(map), 5ms);
+    SteadyRosClock clock(harness);
+    ASSERT_TRUE(harness.wait_until([&] { return harness.state_count() > 5; }, 3000ms));
+    const auto start = harness.spy().now() - rclcpp::Duration(0, 40000000);
+    constexpr auto period = 20ms;
+    constexpr auto phase = 21ms;
+    std::int64_t index = 0;
+    bool entered_ok = false;
+    harness.drive(1800ms, period, [&](std::int64_t) {
+        const auto stamp = start + rclcpp::Duration(period * index++);
+        harness.publish_odom_at(0.0, 0.0, stamp);
+        harness.publish_cloud_at(10, stamp + rclcpp::Duration(phase));
+        entered_ok |= harness.last_state().state == LocalizationState::STATE_OK;
+    });
+    EXPECT_GT(harness.diagnostics().align_runs, 0U);
+    EXPECT_TRUE(entered_ok) << "连续供云覆盖了此前仍可配对的点云";
+    EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_OK);
 }
 
 /// L9 用例：1 m/s 匀速直线时 `map → odom` 必须是一条水平线。

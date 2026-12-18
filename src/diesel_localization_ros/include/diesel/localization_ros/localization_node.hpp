@@ -34,9 +34,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 
 namespace diesel::localization_ros {
@@ -77,6 +79,7 @@ class LocalizationNode : public rclcpp::Node {
     void on_tf_timer();
     void on_align_timer();
     bool odometry_at_locked(std::int64_t stamp_ns, Eigen::Isometry3d* pose) const;
+    void match_pending_clouds_locked(std::chrono::steady_clock::time_point now);
     void on_obstacle_timer();
     void
     on_relocalize(const std::shared_ptr<diesel_localization_ros::srv::Relocalize::Request> request,
@@ -197,12 +200,21 @@ class LocalizationNode : public rclcpp::Node {
     diesel::localization::PoseSource active_source_{diesel::localization::PoseSource::kUnknown};
 
     std::mutex mutex_;
-    diesel::localization_map::PointCloud latest_cloud_;
+    std::shared_ptr<const diesel::localization_map::PointCloud> latest_cloud_;
     std::int64_t latest_cloud_stamp_ns_{0};
     /// 最近一帧点云的节点接收时刻（ns）。用于判定激光断流，避免依赖消息时间戳。
     std::int64_t last_cloud_rx_ns_{0};
-    bool has_cloud_{false};
-    std::chrono::steady_clock::time_point cloud_received_at_;
+    struct PendingCloud {
+        std::shared_ptr<const diesel::localization_map::PointCloud> points;
+        std::int64_t stamp_ns;
+        std::chrono::steady_clock::time_point received_at;
+    };
+    struct MatchedCloud {
+        PendingCloud cloud;
+        Eigen::Isometry3d odom_to_base;
+    };
+    std::deque<PendingCloud> pending_clouds_;
+    std::optional<MatchedCloud> matched_cloud_;
     /// 最近一次被配准消费的点云时间戳（ns）。TF `map → odom` 用它打戳（audit L6）：
     /// 位姿是配准在那一刻算出来的，标成 `now()` 等于把最多 200 ms 前的解当成当前解。
     std::int64_t last_align_stamp_ns_{0};

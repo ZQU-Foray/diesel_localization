@@ -383,6 +383,11 @@ class NodeHarness {
         if (stamp_offset_ns != 0) {
             stamp = rclcpp::Time(stamp.nanoseconds() + stamp_offset_ns);
         }
+        publish_cloud_at(count, stamp, frame);
+    }
+
+    void publish_cloud_at(std::size_t count, const rclcpp::Time& stamp,
+                          const std::string& frame = "base_footprint") {
         last_cloud_stamp_ns_ = stamp.nanoseconds();
         const auto message = make_cloud_msg(frame, stamp, count);
         std::lock_guard<std::mutex> lock(publish_mutex_);
@@ -400,6 +405,11 @@ class NodeHarness {
         if (stamp_offset_ns != 0) {
             stamp = rclcpp::Time(stamp.nanoseconds() + stamp_offset_ns);
         }
+        publish_odom_at(x, y, stamp, child_frame, reliable);
+    }
+
+    void publish_odom_at(double x, double y, const rclcpp::Time& stamp,
+                         const std::string& child_frame = "base_footprint", bool reliable = true) {
         const auto message = make_odom_msg(child_frame, stamp, x, y);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (!odom_pub_) {
