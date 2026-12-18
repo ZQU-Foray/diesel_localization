@@ -9,12 +9,14 @@
 
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <tf2/exceptions.h>
+#include <tf2_ros/qos.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <functional>
 #include <iterator>
+#include <stdexcept>
 #include <utility>
 
 namespace diesel::localization_ros {
@@ -51,12 +53,17 @@ diesel::localization::PoseSourcePolicy parse_policy(const std::string& value) {
 LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
                                    std::unique_ptr<diesel::localization_map::Aligner> aligner)
     : rclcpp::Node("diesel_localization", options), tf_buffer_(get_clock()),
-      tf_listener_(tf_buffer_), clusterer_(diesel::localization_map::ResidualClustererConfig{}),
+      clusterer_(diesel::localization_map::ResidualClustererConfig{}),
       health_() {
     map_manifest_ = declare_parameter<std::string>("map_manifest", "");
     map_frame_ = declare_parameter<std::string>("map_frame", "map");
     odom_frame_ = declare_parameter<std::string>("odom_frame", "odom");
+    odom_parent_alias_ = declare_parameter<std::string>("odom_parent_alias", "");
     base_frame_ = declare_parameter<std::string>("base_frame", "base_footprint");
+    if (!odom_parent_alias_.empty() &&
+        (odom_parent_alias_ == map_frame_ || odom_parent_alias_ == base_frame_)) {
+        throw std::invalid_argument("odom_parent_alias 不能与 map_frame 或 base_frame 相同");
+    }
     voxel_leaf_m_ = declare_parameter<double>("voxel_leaf_m", 0.1);
     map_voxel_leaf_m_ = declare_parameter<double>("map_voxel_leaf_m", 0.25);
     residual_threshold_m_ = declare_parameter<double>("residual_threshold_m", 0.3);
@@ -237,6 +244,40 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
     obstacle_timer_ =
         create_wall_timer(std::chrono::duration<double>(1.0 / std::max(1.0, obstacle_rate)),
                           std::bind(&LocalizationNode::on_obstacle_timer, this), obstacle_group_);
+
+    // 保留 TransformListener 的专用线程和标准 QoS；输入缓冲不接纳本节点的校正边。
+    input_tf_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
+    rclcpp::SubscriptionOptions input_tf_options;
+    input_tf_options.callback_group = input_tf_group_;
+    input_tf_sub_ = create_subscription<tf2_msgs::msg::TFMessage>(
+        "/tf", tf2_ros::DynamicListenerQoS(),
+        [this](tf2_msgs::msg::TFMessage::ConstSharedPtr message) { on_input_tf(message, false); },
+        input_tf_options);
+    input_tf_static_sub_ = create_subscription<tf2_msgs::msg::TFMessage>(
+        "/tf_static", tf2_ros::StaticListenerQoS(),
+        [this](tf2_msgs::msg::TFMessage::ConstSharedPtr message) { on_input_tf(message, true); },
+        input_tf_options);
+    rclcpp::ExecutorOptions tf_executor_options;
+    tf_executor_options.context = get_node_base_interface()->get_context();
+    input_tf_executor_ =
+        std::make_unique<rclcpp::executors::SingleThreadedExecutor>(tf_executor_options);
+    input_tf_executor_->add_callback_group(input_tf_group_, get_node_base_interface());
+    tf_buffer_.setUsingDedicatedThread(true);
+    input_tf_thread_ = std::thread([this] {
+        const auto context = get_node_base_interface()->get_context();
+        while (!input_tf_stop_.load() && rclcpp::ok(context)) {
+            // 有界等待保证在取消 executor 与进入 spin_once 竞争时也能结束线程。
+            input_tf_executor_->spin_once(std::chrono::milliseconds(100));
+        }
+    });
+}
+
+LocalizationNode::~LocalizationNode() {
+    input_tf_stop_.store(true);
+    input_tf_executor_->cancel();
+    if (input_tf_thread_.joinable()) {
+        input_tf_thread_.join();
+    }
 }
 
 void LocalizationNode::load_map() {
@@ -316,34 +357,62 @@ void LocalizationNode::mark_map_unavailable(const std::string& reason) {
     health_status_ = health_.enter_lost("map unavailable: " + reason, now().nanoseconds());
 }
 
+void LocalizationNode::on_input_tf(const tf2_msgs::msg::TFMessage::ConstSharedPtr& message,
+                                   bool is_static) {
+    for (const auto& transform : message->transforms) {
+        const auto& parent = transform.header.frame_id;
+        const auto& child = transform.child_frame_id;
+        // 过滤整条校正边（含逆向发布）：父/子变换不得经本节点自己的 map↔odom 输出闭环求得。
+        if ((parent == map_frame_ && child == odom_frame_) ||
+            (parent == odom_frame_ && child == map_frame_)) {
+            continue;
+        }
+        try {
+            tf_buffer_.setTransform(transform, "input_tf", is_static);
+        } catch (const tf2::TransformException& exception) {
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "丢弃输入 TF: %s",
+                                 exception.what());
+        }
+    }
+}
+
+bool LocalizationNode::lookup_input_transform(const std::string& target_frame,
+                                               const std::string& source_frame,
+                                               const rclcpp::Time& time,
+                                               std::chrono::milliseconds timeout,
+                                               Eigen::Isometry3d* target_from_source,
+                                               std::string* error) {
+    try {
+        const auto stamped = tf_buffer_.lookupTransform(target_frame, source_frame, time, timeout);
+        geometry_msgs::msg::Pose pose;
+        pose.position.x = stamped.transform.translation.x;
+        pose.position.y = stamped.transform.translation.y;
+        pose.position.z = stamped.transform.translation.z;
+        pose.orientation = stamped.transform.rotation;
+        if (to_isometry(pose, target_from_source)) {
+            return true;
+        }
+        *error = "TF 位姿无效";
+    } catch (const tf2::TransformException& exception) {
+        *error = exception.what();
+    }
+    return false;
+}
+
 bool LocalizationNode::lookup_base_from(const std::string& child_frame, const rclcpp::Time& time,
                                         std::chrono::milliseconds timeout,
                                         Eigen::Isometry3d* base_from_child) {
-    try {
-        const auto transform = tf_buffer_.lookupTransform(base_frame_, child_frame, time, timeout);
-        const auto& stamped = transform.transform;
-        const Eigen::Quaterniond quaternion(stamped.rotation.w, stamped.rotation.x,
-                                            stamped.rotation.y, stamped.rotation.z);
-        base_from_child->setIdentity();
-        if (quaternion.norm() > 1e-9) {
-            base_from_child->linear() = quaternion.normalized().toRotationMatrix();
-        }
-        base_from_child->translation() =
-            Eigen::Vector3d(stamped.translation.x, stamped.translation.y, stamped.translation.z);
-        std::lock_guard<std::mutex> lock(tf_error_mutex_);
-        tf_error_.clear();
-        return true;
-    } catch (const tf2::TransformException& exception) {
+    std::string error;
+    const bool found = lookup_input_transform(base_frame_, child_frame, time, timeout,
+                                              base_from_child, &error);
+    if (!found) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "TF %s->%s 失败: %s",
-                             child_frame.c_str(), base_frame_.c_str(), exception.what());
-        // 这条失败必须能被 `publish_state()` 看见：否则丢帧只在日志里留一句 WARN，
-        // 消息层的 reason 永远是空的（审计 L3/L8）。
-        {
-            std::lock_guard<std::mutex> lock(tf_error_mutex_);
-            tf_error_ = base_frame_ + "<-" + child_frame + ": " + exception.what();
-        }
-        return false;
+                             child_frame.c_str(), base_frame_.c_str(), error.c_str());
     }
+    // 与原 D60 行为一致，外参查询失败由 publish_state() 报告。
+    std::lock_guard<std::mutex> lock(tf_error_mutex_);
+    tf_error_ = found ? "" : base_frame_ + "<-" + child_frame + ": " + error;
+    return found;
 }
 
 void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstSharedPtr cloud) {
@@ -437,27 +506,36 @@ void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr
     if (!to_timestamp_ns(odometry->header.stamp, &stamp_ns)) {
         return;
     }
-    Eigen::Isometry3d odom_to_child;
-    if (!to_isometry(odometry->pose.pose, &odom_to_child)) {
+    Eigen::Isometry3d parent_from_child;
+    if (!to_isometry(odometry->pose.pose, &parent_from_child)) {
         return;
     }
-    // `Odometry.pose` 的语义是 `odom → child_frame_id`，下游要的是 `odom → base_frame`
-    // （decision.md D37）。父提交直接把前者当后者用：只要上游发的是 `odom → livox_frame`
-    // ——`README.md` 里 point_lio 就是这个约定——雷达与 base 之间的外参就被整块丢掉，
-    // 而这条外参正好是 `map → odom` 的杠杆臂。这里和 `on_cloud()` 用同一套 TF 转换；
-    // 查不到就丢帧，绝不拿单位阵把「不知道」装成「一致」。
-    Eigen::Isometry3d odom_to_base = odom_to_child;
-    if (odometry->child_frame_id != base_frame_) {
-        Eigen::Isometry3d base_from_child = Eigen::Isometry3d::Identity();
-        // 取「最新可用」而不是「本帧 stamp」：里程计 200 Hz，逐帧精确查 TF 一旦晚到就会被
-        // 判成未来外插；雷达/base 的安装外参是刚体量，晚一个 TF 周期没有影响。
-        // timeout 取 0：这条回调 5 ms 就来一帧，任何阻塞等待都会把队列堆起来（L1 的病）。
-        if (!lookup_base_from(odometry->child_frame_id, rclcpp::Time(0, 0, RCL_ROS_TIME),
-                              std::chrono::milliseconds(0), &base_from_child)) {
+    const auto& parent_frame = odometry->header.frame_id;
+    const auto& child_frame = odometry->child_frame_id;
+    const rclcpp::Time time(odometry->header.stamp);
+    Eigen::Isometry3d odom_from_parent = Eigen::Isometry3d::Identity();
+    // 同名直接使用；不同父帧优先查询同戳独立 TF，只有显式确认的恒等别名才允许无 TF。
+    if (parent_frame != odom_frame_ &&
+        !lookup_input_transform(odom_frame_, parent_frame, time, std::chrono::milliseconds(0),
+                                &odom_from_parent, &error)) {
+        if (parent_frame != odom_parent_alias_) {
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "拒绝里程计父帧 %s: %s",
+                                 parent_frame.c_str(), error.c_str());
+            // 不更新历史、滤波、接纳计数或活性；不可用输入仍由既有断流判据处理。
             return;
         }
-        // T(odom←base) = T(odom←child) · T(child←base)，而 T(child←base) = T(base←child)⁻¹。
-        odom_to_base = odom_to_child * base_from_child.inverse();
+        odom_from_parent.setIdentity();
+    }
+    Eigen::Isometry3d base_from_child = Eigen::Isometry3d::Identity();
+    if (child_frame != base_frame_ &&
+        !lookup_base_from(child_frame, time, std::chrono::milliseconds(0), &base_from_child)) {
+        return;
+    }
+    // T(odom←base) = T(odom←parent) · T(parent←child) · T(base←child)⁻¹（D74）。
+    const Eigen::Isometry3d odom_to_base =
+        odom_from_parent * parent_from_child * base_from_child.inverse();
+    if (!diesel::localization::is_finite(odom_to_base)) {
+        return;
     }
 
     std::lock_guard<std::mutex> lock(mutex_);

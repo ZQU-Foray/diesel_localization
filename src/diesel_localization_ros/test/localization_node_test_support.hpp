@@ -412,8 +412,10 @@ class NodeHarness {
     }
 
     void publish_odom_at(double x, double y, const rclcpp::Time& stamp,
-                         const std::string& child_frame = "base_footprint", bool reliable = true) {
-        const auto message = make_odom_msg(child_frame, stamp, x, y);
+                         const std::string& child_frame = "base_footprint", bool reliable = true,
+                         const std::string& parent_frame = "odom") {
+        auto message = make_odom_msg(child_frame, stamp, x, y);
+        message.header.frame_id = parent_frame;
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (!odom_pub_) {
             odom_pub_ = spy_->create_publisher<nav_msgs::msg::Odometry>(

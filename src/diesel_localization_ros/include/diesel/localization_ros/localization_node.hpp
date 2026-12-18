@@ -24,11 +24,12 @@
 #include <builtin_interfaces/msg/time.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <rclcpp/executors/single_threaded_executor.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_broadcaster.h>
-#include <tf2_ros/transform_listener.h>
+#include <tf2_msgs/msg/tf_message.hpp>
 
 #include <array>
 #include <atomic>
@@ -40,6 +41,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 
 namespace diesel::localization_ros {
 
@@ -49,6 +51,7 @@ class LocalizationNode : public rclcpp::Node {
     /// 离线回放与节点级测试：生产入口 `localization_node_main.cpp` 不传它，走编译期开关。
     explicit LocalizationNode(const rclcpp::NodeOptions& options,
                               std::unique_ptr<diesel::localization_map::Aligner> aligner = nullptr);
+    ~LocalizationNode() override;
 
     /// 最近接纳的传感器校正的来源、量测时间与质量（decision.md D73）。
     /// 与当前输入可用性的来源仲裁、最近一次配准尝试的健康判据独立。
@@ -104,6 +107,7 @@ class LocalizationNode : public rclcpp::Node {
     std::string map_manifest_;
     std::string map_frame_{"map"};
     std::string odom_frame_{"odom"};
+    std::string odom_parent_alias_;
     std::string base_frame_{"base_footprint"};
     double voxel_leaf_m_{0.1};
     double map_voxel_leaf_m_{0.25};
@@ -143,9 +147,14 @@ class LocalizationNode : public rclcpp::Node {
     /// 把「地图不可用」写成一条显式事实：记下原因并把健康状态压进 `LOST`。
     /// 只被 `load_map()` 的失败分支调用（decision.md D36）。
     void mark_map_unavailable(const std::string& reason);
-    /// 查 `base_frame_ → child_frame` 的外参（decision.md D37）。点云与里程计共用这一套：
+    /// 独立输入 TF 缓冲过滤本节点输出的地图校正边（D74），仍由专用线程接收。
+    void on_input_tf(const tf2_msgs::msg::TFMessage::ConstSharedPtr& message, bool is_static);
+    bool lookup_input_transform(const std::string& target_frame, const std::string& source_frame,
+                                const rclcpp::Time& time, std::chrono::milliseconds timeout,
+                                Eigen::Isometry3d* target_from_source, std::string* error);
+    /// 查 `base_frame_ → child_frame` 的外参（decision.md D37/D74）。点云与里程计共用这一套：
     /// 拿不到就返回 false，调用方负责丢帧——绝不返回单位阵把「不知道」装成「一致」。
-    /// @param time 查询时刻；传 `rclcpp::Time(0)` 表示「取最新可用」。
+    /// @param time 输入量测时刻；静态外参可在任意有效量测时刻查询。
     /// @param timeout 等待上限：点云用 100 ms 容忍 TF 晚到；里程计 200 Hz，用 0（不阻塞）。
     bool lookup_base_from(const std::string& child_frame, const rclcpp::Time& time,
                           std::chrono::milliseconds timeout, Eigen::Isometry3d* base_from_child);
@@ -182,7 +191,12 @@ class LocalizationNode : public rclcpp::Node {
     rclcpp::TimerBase::SharedPtr obstacle_timer_;
 
     tf2_ros::Buffer tf_buffer_;
-    tf2_ros::TransformListener tf_listener_;
+    rclcpp::CallbackGroup::SharedPtr input_tf_group_;
+    rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr input_tf_sub_;
+    rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr input_tf_static_sub_;
+    std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> input_tf_executor_;
+    std::atomic<bool> input_tf_stop_{false};
+    std::thread input_tf_thread_;
     std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
 
     diesel::localization_map::PriorMap map_;

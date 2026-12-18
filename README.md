@@ -164,17 +164,24 @@ include 本仓 launch 时用 `PushRosNamespace` 注入**，本仓的 `localizati
 | 变换 | 发布者 | 频率 |
 |---|---|---|
 | `map → odom` | `diesel_localization_ros` | 20 Hz |
-| `odom → lidar` | `point_lio` | 100–200 Hz |
+| `odom → base_footprint` | 独立里程计适配链（装配负责） | 上游频率 |
+| `camera_init → aft_mapped` | `point_lio`（启用 TF 时） | 上游频率 |
 | `base_footprint → lidar` | URDF / `robot_state_publisher`（静态） | — |
 | `base_footprint → <里程计 child_frame>` | 本体侧（URDF 静态或仿真链） | — |
 
-**`base_footprint → <child_frame>` 这一层不是可选项。** 本仓按 D37 把 `/aft_mapped_to_init`
-的 `pose` 当「`odom → child_frame_id`」用，`child_frame_id` 由上游决定（`point_lio` 硬编码
-`body`，见其 `laserMapping.cpp:228` 与 `:270`），与本仓的 `base_frame` 往往不是同一个名字；
-该层缺失时每一帧点云都在 `lookup_base_from()` 失败后被丢弃，状态机永远停在
-`INITIALIZING`，而 `point_lio` 的 `body → camera_init` 那条 TF 树与 `odom` 树不连通，补不上这层。
-补帧方向只能是 `base_footprint → body`：反成 `body → base_footprint` 会让
-`base_footprint` 出现两个父（`odom` 与本层），tf2 直接断树（审计 L2）。
+里程计 `Odometry.pose` 定义为 `header.frame_id → child_frame_id`。本节点的目标为
+`odom_frame → base_frame`，按量测戳求 `T(odom←parent) · T(parent←child) · T(base←child)⁻¹`。
+父系与 `odom_frame` 同名可直接使用；不同名称须有同戳独立 TF（可为经装配提供的恒等静态 TF），
+或者由装配方确认原点、方向完全等价后显式设置 `odom_parent_alias`。若存在同戳独立 TF 优先使用其真实值。
+只有配置的别名允许无 TF 时按恒等处理；其它缺变换帧丢弃并记录原因，不更新里程计历史或活性。
+父、子 TF 都使用量测戳查询；里程计不阻塞等待未来 TF。输入 TF 缓冲过滤 `map_frame ↔ odom_frame`
+校正边，禁止经本节点自身输出反推里程计。装配仍须确认其它变换来源独立。
+
+固定版本 `point_lio` 的 `/aft_mapped_to_init` 是 `camera_init → body`，自身 TF 为
+`camera_init → aft_mapped`。`body` 由本体侧提供 `base_frame → body` 外参；仿真装配曾使用恒等外参，
+真实装配需独立确认。`camera_init` 与 `odom_frame` 的等价性不能由帧名推出；若配置为不同父系且无独立 TF，
+原始 Point-LIO 输入将拒绝。接入方需要给出等价证据并配置别名，或提供独立父系变换/已转换的标准 odom 输入。
+导航适配器若做非单位变换，应遵循其实际坐标口径，不能用恒等别名代替。实车静态 TF 与上游坐标原点待核实。
 
 ### 关键参数
 
@@ -198,7 +205,8 @@ include 本仓 launch 时用 `PushRosNamespace` 注入**，本仓的 `localizati
 |---|---|---|
 | `map_manifest` | `""` | 先验地图 `manifest.yaml` 绝对路径；为空时启动失败。由 launch 的 `map_manifest:=` 传入 |
 | `map_frame` | `map` | 地图坐标系名 |
-| `odom_frame` | `odom` | 里程计坐标系名（`point_lio` 输出） |
+| `odom_frame` | `odom` | 本节点规范化里程计父系名 |
+| `odom_parent_alias` | `""` | 经装配确认与 `odom_frame` 完全等价的输入父帧名；空禁用，不能为 `map_frame` 或 `base_frame`，见「TF」 |
 | `base_frame` | `base_footprint` | 机器人本体坐标系名 |
 | `voxel_leaf_m` | `0.10` | 实时点云降采样体素（m） |
 | `map_voxel_leaf_m` | `0.25` | 先验地图降采样体素（m） |

@@ -17,6 +17,7 @@
     <depend>std_msgs</depend>
     <depend>builtin_interfaces</depend>
     <depend>tf2_ros</depend>
+    <depend>tf2_msgs</depend>
     <depend>tf2_geometry_msgs</depend>
     <depend>eigen</depend>
     <depend>diesel_localization_core</depend>

@@ -368,6 +368,46 @@ TEST(LocalizationNodeTest, OdometryWithoutChildFrameTfIsDropped) {
     EXPECT_NE(harness.last_state().state, LocalizationState::STATE_OK);
 }
 
+/// B6：父系和子系均由独立 TF 变换，不能只换算子系或默认父系为 odom。
+TEST(LocalizationNodeTest, OdometryParentAndChildFramesAreConvertedThroughTf) {
+    TempMapDir map;
+    NodeHarness harness(map_overrides(map), 5ms);
+    SteadyRosClock clock(harness);
+    harness.publish_static_transform("odom", "camera_init", 0.4, 0.0);
+    harness.publish_static_transform("base_footprint", "body", 0.11, 0.0);
+    harness.drive(500ms, 20ms, [&](std::int64_t) {
+        harness.publish_odom_at(1.0, 0.0, harness.spy().now(), "body", true, "camera_init");
+    });
+    ASSERT_GT(harness.diagnostics().odom_processed, 0U);
+    EXPECT_TRUE(harness.wait_until([&] { return std::abs(harness.last_state().x - 1.29) < 1e-6; },
+                                   500ms));
+}
+
+TEST(LocalizationNodeTest, OdometryAliasRequiresExplicitConfiguration) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("odom_parent_alias", "camera_init");
+    NodeHarness harness(overrides, 5ms);
+    SteadyRosClock clock(harness);
+    harness.drive(300ms, 20ms, [&](std::int64_t) {
+        harness.publish_odom_at(0.5, 0.0, harness.spy().now(), "base_footprint", true,
+                                "camera_init");
+    });
+    ASSERT_GT(harness.diagnostics().odom_processed, 0U);
+    ASSERT_TRUE(harness.wait_until([&] { return std::abs(harness.last_state().x - 0.5) < 1e-6; },
+                                   500ms));
+    std::this_thread::sleep_for(100ms);
+    const auto before = harness.diagnostics();
+    harness.drive(300ms, 20ms, [&](std::int64_t) {
+        harness.publish_odom_at(8.0, 0.0, harness.spy().now(), "base_footprint", true,
+                                "unrelated_world");
+    });
+    const auto after = harness.diagnostics();
+    EXPECT_GT(after.odom_received, before.odom_received);
+    EXPECT_EQ(after.odom_processed, before.odom_processed);
+    EXPECT_NEAR(harness.last_state().x, 0.5, 1e-6);
+}
+
 /// L8：README 把 `/aft_mapped_to_init` 声明为 sensor_data，节点就必须收得下 best_effort 的上游。
 ///
 /// 父提交对里程计用 `rclcpp::QoS(50)`（reliable）：上游按 README 用 best_effort 发布时

@@ -8,6 +8,7 @@ diesel_localization:
   ros__parameters:
     map_frame: map
     odom_frame: odom
+    odom_parent_alias: ""
     base_frame: base_footprint
     pose_source: auto
     cloud_topic: /livox/lidar

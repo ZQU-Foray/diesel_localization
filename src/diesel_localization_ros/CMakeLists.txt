@@ -16,6 +16,7 @@ find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(builtin_interfaces REQUIRED)
 find_package(tf2_ros REQUIRED)
+find_package(tf2_msgs REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(Eigen3 REQUIRED NO_MODULE)
 find_package(diesel_localization_core REQUIRED)
@@ -56,6 +57,7 @@ ament_target_dependencies(${PROJECT_NAME}_lib
     builtin_interfaces
     Eigen3
     tf2_ros
+    tf2_msgs
     diesel_localization_core
     diesel_localization_map
 )
@@ -124,7 +126,7 @@ endif()
 
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 ament_export_dependencies(
-    rclcpp geometry_msgs nav_msgs sensor_msgs std_msgs builtin_interfaces tf2_ros
+    rclcpp geometry_msgs nav_msgs sensor_msgs std_msgs builtin_interfaces tf2_ros tf2_msgs
     diesel_localization_core diesel_localization_map
 )
 ament_package()
