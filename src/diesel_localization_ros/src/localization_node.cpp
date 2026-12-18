@@ -2,6 +2,8 @@
 
 #include "diesel/localization_ros/localization_node.hpp"
 
+#include "diesel/localization/geometry.hpp"
+
 #include "diesel/localization_ros/adapters.hpp"
 #include "diesel/localization_ros/conversion.hpp"
 
@@ -693,7 +695,6 @@ void LocalizationNode::on_align_timer() {
         odom_ns = last_odom_ns_;
         // 只消费快照的已匹配帧，后续点云可以在慢配准期间继续匹配（D70）。
         matched_cloud_.reset();
-        last_align_stamp_ns_ = stamp_ns;
         map_to_odom_origin = map_to_odom_.translation();
         if (relocalize_pending_.exchange(false)) {
             guess = pending_map_to_base_;
@@ -714,13 +715,19 @@ void LocalizationNode::on_align_timer() {
         ++profile_.samples;
         maybe_flush_profile(now().nanoseconds());
     }
-    // 配准失败（有效对应点不足 / 输入为空）时 inlier_ratio 为 0，健康状态会一路退到 LOST。
-    // 这条日志是唯一能看出「为什么无效」的地方，不加就只能看到 registration rejected。
-    if (result.inlier_ratio <= 0.0) {
+    // D72：接纳使用降级质量边界；OK 边界、点数和可观性仍由健康监视器判定。
+    const bool admissible =
+        result.converged && diesel::localization::is_finite(result.transform) &&
+        std::isfinite(result.fitness) && std::isfinite(result.mean_residual_m) &&
+        std::isfinite(result.inlier_ratio) && result.mean_residual_m >= 0.0 &&
+        result.mean_residual_m <= health_config_.degraded_mean_residual_m &&
+        result.inlier_ratio > 0.0 && result.inlier_ratio <= 1.0 &&
+        result.inlier_ratio >= health_config_.degraded_inlier_ratio;
+    if (!admissible) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
-                             "配准无有效对应: %s (source=%zu target=%zu iterations=%d)",
-                             result.error.c_str(), cloud.size(), map_.cloud.size(),
-                             result.iterations);
+                             "配准拒绝: converged=%d ratio=%.3f residual=%.3f %s",
+                             result.converged, result.inlier_ratio, result.mean_residual_m,
+                             result.error.c_str());
     }
 
     // 可观测性分析（decision.md D23）：配准「收敛」不等于「被约束住」，
@@ -729,7 +736,7 @@ void LocalizationNode::on_align_timer() {
     diesel::localization_map::ObservabilityReport observability;
     const bool observability_enabled = observability_ratio_threshold_ > 0.0 && !relocalizing &&
                                        map_index_ != nullptr && map_normals_ != nullptr &&
-                                       result.inlier_ratio > 0.0;
+                                       admissible;
     if (observability_enabled) {
         observability = diesel::localization_map::analyze_observability(
             cloud, result.transform, *map_index_, *map_normals_, max_correspondence_distance_m_,
@@ -749,15 +756,15 @@ void LocalizationNode::on_align_timer() {
     }
     diesel::localization::RegistrationSample sample;
     sample.stamp_ns = stamp_ns;
-    sample.valid = result.inlier_ratio > 0.0;
+    sample.valid = admissible;
     sample.mean_residual_m = result.mean_residual_m;
     sample.inlier_ratio = result.inlier_ratio;
     sample.fitness = result.fitness;
     sample.source_points = cloud.size();
     sample.condition_number = observability_enabled ? observability.condition_number : 0.0;
     sample.unobservable_count = observability_enabled ? observability.unobservable_count : 0;
-    // 位姿与它的可信度必须一起发布（decision.md D43 / 审计 L7）：状态消息里的协方差要用
-    // 这一帧的残差、内点率与逐方向可观性算出来，所以样本与掩码得留在成员里，
+    // 位姿与它的可信度必须一起发布（decision.md D43 / D72）：拒绝样本无可用配准质量；
+    // 可接纳样本的残差、内点率与逐方向可观性留在成员里用于协方差，
     // 不能随本函数返回而消失。不可观测性关闭时，6 个方向都按「有约束」处理。
     last_sample_ = sample;
     observable_ = observability_enabled ? observability.observable
@@ -771,7 +778,7 @@ void LocalizationNode::on_align_timer() {
 
     // LOST 粘滞：只有人工重定位 reset 后才重新接受配准结果。
     if (health_status_.state != diesel::localization::HealthState::kLost &&
-        result.inlier_ratio > 0.0) {
+        admissible) {
         if (observability_enabled) {
             // 只投影「配准相对 guess 的修正量」，不可观方向保持 guess 里的里程计外推
             // （decision.md D62）。父提交投影的是 `result.transform * map_to_base_⁻¹`，
@@ -793,6 +800,7 @@ void LocalizationNode::on_align_timer() {
         } else {
             map_to_odom_ = map_to_base_ * odom_to_base_at_cloud.inverse();
         }
+        last_align_stamp_ns_ = stamp_ns;
         last_valid_ns_ = stamp_ns;
         has_current_external_correction_ = false;
     }
@@ -898,7 +906,7 @@ void LocalizationNode::publish_tf() {
         return;
     }
     geometry_msgs::msg::TransformStamped message;
-    // 用被消费点云的时间戳而不是 `now()`（audit L6）：20 Hz 的 TF 流里，位姿只在配准成功
+    // 用接纳校正的点云时间戳而不是 `now()`（audit L6 / D72）：20 Hz 的 TF 流里，位姿只在配准成功
     // 那一刻变化，把它标成当前时刻会让下游以为「这个解是刚刚算出来的」。
     message.header.stamp = rclcpp::Time(last_align_stamp_ns_, RCL_ROS_TIME);
     message.header.frame_id = map_frame_;

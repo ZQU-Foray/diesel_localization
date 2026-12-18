@@ -307,11 +307,14 @@ class NodeHarness {
     /// 传 0 用 rclcpp 默认（按硬件并发数）。
     /// `busy_align` 为真时用忙等的 `BusyAligner`（占住 CPU），否则用 `FixedDelayAligner`。
     NodeHarness(std::vector<rclcpp::Parameter> overrides, std::chrono::microseconds align_delay,
-                std::size_t threads = 0, bool busy_align = false) {
+                std::size_t threads = 0, bool busy_align = false,
+                std::unique_ptr<Aligner> injected_aligner = nullptr) {
         auto options = rclcpp::NodeOptions();
         options.parameter_overrides(overrides);
         align_log_ = std::make_shared<AlignCallLog>();
-        if (busy_align) {
+        if (injected_aligner) {
+            node_ = std::make_unique<LocalizationNode>(options, std::move(injected_aligner));
+        } else if (busy_align) {
             node_ = std::make_unique<LocalizationNode>(
                 options, std::make_unique<BusyAligner>(align_delay, align_log_));
         } else {

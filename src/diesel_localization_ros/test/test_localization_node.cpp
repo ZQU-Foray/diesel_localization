@@ -962,6 +962,90 @@ TEST(LocalizationNodeTest, ContinuousCloudPhaseDoesNotStarveAlignment) {
     EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_OK);
 }
 
+/// D72：独立配准输出可在各次量测之间替换，不回传初值以免错误被抵消。
+class RegistrationResultAligner : public Aligner {
+  public:
+    void set_result(const AlignResult& result) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        result_ = result;
+    }
+
+    AlignResult align(const PointCloud&, const PointCloud&, const Eigen::Isometry3d&) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return result_;
+    }
+
+  private:
+    std::mutex mutex_;
+    AlignResult result_;
+};
+
+TEST(LocalizationNodeTest, RegistrationRejectsBadUpdateAndAcceptsDegraded) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("pose_source", "lidar");
+    overrides.emplace_back("warmup_frames", 1);
+    overrides.emplace_back("odom_timeout_sec", 2.0);
+    overrides.emplace_back("lidar_timeout_sec", 2.0);
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* controlled = aligner.get();
+    AlignResult result;
+    result.converged = true;
+    result.fitness = 1.0;
+    result.inlier_ratio = 1.0;
+    result.mean_residual_m = 0.01;
+    controlled->set_result(result);
+    NodeHarness harness(overrides, 0ms, 0, false, std::move(aligner));
+    SteadyRosClock clock(harness);
+    harness.drive(500ms, 20ms, [&](std::int64_t) {
+        const auto stamp = harness.spy().now();
+        harness.publish_odom_at(0.0, 0.0, stamp);
+        harness.publish_cloud_at(10, stamp);
+    });
+    ASSERT_TRUE(harness.wait_until([&] {
+        geometry_msgs::msg::TransformStamped tf;
+        return harness.last_state().state == LocalizationState::STATE_OK &&
+               harness.lookup_map_to_odom(&tf) &&
+               rclcpp::Time(tf.header.stamp).nanoseconds() == harness.last_cloud_stamp_ns();
+    }, 500ms));
+    const auto good_stamp = harness.last_cloud_stamp_ns();
+
+    result.converged = false;
+    result.transform.translation().x() = 0.4;
+    controlled->set_result(result);
+    auto stamp = harness.spy().now();
+    harness.publish_odom_at(0.0, 0.0, stamp);
+    harness.publish_cloud_at(10, stamp);
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.last_state().state == LocalizationState::STATE_DEGRADED;
+    }, 500ms));
+    EXPECT_TRUE(harness.last_state().pose_valid);
+    EXPECT_DOUBLE_EQ(harness.last_state().x, 0.0);
+    EXPECT_DOUBLE_EQ(harness.last_state().covariance[0], 1000.0);
+    geometry_msgs::msg::TransformStamped tf;
+    ASSERT_TRUE(harness.lookup_map_to_odom(&tf));
+    EXPECT_EQ(rclcpp::Time(tf.header.stamp).nanoseconds(), good_stamp);
+
+    // 恰好在 README 默认降级阈值上，仍是可接纳量测。
+    result.converged = true;
+    result.inlier_ratio = 0.35;
+    result.mean_residual_m = 0.30;
+    controlled->set_result(result);
+    stamp = harness.spy().now();
+    harness.publish_odom_at(0.0, 0.0, stamp);
+    harness.publish_cloud_at(10, stamp);
+    ASSERT_TRUE(harness.wait_until([&] {
+        return std::abs(harness.last_state().x - 0.4) < 1e-6;
+    }, 500ms));
+    EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_DEGRADED);
+    EXPECT_TRUE(harness.last_state().pose_valid);
+    EXPECT_NEAR(harness.last_state().covariance[0], 0.30 * 0.30 / 0.35, 1e-6);
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.lookup_map_to_odom(&tf) &&
+               rclcpp::Time(tf.header.stamp).nanoseconds() == stamp.nanoseconds();
+    }, 500ms));
+}
+
 /// L9 用例：1 m/s 匀速直线时 `map → odom` 必须是一条水平线。
 /// 父提交在配准结束（此处 200 ms 后）才读 odom_to_base_，于是每一次配准都把 v·Δ
 /// 记进 `map → odom`，40 次配准能漂出几米；本提交锁内快照后应当保持在毫米级。

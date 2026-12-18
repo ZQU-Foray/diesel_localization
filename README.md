@@ -292,6 +292,13 @@ ascii 段里字段数不足的行、以及 x/y/z 为 NaN/inf 的点会被跳过�
 | `DEGRADED` | 残差或内点率越界，但仍在 `degraded_*` 内；≤ 200 ms 公告 | `true` | 降级消费，规划减速 |
 | `LOST` | 连续 `lost_timeout_sec` 无有效配准，或 odom 断流 > `odom_timeout_sec`、点云断流 > `lidar_timeout_sec` | `false` | 停止消费，显式失效 |
 
+配准量测接纳要求后端已收敛，位姿、fitness、平均残差及内点率均有限，残差非负、内点率在有效比例范围，
+并满足 `degraded_mean_residual_m` 与 `degraded_inlier_ratio` 的边界（等于阈值允许接纳）。
+满足降级边界但未达到 OK 条件时，允许按可观方向更新位姿及 EKF，健康仍按现有去抖规则降级。
+拒绝的量测不进入位姿及 EKF 量测更新，不刷新最近有效配准时间或配准校正的 TF 戳。
+健康监视器将拒绝帧作为无有效配准处理；短时 `DEGRADED` 仍可消费上一可信校正与里程计合成的位姿，
+置信度为 0、该帧协方差按未知质量填写，长期无有效量测按 `LOST` 契约处理。
+
 `LOST` 的 `reason` 区分三种成因：`no odometry received`（从未收到里程计）、
 `odometry stale: <age>s (no samples)`（真的没有新帧）、
 `odometry stale: <age>s (processing backlog <lag>s)`（帧在队列里积压，即本节点处理不及）。

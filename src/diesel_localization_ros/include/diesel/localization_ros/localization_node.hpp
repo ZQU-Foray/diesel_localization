@@ -215,7 +215,7 @@ class LocalizationNode : public rclcpp::Node {
     };
     std::deque<PendingCloud> pending_clouds_;
     std::optional<MatchedCloud> matched_cloud_;
-    /// 最近一次被配准消费的点云时间戳（ns）。TF `map → odom` 用它打戳（audit L6）：
+    /// 最近一次接纳配准校正的点云时间戳（ns）。TF `map → odom` 用它打戳（audit L6）：
     /// 位姿是配准在那一刻算出来的，标成 `now()` 等于把最多 200 ms 前的解当成当前解。
     std::int64_t last_align_stamp_ns_{0};
     std::map<std::int64_t, Eigen::Isometry3d> odom_history_;
