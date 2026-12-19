@@ -89,6 +89,11 @@ class LocalizationNode : public rclcpp::Node {
         std::size_t skipped_pcd_lines{0};
         CorrectionMetadata accepted_correction;
         bool last_registration_accepted{false};
+        /// 初始化的现行等待原因、首次实际故障及状态机预热进度（D79）。
+        std::string initialization_current_reason;
+        std::string initialization_first_failure;
+        int initialization_good_frames{0};
+        int initialization_required_frames{0};
     };
     Diagnostics diagnostics();
 
@@ -104,6 +109,9 @@ class LocalizationNode : public rclcpp::Node {
     /// D76：在状态锁内基于最新有效里程计及独立到达/处理证据判活。
     void update_lidar_health_locked(const diesel::localization::RegistrationSample& sample,
                                     std::int64_t now_ns);
+    /// 只在启动期保存首次实际失效，之后不因诊断细化而覆盖。
+    void record_initialization_failure_locked(const std::string& reason);
+    void update_initialization_diagnostics_locked(const std::string& prerequisite_reason);
     double recent_odom_backlog_locked(std::int64_t steady_now_ns) const;
     void match_external_correction_locked(std::int64_t now_ns);
     /// 在状态锁内等待并锚定人工初值的请求时刻（D78）。
@@ -270,6 +278,9 @@ class LocalizationNode : public rclcpp::Node {
     /// 当前校正来自外部位姿，且其过期尚未计入健康状态。
     bool has_current_external_correction_{false};
     diesel::localization::HealthStatus health_status_;
+    std::string initialization_first_failure_;
+    std::string initialization_current_reason_;
+    std::string initialization_measurement_wait_;
     /// 接纳校正元数据只在传感器校正更新时提交，拒绝帧保留该快照（D73）。
     CorrectionMetadata accepted_correction_;
     /// 最近的配准是否真正提交校正。拒绝时仍按 D72 发布未知协方差。

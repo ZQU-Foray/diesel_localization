@@ -1163,6 +1163,34 @@ TEST(LocalizationNodeTest, RelocalizeGenerationDiscardsBlockedOldRegistration) {
     EXPECT_EQ(harness.diagnostics().tf_published, 0U);
 }
 
+TEST(LocalizationNodeTest, InitializationMissingCloudRemembersFailureAndRecovers) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("warmup_frames", 3);
+    overrides.emplace_back("odom_timeout_sec", 3.0);
+    overrides.emplace_back("lidar_timeout_sec", 2.0);
+    overrides.emplace_back("lost_timeout_sec", 0.3);
+    NodeHarness harness(overrides, 5ms);
+    SteadyRosClock clock(harness);
+    harness.drive(500ms, 20ms, [&](std::int64_t) { harness.publish_odom(0.0, 0.0); });
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.last_state().state == LocalizationState::STATE_LOST;
+    }, 500ms));
+    EXPECT_EQ(harness.last_state().reason, "waiting for point cloud");
+    auto diag = harness.diagnostics();
+    EXPECT_EQ(diag.initialization_first_failure, "waiting for point cloud");
+    EXPECT_EQ(diag.initialization_current_reason, "waiting for point cloud");
+    EXPECT_EQ(diag.initialization_good_frames, 0);
+    EXPECT_EQ(diag.initialization_required_frames, 3);
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    EXPECT_EQ(diag.tf_published, 0U);
+    ASSERT_TRUE(drive_until_ok(harness, 3000ms));
+    diag = harness.diagnostics();
+    EXPECT_EQ(diag.initialization_first_failure, "waiting for point cloud");
+    EXPECT_EQ(diag.initialization_current_reason, "initialization complete");
+    EXPECT_EQ(diag.initialization_good_frames, 3);
+}
+
 TEST(LocalizationNodeTest, ExternalPoseWarmupIgnoresRepeatedAndInvalidStamps) {
     TempMapDir map;
     auto overrides = map_overrides(map);

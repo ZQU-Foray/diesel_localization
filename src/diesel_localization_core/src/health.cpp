@@ -104,6 +104,25 @@ const char* to_string(PoseSource source) {
 
 HealthMonitor::HealthMonitor(HealthConfig config) : config_(config) {}
 
+HealthStatus HealthMonitor::wait_for_startup(const std::string& reason, Timestamp now_ns) {
+    if (ever_ok_) {
+        return snapshot(now_ns);
+    }
+    if (start_ns_ == 0) {
+        start_ns_ = now_ns;
+        state_since_ns_ = now_ns;
+    }
+    good_frames_ = 0;
+    last_confidence_ = 0.0;
+    if (state_ == HealthState::kInitializing) {
+        reason_ = reason;
+        if (start_ns_ > 0 && age_seconds(now_ns, start_ns_) >= config_.lost_timeout_sec) {
+            transition(HealthState::kLost, reason, now_ns);
+        }
+    }
+    return snapshot(now_ns);
+}
+
 HealthStatus HealthMonitor::enter_lost(const std::string& reason, Timestamp now_ns) {
     if (start_ns_ == 0) {
         start_ns_ = now_ns;
@@ -111,6 +130,9 @@ HealthStatus HealthMonitor::enter_lost(const std::string& reason, Timestamp now_
     }
     if (state_ != HealthState::kLost) {
         transition(HealthState::kLost, reason, now_ns);
+    }
+    if (!ever_ok_) {
+        good_frames_ = 0;
     }
     last_confidence_ = 0.0;
     return snapshot(now_ns);
@@ -228,6 +250,10 @@ HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp n
             // 只更新已失效里程计的诊断；LOST 粘滞和其他首发故障原因保持。
             reason_ = reason;
         }
+        if (!ever_ok_) {
+            // 启动期失去里程计时，之前的合格帧不能跨故障继续累计（F1）。
+            good_frames_ = 0;
+        }
         last_confidence_ = 0.0;
         return snapshot(now_ns);
     }
@@ -283,6 +309,10 @@ HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp n
             } else if (first_bad_ns_ != 0 &&
                        age_seconds(now_ns, first_bad_ns_) >= config_.lost_timeout_sec) {
                 transition(HealthState::kLost, "initialization timeout", now_ns);
+            } else {
+                reason_ = good ? "warming up: " + std::to_string(good_frames_) + "/" +
+                                      std::to_string(config_.warmup_frames)
+                               : "waiting for qualifying registration";
             }
         } else if (state_ == HealthState::kOk) {
             if (!good) {
@@ -316,6 +346,8 @@ HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp n
             if (age_seconds(now_ns, start_ns_) >= config_.lost_timeout_sec) {
                 transition(HealthState::kLost, "no valid registration during initialization",
                            now_ns);
+            } else {
+                reason_ = "waiting for valid registration";
             }
         } else if (state_ == HealthState::kOk) {
             transition(HealthState::kDegraded, "registration rejected", now_ns);

@@ -87,6 +87,9 @@ class HealthMonitor {
     /// 用与 update 相同的量测年龄判据检查里程计，包括超容差的未来戳。
     bool odometry_stale(Timestamp now_ns, Timestamp last_odom_ns) const;
 
+    /// 启动期缺少量测前提时记录具体等待原因，沿用 lost_timeout_sec 及启动期恢复规则。
+    HealthStatus wait_for_startup(const std::string& reason, Timestamp now_ns);
+
     /// 显式进入 LOST，幂等。用于没有配准帧可喂的失效（地图没加载成功、TF 查不到等）：
     /// 这类故障在 update() 里永远进不来，健康状态会永久停在 INITIALIZING。
     /// 若此时还没成功过（`ever_ok() == false`），一旦合格帧开始到来，update() 会按
@@ -101,6 +104,8 @@ class HealthMonitor {
     HealthState state() const { return state_; }
     /// 是否成功进入过 OK。`false` 表示这个监视器还处在「启动期」。
     bool ever_ok() const { return ever_ok_; }
+    /// 健康状态机实际累计的连续合格帧数；诊断只读，在节点锁下读取。
+    int consecutive_good_frames() const { return good_frames_; }
 
   private:
     void transition(HealthState next, const std::string& reason, Timestamp now_ns);

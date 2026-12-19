@@ -187,6 +187,32 @@ TEST(HealthMonitor, StaleOdomDiagnosisCanRefineWhileLostStaysLatched) {
     EXPECT_DOUBLE_EQ(stopped.state_age_sec, 1.0);
 }
 
+TEST(HealthMonitor, MissingStartupPrerequisiteAndStaleOdomClearWarmupProgress) {
+    auto config = test_config();
+    config.warmup_frames = 3;
+    HealthMonitor monitor(config);
+    const auto waiting_clock = monitor.wait_for_startup("waiting for odometry", 0);
+    EXPECT_EQ(waiting_clock.state, HealthState::kInitializing);
+    const auto waiting = monitor.wait_for_startup("waiting for odometry", kSecond);
+    EXPECT_EQ(waiting.state, HealthState::kInitializing);
+    const auto lost = monitor.wait_for_startup("waiting for odometry", 2 * kSecond);
+    EXPECT_EQ(lost.state, HealthState::kLost);
+    EXPECT_EQ(lost.reason, "waiting for odometry");
+    for (int i = 0; i < 2; ++i) {
+        const auto t = 2 * kSecond + (i + 1) * kSecond / 10;
+        EXPECT_EQ(monitor.update(make_sample(t), t, t).state, HealthState::kLost);
+        EXPECT_EQ(monitor.consecutive_good_frames(), i + 1);
+    }
+    EXPECT_EQ(monitor.update(make_sample(3 * kSecond), 3 * kSecond, 2 * kSecond).state,
+              HealthState::kLost);
+    EXPECT_EQ(monitor.consecutive_good_frames(), 0);
+    for (int i = 0; i < 3; ++i) {
+        const auto t = 3 * kSecond + (i + 1) * kSecond / 10;
+        EXPECT_EQ(monitor.update(make_sample(t), t, t).state,
+                  i == 2 ? HealthState::kOk : HealthState::kLost);
+    }
+}
+
 TEST(HealthMonitor, EnterLostKeepsTheFirstReason) {
     HealthMonitor monitor(test_config());
     const Timestamp start = kSecond;

@@ -621,6 +621,34 @@ void LocalizationNode::update_lidar_health_locked(
                                     recent_odom_backlog_locked(steady_ns), timing);
 }
 
+void LocalizationNode::record_initialization_failure_locked(const std::string& reason) {
+    if (!health_.ever_ok() && initialization_first_failure_.empty() && !reason.empty()) {
+        initialization_first_failure_ = reason;
+    }
+}
+
+void LocalizationNode::update_initialization_diagnostics_locked(
+    const std::string& prerequisite_reason) {
+    if (health_.ever_ok()) {
+        initialization_current_reason_ = "initialization complete";
+        return;
+    }
+    if (health_status_.state == diesel::localization::HealthState::kLost) {
+        record_initialization_failure_locked(health_status_.reason);
+    }
+    if (!prerequisite_reason.empty()) {
+        initialization_current_reason_ = prerequisite_reason;
+    } else if (health_.consecutive_good_frames() > 0) {
+        initialization_current_reason_ = "warming up: " +
+            std::to_string(health_.consecutive_good_frames()) + "/" +
+            std::to_string(health_config_.warmup_frames);
+    } else if (!initialization_measurement_wait_.empty()) {
+        initialization_current_reason_ = initialization_measurement_wait_;
+    } else {
+        initialization_current_reason_ = "waiting for paired input and first registration";
+    }
+}
+
 void LocalizationNode::on_external_pose(
     const geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr pose) {
     if (policy_ == diesel::localization::PoseSourcePolicy::kLidar) {
@@ -653,7 +681,7 @@ void LocalizationNode::on_external_pose(
 
     std::lock_guard<std::mutex> lock(mutex_);
     const std::int64_t now_ns = now().nanoseconds();
-    if (stamp_ns <= last_external_ns_ || stamp_ns <= last_relocalize_request_ns_ ||
+    if (!has_map_ || stamp_ns <= last_external_ns_ || stamp_ns <= last_relocalize_request_ns_ ||
         !external_stamp_is_fresh(stamp_ns, now_ns)) {
         return;
     }
@@ -964,6 +992,20 @@ void LocalizationNode::on_align_timer() {
     sample.unobservable_count = observability_enabled ? observability.unobservable_count : 0;
     // 配准已结束并重新持锁：健康判活用现在的最新有效里程计，校正仍用开算时的同云戳快照。
     update_lidar_health_locked(sample, now().nanoseconds());
+    if (!health_.ever_ok()) {
+        if (health_status_.state == diesel::localization::HealthState::kLost) {
+            record_initialization_failure_locked(health_status_.reason);
+        }
+        if (!sample.valid) {
+            initialization_measurement_wait_ = "waiting for valid registration";
+            record_initialization_failure_locked("registration rejected during initialization");
+        } else if (health_.consecutive_good_frames() == 0) {
+            initialization_measurement_wait_ = "waiting for qualifying registration";
+            record_initialization_failure_locked("registration below startup quality bounds");
+        } else {
+            initialization_measurement_wait_.clear();
+        }
+    }
 
     // LOST 粘滞：只有人工重定位 reset 后才重新接受配准结果。
     last_registration_accepted_ = false;
@@ -1024,15 +1066,30 @@ void LocalizationNode::publish_state() {
         diesel::localization::select_pose_source(policy_, lidar_available, external_available);
     const bool check_lidar_health =
         active_source_ != diesel::localization::PoseSource::kExternalOdom;
+    std::string startup_wait;
+    if (!health_.ever_ok() && check_lidar_health) {
+        if (policy_ == diesel::localization::PoseSourcePolicy::kExternal) {
+            startup_wait = "waiting for external pose";
+        } else if (!has_odom_ && !lidar_available) {
+            startup_wait = "waiting for odometry and point cloud";
+        } else if (!has_odom_) {
+            startup_wait = "waiting for odometry";
+        } else if (!lidar_available) {
+            startup_wait = "waiting for point cloud";
+        }
+    }
+    std::string prerequisite_reason;
     // 地图不可用是最靠前的成因：没有地图就没有配准，`on_align_timer()` 会在 `!has_map_`
     // 处提前返回、从不喂健康状态机，所以必须在这里按节拍显式喂 LOST（decision.md D36）。
     if (!has_map_) {
         health_status_ = health_.enter_lost(
             "map unavailable: " + (map_error_.empty() ? std::string("unknown") : map_error_),
             now_ns);
+        prerequisite_reason = health_status_.reason;
     } else if (active_source_ == diesel::localization::PoseSource::kUnknown &&
                has_current_external_correction_) {
         expire_external_pose_locked(now_ns);
+        prerequisite_reason = health_status_.reason;
     } else if (check_lidar_health && !tf_error.empty()) {
         // TF 缺失：点云与里程计在 `lookup_base_from()` 处就被丢掉，一个样本都喂不进状态机，
         // 于是下面的 odom 超时分支（要求 `has_odom_`）与激光断流分支都不会命中，
@@ -1042,6 +1099,7 @@ void LocalizationNode::publish_state() {
         // 记录由下一次 `lookup_base_from()` 成功清除，所以健康系统里它每帧都会被抹掉。
         // 这类故障还没有任何配准证据，`ever_ok()` 为假，TF 补上后健康状态机会自恢复（D57）。
         health_status_ = health_.enter_lost("tf unavailable: " + tf_error, now_ns);
+        prerequisite_reason = "tf unavailable: " + tf_error;
     } else if (check_lidar_health && has_odom_ && health_config_.odom_timeout_sec > 0.0 &&
                health_.odometry_stale(now_ns, last_odom_ns_)) {
         diesel::localization::RegistrationSample sample;
@@ -1050,6 +1108,13 @@ void LocalizationNode::publish_state() {
         sample.mean_residual_m = 0.0;
         sample.inlier_ratio = 0.0;
         update_lidar_health_locked(sample, now_ns);
+        // F3 保留首个失效 reason；若它是另一前提的故障，当前诊断仍如实表明里程计过期。
+        prerequisite_reason = health_status_.reason.rfind("odometry ", 0) == 0
+                                  ? health_status_.reason : "waiting for fresh odometry";
+    } else if (!startup_wait.empty()) {
+        // 启动期尚无配准样本也要计等待，缺前提不喂虚构量测（F1）。
+        health_status_ = health_.wait_for_startup(startup_wait, now_ns);
+        prerequisite_reason = startup_wait;
     } else if (check_lidar_health && has_odom_ && !lidar_available) {
         // 激光断流：点云停下后配准回调不再运行（无已匹配点云时提前 return），
         // 若这里不显式喂不可用样本，健康状态会冻结在 OK，TF 会按旧 map→odom 继续外推，
@@ -1061,6 +1126,12 @@ void LocalizationNode::publish_state() {
         sample.inlier_ratio = 0.0;
         update_lidar_health_locked(sample, now_ns);
     }
+
+    if (prerequisite_reason.empty() && pending_relocalization_ &&
+        !pending_relocalization_->anchored) {
+        prerequisite_reason = "waiting for odometry at relocalization request";
+    }
+    update_initialization_diagnostics_locked(prerequisite_reason);
 
     diesel::localization::Pose3D pose;
     pose.parent_frame = map_frame_;
@@ -1074,6 +1145,9 @@ void LocalizationNode::publish_state() {
     }
 
     diesel::localization::HealthStatus status = health_status_;
+    if (status.state == diesel::localization::HealthState::kInitializing) {
+        status.reason = initialization_current_reason_;
+    }
     status.age_sec = last_valid_ns_ > 0 ? static_cast<double>(now_ns - last_valid_ns_) / 1e9 : 0.0;
     if (status.state == diesel::localization::HealthState::kLost) {
         status.confidence = 0.0;
@@ -1105,7 +1179,7 @@ void LocalizationNode::publish_tf() {
     const diesel::localization::HealthState state = health_status_.state;
     if ((state != diesel::localization::HealthState::kOk &&
          state != diesel::localization::HealthState::kDegraded) ||
-        !has_odom_ || correction_tf_stamp_ns_ == 0) {
+        !has_map_ || !has_odom_ || correction_tf_stamp_ns_ == 0) {
         return;
     }
     if (accepted_correction_.source == diesel::localization::PoseSource::kExternalOdom &&
@@ -1148,6 +1222,11 @@ LocalizationNode::Diagnostics LocalizationNode::diagnostics() {
     snapshot.skipped_pcd_lines = skipped_pcd_lines_;
     snapshot.accepted_correction = accepted_correction_;
     snapshot.last_registration_accepted = last_registration_accepted_;
+    snapshot.initialization_first_failure = initialization_first_failure_;
+    snapshot.initialization_current_reason = initialization_current_reason_;
+    snapshot.initialization_good_frames = std::min(health_.consecutive_good_frames(),
+                                                    std::max(0, health_config_.warmup_frames));
+    snapshot.initialization_required_frames = health_config_.warmup_frames;
     return snapshot;
 }
 
@@ -1238,6 +1317,9 @@ void LocalizationNode::on_relocalize(
         health_status_ = diesel::localization::HealthStatus{};
         health_status_.state = diesel::localization::HealthState::kInitializing;
         health_status_.reason = "waiting for odometry at relocalization request";
+        initialization_first_failure_.clear();
+        initialization_current_reason_ = health_status_.reason;
+        initialization_measurement_wait_.clear();
         last_valid_ns_ = 0;
         last_external_ns_ = 0;
         has_current_external_correction_ = false;
