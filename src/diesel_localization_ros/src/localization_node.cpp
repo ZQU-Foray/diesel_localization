@@ -1151,15 +1151,38 @@ void LocalizationNode::on_relocalize(
         return;
     }
 
-    Eigen::Isometry3d initial;
-    if (!to_isometry(request->initial_pose.pose, &initial)) {
+    if (request->mode != diesel_localization_ros::srv::Relocalize::Request::MODE_GEOMETRIC) {
         response->accepted = false;
-        response->message = "初始位姿含非法数值或零四元数";
+        response->message = "未知重定位模式: " + std::to_string(request->mode);
+        return;
+    }
+
+    const auto& pose = request->initial_pose.pose;
+    const Eigen::Quaterniond quaternion(pose.orientation.w, pose.orientation.x,
+                                        pose.orientation.y, pose.orientation.z);
+    Eigen::Isometry3d initial;
+    // 现有转换会归一化非零四元数；范数溢出时归一化结果没有可信旋转含义（D77）。
+    if (!std::isfinite(quaternion.norm()) || !to_isometry(pose, &initial)) {
+        response->accepted = false;
+        response->message = "初始位姿含非法数值或无效四元数";
+        return;
+    }
+    const auto& covariance = request->initial_pose.covariance;
+    if (!std::all_of(covariance.begin(), covariance.end(),
+                     [](double value) { return std::isfinite(value); })) {
+        response->accepted = false;
+        response->message = "初始位姿协方差含非有限数值";
         return;
     }
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        const Eigen::Isometry3d correction = initial * odom_to_base_.inverse();
+        if (!diesel::localization::is_finite(correction)) {
+            response->accepted = false;
+            response->message = "初始校正计算结果含非有限数值";
+            return;
+        }
         pending_map_to_base_ = initial;
         relocalize_pending_ = true;
         health_.reset();
@@ -1171,7 +1194,7 @@ void LocalizationNode::on_relocalize(
         correction_tf_stamp_ns_ = 0;
         last_registration_accepted_ = false;
         map_to_base_ = initial;
-        map_to_odom_ = initial * odom_to_base_.inverse();
+        map_to_odom_ = correction;
         // 硬切：重定位注入的是人工确认的位姿，滤波器必须整体重置而不是慢慢收敛。
         pose_filter_.reset(map_to_odom_);
     }

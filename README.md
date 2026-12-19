@@ -92,8 +92,8 @@ MID360 点云 ──► point_lio（仅里程计）──► T_odom_lidar
   （`decision.md` D49）。
 - **健康**：状态机 `INITIALIZING → OK ⇄ DEGRADED → LOST`，失效显式上报，**禁止静默外推**。
   退化（输入点数不足、可观性不足）是显式降级理由，不是沉默接受的理由。
-- **重定位**：启动时 `map → odom` 取单位阵（出生点即 `map` 原点，`odom` 与 `map` 重合）；
-  丢失后调用 `/localization/relocalize`（`MODE_GEOMETRIC` + `map → base_frame` 初值）注入，
+- **重定位**：启动时 `map → odom` 取单位阵，此初值仅适用于 `map` 与 `odom` 的原点和方向重合；
+  已知出生点与该假设不符或定位丢失时，调用 `/localization/relocalize` 注入经核实的车体初值，
   状态机回到 `INITIALIZING` 直到收敛。自动全局重定位（ONNX Scan Context）为可选 P2，默认关闭。
 - **动态物体**：配准残差聚类，输出质心/尺寸/点数/置信度，**无类别标号**；
   与「地图过期」通过持续时间、允许动态区域标注区分。聚类判「这帧点云还新鲜吗」用的是节点
@@ -158,6 +158,14 @@ include 本仓 launch 时用 `PushRosNamespace` 注入**，本仓的 `localizati
 | 名称 | 类型 | 说明 |
 |---|---|---|
 | `localization/relocalize` | `diesel_localization_ros/Relocalize` | 注入 `map → base_frame` 初值（默认 `base_footprint`），状态机回到 `INITIALIZING` 直到收敛 |
+
+
+`Relocalize` 当前仅支持 `MODE_GEOMETRIC`，`MODE_PLACE` 后端未启用，其他模式拒绝。
+`initial_pose` 是 `map_frame → base_frame` 的车体位姿，位置单位 m，姿态用四元数；请求没有
+header，调用方须确认地图原点、参考点和单位。有限非零四元数按既有转换规则归一化，零/近零或
+无法归一化的姿态及非有限位姿、协方差或校正计算结果均拒绝，不改当前定位。协方差暂不参与
+人工初值融合。`accepted` 表示输入已接收，定位是否恢复仍由 `pose_valid` 和健康状态决定。
+重复几何场景下局部配准可能存在多个可接受解，出生点/方向须由独立的现场依据确认。
 
 ### TF
 

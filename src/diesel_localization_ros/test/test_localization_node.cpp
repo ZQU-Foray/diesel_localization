@@ -1028,6 +1028,58 @@ TEST(LocalizationNodeTest, ForwardClockJumpDoesNotReportCallbackOutage) {
     EXPECT_FALSE(harness.last_state().pose_valid);
 }
 
+// B1: malformed service requests must be rejected before touching an established correction.
+TEST(LocalizationNodeTest, RelocalizeRejectsInvalidModeAndNumericsWithoutReset) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("warmup_frames", 1);
+    overrides.emplace_back("odom_timeout_sec", 5.0);
+    overrides.emplace_back("lidar_timeout_sec", 5.0);
+    NodeHarness harness(overrides, 5ms);
+    SteadyRosClock clock(harness);
+    ASSERT_TRUE(drive_until_ok(harness, 3000ms));
+    std::this_thread::sleep_for(300ms);
+    const auto before = harness.diagnostics();
+    ASSERT_TRUE(before.last_registration_accepted);
+    using Service = diesel_localization_ros::srv::Relocalize;
+    auto client = harness.spy().create_client<Service>("/localization/relocalize");
+    ASSERT_TRUE(client->wait_for_service(1000ms));
+    Service::Request valid;
+    valid.mode = Service::Request::MODE_GEOMETRIC;
+    valid.initial_pose.pose.position.x = 6.0;
+    valid.initial_pose.pose.position.y = 4.0;
+    valid.initial_pose.pose.orientation.w = 2.0;
+    std::vector<Service::Request> invalid(7, valid);
+    invalid[0].mode = 2;
+    invalid[1].mode = 255;
+    invalid[2].mode = Service::Request::MODE_PLACE;
+    invalid[3].initial_pose.pose.position.x = std::numeric_limits<double>::quiet_NaN();
+    invalid[4].initial_pose.pose.orientation.w = 0.0;
+    invalid[5].initial_pose.pose.orientation.w = std::numeric_limits<double>::max();
+    invalid[6].initial_pose.covariance[3] = std::numeric_limits<double>::infinity();
+    for (const auto& request : invalid) {
+        auto future = client->async_send_request(std::make_shared<Service::Request>(request));
+        ASSERT_EQ(future.wait_for(500ms), std::future_status::ready);
+        auto response = future.get();
+        EXPECT_FALSE(response->accepted);
+        EXPECT_FALSE(response->message.empty());
+        const auto snapshot = harness.diagnostics();
+        EXPECT_EQ(snapshot.accepted_correction.source, before.accepted_correction.source);
+        EXPECT_EQ(snapshot.accepted_correction.sample.stamp_ns,
+                  before.accepted_correction.sample.stamp_ns);
+        EXPECT_TRUE(snapshot.last_registration_accepted);
+        EXPECT_TRUE(harness.last_state().pose_valid);
+    }
+    auto future = client->async_send_request(std::make_shared<Service::Request>(valid));
+    ASSERT_EQ(future.wait_for(500ms), std::future_status::ready);
+    ASSERT_TRUE(future.get()->accepted);
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.last_state().state == LocalizationState::STATE_INITIALIZING;
+    }, 300ms));
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    EXPECT_NEAR(harness.last_state().x, 6.0, 1e-6);
+}
+
 TEST(LocalizationNodeTest, ExternalPoseWarmupIgnoresRepeatedAndInvalidStamps) {
     TempMapDir map;
     auto overrides = map_overrides(map);
