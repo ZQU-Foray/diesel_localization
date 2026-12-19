@@ -1336,6 +1336,33 @@ TEST(LocalizationNodeTest, TfFaultDiscardsBlockedRegistrationEvenAfterRouteRecov
     ASSERT_TRUE(drive_until_ok(harness, 3000ms));
 }
 
+TEST(LocalizationNodeTest, NoRegistrationDeadlineWithFreshUnmatchedInputs) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("pose_source", "lidar");
+    NodeHarness harness(overrides, 5ms);
+    SteadyRosClock clock(harness);
+    ASSERT_TRUE(drive_until_ok(harness, 3000ms));
+    // 仍持续收到点云和里程计，但云戳没有右包围样本，不能产生新的有效配准（C1）。
+    const auto send_unmatched = [&](std::int64_t) {
+        harness.publish_odom(0.0, 0.0);
+        harness.publish_cloud(10, "base_footprint", 2'000'000'000LL);
+    };
+    harness.drive(400ms, 20ms, send_unmatched);
+    EXPECT_TRUE(harness.last_state().pose_valid);
+    const auto accepted = harness.diagnostics().accepted_correction.sample.stamp_ns;
+    harness.drive(1000ms, 20ms, send_unmatched);
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.last_state().state == LocalizationState::STATE_LOST;
+    }, 300ms));
+    EXPECT_EQ(harness.last_state().reason, "no valid registration");
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    EXPECT_EQ(harness.diagnostics().accepted_correction.sample.stamp_ns, accepted);
+    const auto published = harness.diagnostics().tf_published;
+    harness.drive(100ms, 20ms, send_unmatched);
+    EXPECT_EQ(harness.diagnostics().tf_published, published);
+}
+
 TEST(LocalizationNodeTest, ExternalPoseWarmupIgnoresRepeatedAndInvalidStamps) {
     TempMapDir map;
     auto overrides = map_overrides(map);

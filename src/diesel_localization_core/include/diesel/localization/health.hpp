@@ -30,7 +30,7 @@ struct HealthConfig {
     double ok_inlier_ratio{0.55};
     /// DEGRADED 的内点率下限。
     double degraded_inlier_ratio{0.35};
-    /// 无有效配准超过该时长进入 LOST。
+    /// 自最近有效配准接纳时刻起无新接纳达到该时长进入 LOST（D82）。
     double lost_timeout_sec{1.0};
     /// 里程计断流超过该时长直接进入 LOST。
     double odom_timeout_sec{0.5};
@@ -82,10 +82,14 @@ class HealthMonitor {
     /// `odom_backlog_sec` 是近期独立观察到的处理延迟，不能传入消息年龄或历史峰值。
     /// 缺少回调到达证据时只报告量测过期，不推断未收到样本（D76）。
     HealthStatus update(const RegistrationSample& sample, Timestamp now_ns, Timestamp last_odom_ns,
-                        double odom_backlog_sec = 0.0, const OdometryTiming& timing = {});
+                        double odom_backlog_sec = 0.0, const OdometryTiming& timing = {},
+                        const char* invalid_reason = "registration rejected");
 
     /// 用与 update 相同的量测年龄判据检查里程计，包括超容差的未来戳。
     bool odometry_stale(Timestamp now_ns, Timestamp last_odom_ns) const;
+
+    /// 已建立健康的雷达路径无有效量测接纳时限；外部量测过期另按 D69。
+    bool registration_timed_out(Timestamp now_ns) const;
 
     /// 启动期缺少量测前提时记录具体等待原因，沿用 lost_timeout_sec 及启动期恢复规则。
     HealthStatus wait_for_startup(const std::string& reason, Timestamp now_ns);
@@ -117,6 +121,7 @@ class HealthMonitor {
     Timestamp state_since_ns_{0};
     Timestamp start_ns_{0};
     Timestamp last_valid_ns_{0};
+    Timestamp last_valid_acceptance_ns_{0};
     Timestamp first_bad_ns_{0};
     int good_frames_{0};
     /// 是否曾经进入过 OK。它把两种 LOST 分开（decision.md D57）：

@@ -111,7 +111,8 @@ class LocalizationNode : public rclcpp::Node {
     void match_pending_clouds_locked(std::chrono::steady_clock::time_point now);
     /// D76：在状态锁内基于最新有效里程计及独立到达/处理证据判活。
     void update_lidar_health_locked(const diesel::localization::RegistrationSample& sample,
-                                    std::int64_t now_ns);
+                                    std::int64_t now_ns,
+                                    const char* invalid_reason = "registration rejected");
     /// 只在启动期保存首次实际失效，之后不因诊断细化而覆盖。
     void record_initialization_failure_locked(const std::string& reason);
     void update_initialization_diagnostics_locked(const std::string& prerequisite_reason);

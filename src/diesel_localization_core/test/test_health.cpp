@@ -84,7 +84,8 @@ TEST(HealthMonitor, LostAfterNoValidRegistration) {
     monitor.update(make_sample(start + kSecond / 10), start + kSecond / 10, start + kSecond / 10);
 
     EXPECT_EQ(
-        monitor.update(make_sample(start + kSecond, false), start + kSecond, start + kSecond).state,
+        monitor.update(make_sample(start + kSecond / 5, false), start + kSecond / 5,
+                       start + kSecond / 5).state,
         HealthState::kDegraded);
     EXPECT_EQ(monitor
                   .update(make_sample(start + 2 * kSecond, false), start + 2 * kSecond,
@@ -101,6 +102,35 @@ TEST(HealthMonitor, LostAfterNoValidRegistration) {
 
     monitor.reset();
     EXPECT_EQ(monitor.state(), HealthState::kInitializing);
+}
+
+TEST(HealthMonitor, RegistrationDeadlineUsesAcceptanceTimeAndKeepsMeasurementAge) {
+    HealthConfig config;
+    config.warmup_frames = 1;
+    HealthMonitor monitor(config);
+    const Timestamp stamp = kSecond;
+    const Timestamp accepted_at = stamp + 850'000'000;
+    ASSERT_EQ(monitor.update(make_sample(stamp), accepted_at, accepted_at).state,
+              HealthState::kOk);
+    const Timestamp deadline = accepted_at + kSecond;
+    EXPECT_FALSE(monitor.registration_timed_out(deadline - 1));
+    EXPECT_TRUE(monitor.registration_timed_out(deadline));
+    const auto lost = monitor.update(make_sample(deadline, false), deadline, deadline);
+    EXPECT_EQ(lost.state, HealthState::kLost);
+    EXPECT_EQ(lost.reason, "no valid registration");
+    EXPECT_NEAR(lost.age_sec, 1.85, 1e-9);
+    EXPECT_DOUBLE_EQ(lost.confidence, 0.0);
+    EXPECT_EQ(monitor.update(make_sample(deadline + 1), deadline + 1, deadline + 1).state,
+              HealthState::kLost);
+}
+
+TEST(HealthMonitor, LateGoodResultCannotBypassEstablishedDeadline) {
+    HealthConfig config;
+    config.warmup_frames = 1;
+    HealthMonitor monitor(config);
+    ASSERT_EQ(monitor.update(make_sample(kSecond), kSecond, kSecond).state, HealthState::kOk);
+    const Timestamp deadline = 2 * kSecond;
+    EXPECT_EQ(monitor.update(make_sample(deadline), deadline, deadline).state, HealthState::kLost);
 }
 
 TEST(HealthMonitor, OdomTimeoutIsLost) {

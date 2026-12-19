@@ -647,7 +647,8 @@ double LocalizationNode::recent_odom_backlog_locked(std::int64_t steady_ns) cons
 }
 
 void LocalizationNode::update_lidar_health_locked(
-    const diesel::localization::RegistrationSample& sample, std::int64_t now_ns) {
+    const diesel::localization::RegistrationSample& sample, std::int64_t now_ns,
+    const char* invalid_reason) {
     const auto steady_ns = steady_now_ns();
     const auto arrival = last_odom_arrival_steady_ns_.load();
     diesel::localization::OdometryTiming timing;
@@ -660,7 +661,7 @@ void LocalizationNode::update_lidar_health_locked(
             static_cast<double>(steady_ns - last_odom_processed_steady_ns_) / 1e9;
     }
     health_status_ = health_.update(sample, now_ns, last_odom_ns_,
-                                    recent_odom_backlog_locked(steady_ns), timing);
+                                    recent_odom_backlog_locked(steady_ns), timing, invalid_reason);
 }
 
 void LocalizationNode::record_initialization_failure_locked(const std::string& reason) {
@@ -1147,16 +1148,17 @@ void LocalizationNode::publish_state() {
         // 启动期尚无配准样本也要计等待，缺前提不喂虚构量测（F1）。
         health_status_ = health_.wait_for_startup(startup_wait, now_ns);
         prerequisite_reason = startup_wait;
+    } else if (check_lidar_health && health_.registration_timed_out(now_ns)) {
+        // 即使点云与里程计仍到达，无新配准结果时也必须检查接纳截止（D82）。
+        health_status_ = health_.enter_lost("no valid registration", now_ns);
     } else if (check_lidar_health && has_odom_ && !lidar_available) {
-        // 激光断流：点云停下后配准回调不再运行（无已匹配点云时提前 return），
-        // 若这里不显式喂不可用样本，健康状态会冻结在 OK，TF 会按旧 map→odom 继续外推，
-        // 正是 README 明令禁止的「静默外推」。状态机自身负责 DEGRADED→LOST 的时限。
+        // 短点云断流先降级；实际配准拒绝与点云缺失分别报告（D82）。
         diesel::localization::RegistrationSample sample;
         sample.stamp_ns = now_ns;
         sample.valid = false;
         sample.mean_residual_m = 0.0;
         sample.inlier_ratio = 0.0;
-        update_lidar_health_locked(sample, now_ns);
+        update_lidar_health_locked(sample, now_ns, "point cloud timeout");
     }
 
     if (prerequisite_reason.empty() && pending_relocalization_ &&
@@ -1220,8 +1222,13 @@ void LocalizationNode::publish_tf() {
          !cloud_tf_error_.empty())) {
         return;
     }
-    if (accepted_correction_.source == diesel::localization::PoseSource::kExternalOdom &&
-        !external_stamp_is_fresh(correction_tf_stamp_ns_, now().nanoseconds())) {
+    const auto now_ns = now().nanoseconds();
+    if (accepted_correction_.source == diesel::localization::PoseSource::kExternalOdom) {
+        if (!external_stamp_is_fresh(correction_tf_stamp_ns_, now_ns)) {
+            return;
+        }
+    } else if (health_.registration_timed_out(now_ns)) {
+        // 发布定时器可能先于状态定时器在截止时刻执行，仍应立即停止旧校正 TF。
         return;
     }
     geometry_msgs::msg::TransformStamped message;

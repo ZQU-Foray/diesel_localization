@@ -143,6 +143,7 @@ void HealthMonitor::reset() {
     state_since_ns_ = 0;
     start_ns_ = 0;
     last_valid_ns_ = 0;
+    last_valid_acceptance_ns_ = 0;
     first_bad_ns_ = 0;
     good_frames_ = 0;
     ever_ok_ = false;
@@ -231,9 +232,16 @@ bool HealthMonitor::odometry_stale(Timestamp now_ns, Timestamp last_odom_ns) con
     return !std::isfinite(age) || age > config_.odom_timeout_sec;
 }
 
+bool HealthMonitor::registration_timed_out(Timestamp now_ns) const {
+    // 量测戳继续用于 age_sec（以及节点校正 TF）；失锁时限从实际接纳起算（D82）。
+    return ever_ok_ && state_ != HealthState::kLost && last_valid_acceptance_ns_ > 0 &&
+           now_ns >= last_valid_acceptance_ns_ &&
+           age_seconds(now_ns, last_valid_acceptance_ns_) >= config_.lost_timeout_sec;
+}
+
 HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp now_ns,
                                    Timestamp last_odom_ns, double odom_backlog_sec,
-                                   const OdometryTiming& timing) {
+                                   const OdometryTiming& timing, const char* invalid_reason) {
     if (start_ns_ == 0) {
         start_ns_ = now_ns;
         state_since_ns_ = now_ns;
@@ -258,6 +266,11 @@ HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp n
         return snapshot(now_ns);
     }
 
+    // 雷达结果即使先于状态定时器回调，也不能跨已届满的无有效配准时限提交。
+    if (sample.has_registration_quality && registration_timed_out(now_ns)) {
+        return enter_lost("no valid registration", now_ns);
+    }
+
     // LOST 分两档（decision.md D57）：
     //   从未成功过 → 缺的是「还没跑起来」（TF 晚到、点云晚到、地图晚加载），
     //                连续 warmup_frames 帧合格配准就自恢复；
@@ -274,6 +287,7 @@ HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp n
 
         if (valid && quality.good) {
             last_valid_ns_ = std::max(last_valid_ns_, sample.stamp_ns);
+            last_valid_acceptance_ns_ = now_ns;
             ++good_frames_;
 
             if (good_frames_ >= config_.warmup_frames) {
@@ -290,6 +304,7 @@ HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp n
     const bool valid = sample.valid && sample.stamp_ns > 0;
     if (valid) {
         last_valid_ns_ = std::max(last_valid_ns_, sample.stamp_ns);
+        last_valid_acceptance_ns_ = now_ns;
         const SampleQuality quality = evaluate_quality(sample, config_);
         const bool good = quality.good;
 
@@ -350,10 +365,9 @@ HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp n
                 reason_ = "waiting for valid registration";
             }
         } else if (state_ == HealthState::kOk) {
-            transition(HealthState::kDegraded, "registration rejected", now_ns);
-        } else if (state_ == HealthState::kDegraded &&
-                   age_seconds(now_ns, last_valid_ns_) >= config_.lost_timeout_sec) {
-            transition(HealthState::kLost, "no valid registration", now_ns);
+            transition(HealthState::kDegraded, invalid_reason, now_ns);
+        } else if (state_ == HealthState::kDegraded) {
+            reason_ = invalid_reason;
         }
     }
 

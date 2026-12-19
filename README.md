@@ -317,8 +317,8 @@ ascii 段里字段数不足的行、以及 x/y/z 为 NaN/inf 的点会被跳过�
 |---|---|---|---|
 | `INITIALIZING` | 启动/重定位后，尚未连续 `warmup_frames` 帧有效配准 | `false` | 不得用于决策，等待 |
 | `OK` | 平均残差 ≤ `ok_mean_residual_m` 且内点率 ≥ `ok_inlier_ratio` | `true` | 正常消费 |
-| `DEGRADED` | 残差或内点率越界，但仍在 `degraded_*` 内；≤ 200 ms 公告 | `true` | 降级消费，规划减速 |
-| `LOST` | 连续 `lost_timeout_sec` 无有效配准，或 odom 断流 > `odom_timeout_sec`、点云断流 > `lidar_timeout_sec` | `false` | 停止消费，显式失效 |
+| `DEGRADED` | 残差或内点率超出 OK 边界但在 `degraded_*` 内、配准拒绝，或点云断流 > `lidar_timeout_sec` 且雷达路径仍需定位；质量降级目标 ≤ 200 ms 公告，断云按生效时限与状态周期检查 | `true` | 降级消费，规划减速 |
+| `LOST` | 连续 `lost_timeout_sec` 无有效配准，或雷达路径 odom 断流 > `odom_timeout_sec`，以及下述其他明确故障 | `false` | 停止消费，显式失效 |
 
 配准量测接纳要求后端已收敛，位姿、fitness、平均残差及内点率均有限，残差非负、内点率在有效比例范围，
 并满足 `degraded_mean_residual_m` 与 `degraded_inlier_ratio` 的边界（等于阈值允许接纳）。
@@ -326,6 +326,11 @@ ascii 段里字段数不足的行、以及 x/y/z 为 NaN/inf 的点会被跳过�
 拒绝的量测不进入位姿及 EKF 量测更新，不刷新最近有效配准时间或配准校正的 TF 戳。
 健康监视器将拒绝帧作为无有效配准处理；短时 `DEGRADED` 仍可消费上一可信校正与里程计合成的位姿，
 置信度为 0、该帧协方差按未知质量填写，长期无有效量测按 `LOST` 契约处理。
+已成功初始化的雷达路径从最近一次有效量测实际接纳时刻计 `lost_timeout_sec`（达到时限即失锁），
+即使点云与里程计仍到达而一直无配准结果，也由状态定时器检查；晚到的配准不能跨已届满时限恢复。
+`age_sec` 与校正 TF 戳继续使用量测时间。短点云断流未达失锁时限时保留可信校正、置信度为 0，
+原因 `point cloud timeout`；拒绝帧原因 `registration rejected`（D82）。里程计过期优先判 LOST；
+恢复按 `recover_frames` 与 D57 规则，外部接管仍按 D38/D69。
 最近接纳的校正来源、量测时间和质量（残差、内点率、fitness、逐方向可观性等）由节点在校正更新时
 一并保存，拒绝帧保留该快照。C++ 诊断快照可核对上述元数据和最近配准是否提交校正。
 公开 source 仍按位姿源可用性仲裁；拒绝时公开协方差仍按前述未知质量契约，
