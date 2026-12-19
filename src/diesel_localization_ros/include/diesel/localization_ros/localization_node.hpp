@@ -106,6 +106,8 @@ class LocalizationNode : public rclcpp::Node {
                                     std::int64_t now_ns);
     double recent_odom_backlog_locked(std::int64_t steady_now_ns) const;
     void match_external_correction_locked(std::int64_t now_ns);
+    /// 在状态锁内等待并锚定人工初值的请求时刻（D78）。
+    void match_relocalization_locked();
     void on_obstacle_timer();
     void
     on_relocalize(const std::shared_ptr<diesel_localization_ros::srv::Relocalize::Request> request,
@@ -274,8 +276,14 @@ class LocalizationNode : public rclcpp::Node {
     bool last_registration_accepted_{false};
     /// `filter_unobservable_noise_scale` 的原值。不可观方向的方差倍数与融合层共用同一个旋钮。
     double unobservable_noise_scale_{1.0};
-    std::atomic<bool> relocalize_pending_{false};
-    Eigen::Isometry3d pending_map_to_base_{Eigen::Isometry3d::Identity()};
+    struct PendingRelocalization {
+        Eigen::Isometry3d map_to_base_at_request;
+        bool anchored{false};
+    };
+    /// 均由 mutex_ 保护；请求戳是节点时钟，与量测戳须具有共同时间基准。
+    std::optional<PendingRelocalization> pending_relocalization_;
+    std::int64_t last_relocalize_request_ns_{0};
+    std::uint64_t relocalization_epoch_{0};
 
     /// Diagnostics 的计数成员。`odom_received_` 用原子量：它要在持有 `mutex_` 之前累加，
     /// 否则「进入次数」就等价于「处理次数」，区分不出排队与丢弃。其余计数都在 `mutex_` 内更新。

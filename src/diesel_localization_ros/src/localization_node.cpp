@@ -484,6 +484,10 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
     // 激光活性用“接收时刻”判定，不用消息 stamp：实车驱动的时间戳可能与节点时钟不同源
     // （use_sim_time、传感器上电时刻），跨时钟域比较会把健康状态直接判成断流。
     last_cloud_rx_ns_ = now().nanoseconds();
+    // 调用前采集的云即使后来才进回调，也不能作为新人工初值的配准量测。
+    if (last_relocalize_request_ns_ > 0 && stamp_ns <= last_relocalize_request_ns_) {
+        return;
+    }
     const auto received_at = std::chrono::steady_clock::now();
     match_pending_clouds_locked(received_at);
     PendingCloud pending{latest_cloud_, stamp_ns, received_at};
@@ -574,6 +578,7 @@ void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr
     last_odom_ns_ = stamp_ns;
     has_odom_ = true;
     ++odom_processed_;
+    match_relocalization_locked();
     match_pending_clouds_locked(std::chrono::steady_clock::now());
     match_external_correction_locked(now().nanoseconds());
     last_odom_processed_steady_ns_ = steady_now_ns();
@@ -648,7 +653,8 @@ void LocalizationNode::on_external_pose(
 
     std::lock_guard<std::mutex> lock(mutex_);
     const std::int64_t now_ns = now().nanoseconds();
-    if (stamp_ns <= last_external_ns_ || !external_stamp_is_fresh(stamp_ns, now_ns)) {
+    if (stamp_ns <= last_external_ns_ || stamp_ns <= last_relocalize_request_ns_ ||
+        !external_stamp_is_fresh(stamp_ns, now_ns)) {
         return;
     }
     // 仲裁（decision.md D38）：显式 kExternal 接纳有效量测；kAuto 只在雷达位姿确实断流时
@@ -669,6 +675,8 @@ void LocalizationNode::on_external_pose(
     // 新外部量测即使没有同戳里程计也可以提供 state；此时不得发布旧校正或伪造 TF。
     correction_tf_stamp_ns_ = 0;
     ++external_correction_epoch_;
+    // 真正的新外部校正服从现有仲裁，并结束此前人工雷达初值的等待。
+    pending_relocalization_.reset();
     pending_clouds_.clear();
     matched_cloud_.reset();
     last_valid_ns_ = stamp_ns;
@@ -680,6 +688,29 @@ void LocalizationNode::on_external_pose(
     // 外部位姿的 state 不依赖里程计，所以 odom 新鲜度按「刚刚收到」传入；
     // 此处每个已接纳的量测只喂一次健康状态，定时器独立检查过期。
     health_status_ = health_.update(sample, now_ns, now_ns, 0.0);
+}
+
+void LocalizationNode::match_relocalization_locked() {
+    if (!pending_relocalization_ || pending_relocalization_->anchored) {
+        return;
+    }
+    Eigen::Isometry3d odom_at_request;
+    if (!odometry_at_locked(last_relocalize_request_ns_, &odom_at_request)) {
+        return;
+    }
+    const Eigen::Isometry3d correction =
+        pending_relocalization_->map_to_base_at_request * odom_at_request.inverse();
+    if (!diesel::localization::is_finite(correction)) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "人工初值同戳校正非有限，继续等待");
+        return;
+    }
+    map_to_odom_ = correction;
+    map_to_base_ = correction * odom_to_base_;
+    pose_filter_.reset(correction);
+    pending_relocalization_->anchored = true;
+    if (health_status_.state == diesel::localization::HealthState::kInitializing) {
+        health_status_.reason = "waiting for post-request registration";
+    }
 }
 
 void LocalizationNode::match_external_correction_locked(std::int64_t now_ns) {
@@ -832,6 +863,7 @@ void LocalizationNode::on_align_timer() {
     // 人工重定位注入的是完整先验位姿，此时不该做方向约束——用户明确要的就是这一帧的解。
     bool relocalizing = false;
     std::uint64_t external_epoch = 0;
+    std::uint64_t relocalization_epoch = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         match_pending_clouds_locked(std::chrono::steady_clock::now());
@@ -839,23 +871,31 @@ void LocalizationNode::on_align_timer() {
             return;
         }
         stamp_ns = matched_cloud_->cloud.stamp_ns;
-        if (accepted_correction_.source == diesel::localization::PoseSource::kExternalOdom &&
-            stamp_ns <= accepted_correction_.sample.stamp_ns) {
+        if ((last_relocalize_request_ns_ > 0 && stamp_ns <= last_relocalize_request_ns_) ||
+            (accepted_correction_.source == diesel::localization::PoseSource::kExternalOdom &&
+             stamp_ns <= accepted_correction_.sample.stamp_ns)) {
             matched_cloud_.reset();
             return;
         }
+        if (pending_relocalization_ && !pending_relocalization_->anchored) {
+            // 请求时刻还无法配对：不消费云或累计预热，不用单侧/单位里程计代替。
+            const double waited_sec = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - matched_cloud_->cloud.received_at).count();
+            if (waited_sec > health_config_.lidar_timeout_sec) {
+                matched_cloud_.reset();
+            }
+            return;
+        }
         external_epoch = external_correction_epoch_;
+        relocalization_epoch = relocalization_epoch_;
         cloud = *matched_cloud_->cloud.points;
         odom_to_base_at_cloud = matched_cloud_->odom_to_base;
         // 只消费快照的已匹配帧，后续点云可以在慢配准期间继续匹配（D70）。
         matched_cloud_.reset();
         map_to_odom_origin = map_to_odom_.translation();
-        if (relocalize_pending_.exchange(false)) {
-            guess = pending_map_to_base_;
-            relocalizing = true;
-        } else {
-            guess = map_to_odom_ * odom_to_base_at_cloud;
-        }
+        relocalizing = pending_relocalization_.has_value();
+        // D78: 人工种子在请求时刻锚定，随后按云戳的里程计传播。
+        guess = map_to_odom_ * odom_to_base_at_cloud;
     }
 
     const auto profile_align_begin = std::chrono::steady_clock::now();
@@ -908,8 +948,9 @@ void LocalizationNode::on_align_timer() {
     if (align_ms > max_align_ms_) {
         max_align_ms_ = align_ms;
     }
-    if (external_epoch != external_correction_epoch_) {
-        // 配准在外部接管前启动，结果不得改写新校正、健康预热或质量快照。
+    if (external_epoch != external_correction_epoch_ ||
+        relocalization_epoch != relocalization_epoch_) {
+        // 外部接管或人工重定位之前启动的配准，不得改写新校正、健康预热或质量快照。
         return;
     }
     diesel::localization::RegistrationSample sample;
@@ -959,6 +1000,7 @@ void LocalizationNode::on_align_timer() {
         correction_tf_stamp_ns_ = stamp_ns;
         last_valid_ns_ = stamp_ns;
         has_current_external_correction_ = false;
+        pending_relocalization_.reset();
     }
 }
 
@@ -1026,6 +1068,10 @@ void LocalizationNode::publish_state() {
     pose.transform = active_source_ == diesel::localization::PoseSource::kExternalOdom
                          ? map_to_base_
                          : map_to_odom_ * odom_to_base_;
+    if (has_odom_ && pending_relocalization_ && !pending_relocalization_->anchored) {
+        // B1 的人工初值诊断仍可读；在请求时刻配对前只有种子，不作运动外推或可信 TF。
+        pose.transform = pending_relocalization_->map_to_base_at_request;
+    }
 
     diesel::localization::HealthStatus status = health_status_;
     status.age_sec = last_valid_ns_ > 0 ? static_cast<double>(now_ns - last_valid_ns_) / 1e9 : 0.0;
@@ -1183,23 +1229,28 @@ void LocalizationNode::on_relocalize(
             response->message = "初始校正计算结果含非有限数值";
             return;
         }
-        pending_map_to_base_ = initial;
-        relocalize_pending_ = true;
+        ++relocalization_epoch_;
+        last_relocalize_request_ns_ = now().nanoseconds();
+        pending_relocalization_ = PendingRelocalization{initial};
+        pending_clouds_.clear();
+        matched_cloud_.reset();
         health_.reset();
         health_status_ = diesel::localization::HealthStatus{};
         health_status_.state = diesel::localization::HealthState::kInitializing;
+        health_status_.reason = "waiting for odometry at relocalization request";
+        last_valid_ns_ = 0;
         last_external_ns_ = 0;
         has_current_external_correction_ = false;
         accepted_correction_ = CorrectionMetadata{};
         correction_tf_stamp_ns_ = 0;
         last_registration_accepted_ = false;
         map_to_base_ = initial;
-        map_to_odom_ = correction;
-        // 硬切：重定位注入的是人工确认的位姿，滤波器必须整体重置而不是慢慢收敛。
-        pose_filter_.reset(map_to_odom_);
+        // 清除上一代滤波历史。临时估计不参与配准/TF；同戳锚定时重新硬切到真实初始校正。
+        pose_filter_.reset(correction);
+        match_relocalization_locked();
     }
     response->accepted = true;
-    response->message = "已接受初始位姿，下一帧按该初值配准";
+    response->message = "已接受初始位姿，等待请求同戳里程计及请求后点云";
     RCLCPP_INFO(get_logger(), "收到手动重定位请求");
 }
 

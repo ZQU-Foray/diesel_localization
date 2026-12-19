@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <limits>
 #include <memory>
@@ -1078,6 +1079,88 @@ TEST(LocalizationNodeTest, RelocalizeRejectsInvalidModeAndNumericsWithoutReset) 
     }, 300ms));
     EXPECT_FALSE(harness.last_state().pose_valid);
     EXPECT_NEAR(harness.last_state().x, 6.0, 1e-6);
+}
+
+/// B2：阻塞唯一在途配准，真实多线程服务可在其完成前接收两次新初值。
+class RelocalizeBlockingAligner : public Aligner {
+  public:
+    AlignResult align(const PointCloud&, const PointCloud&, const Eigen::Isometry3d& guess) override {
+        std::unique_lock<std::mutex> lock(mutex_);
+        AlignResult result;
+        result.transform = guess;
+        if (!entered_) {
+            entered_ = true;
+            // 有界等待确保测试提前失败时也能退出执行器。
+            condition_.wait_for(lock, 3000ms, [this] { return released_; });
+            result.transform.translation().x() = 9.0;
+        }
+        result.converged = true;
+        result.inlier_ratio = 1.0;
+        result.fitness = 1.0;
+        result.mean_residual_m = 0.01;
+        return result;
+    }
+    bool entered() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return entered_;
+    }
+    void release() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        released_ = true;
+        condition_.notify_all();
+    }
+
+  private:
+    std::mutex mutex_;
+    std::condition_variable condition_;
+    bool entered_{false};
+    bool released_{false};
+};
+
+TEST(LocalizationNodeTest, RelocalizeGenerationDiscardsBlockedOldRegistration) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("warmup_frames", 3);
+    overrides.emplace_back("odom_timeout_sec", 3.0);
+    overrides.emplace_back("lidar_timeout_sec", 2.0);
+    auto aligner = std::make_unique<RelocalizeBlockingAligner>();
+    auto* controlled = aligner.get();
+    NodeHarness harness(overrides, 0ms, 4, false, std::move(aligner));
+    SteadyRosClock clock(harness);
+    const auto stamp = harness.node().now();
+    harness.drive(100ms, 10ms, [&](std::int64_t) {
+        harness.publish_odom_at(0.0, 0.0, stamp);
+        harness.publish_cloud_at(10, stamp);
+    });
+    ASSERT_TRUE(harness.wait_until([&] { return controlled->entered(); }, 1000ms));
+    ASSERT_EQ(harness.diagnostics().align_runs, 0U);
+    using Service = diesel_localization_ros::srv::Relocalize;
+    auto client = harness.spy().create_client<Service>("/localization/relocalize");
+    ASSERT_TRUE(client->wait_for_service(500ms));
+    for (double x : {1.0, 2.0}) {
+        harness.publish_odom(0.0, 0.0);
+        auto request = std::make_shared<Service::Request>();
+        request->mode = Service::Request::MODE_GEOMETRIC;
+        request->initial_pose.pose.orientation.w = 1.0;
+        request->initial_pose.pose.position.x = x;
+        auto future = client->async_send_request(request);
+        ASSERT_EQ(future.wait_for(500ms), std::future_status::ready);
+        ASSERT_TRUE(future.get()->accepted);
+        harness.publish_odom(0.0, 0.0);
+    }
+    ASSERT_TRUE(harness.wait_until([&] { return std::abs(harness.last_state().x - 2.0) < 1e-6; },
+                                   300ms));
+    controlled->release();
+    ASSERT_TRUE(harness.wait_until([&] { return harness.diagnostics().align_runs > 0; }, 1000ms));
+    std::this_thread::sleep_for(250ms);
+    EXPECT_EQ(harness.diagnostics().align_runs, 1U);
+    EXPECT_FALSE(harness.diagnostics().last_registration_accepted);
+    EXPECT_EQ(harness.diagnostics().accepted_correction.source,
+              diesel::localization::PoseSource::kUnknown);
+    EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_INITIALIZING);
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    EXPECT_NEAR(harness.last_state().x, 2.0, 1e-6);
+    EXPECT_EQ(harness.diagnostics().tf_published, 0U);
 }
 
 TEST(LocalizationNodeTest, ExternalPoseWarmupIgnoresRepeatedAndInvalidStamps) {
