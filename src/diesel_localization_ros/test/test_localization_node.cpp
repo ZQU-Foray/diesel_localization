@@ -1756,8 +1756,6 @@ class ExplicitRecoveryScenario {
         overrides.emplace_back("use_sim_time", true);
         overrides.emplace_back("pose_source", "lidar");
         overrides.emplace_back("warmup_frames", 3);
-        overrides.emplace_back("filter_enabled", false);
-        overrides.emplace_back("observability_ratio_threshold", 0.0);
         return overrides;
     }
 
