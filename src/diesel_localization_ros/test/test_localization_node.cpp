@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
 #include <condition_variable>
 #include <cstdio>
 #include <limits>
@@ -37,23 +38,25 @@ std::vector<rclcpp::Parameter> map_overrides(const TempMapDir& map) {
 /// 用独立于输入与执行器的单调时钟驱动被测节点和数据发布端（decision.md D68）。
 class SteadyRosClock {
   public:
-    explicit SteadyRosClock(NodeHarness& harness)
-        : clocks_{harness.node().get_clock(), harness.spy().get_clock()} {
-        const auto epoch_ns = clocks_.front()->now().nanoseconds();
-        const auto start = std::chrono::steady_clock::now();
+    explicit SteadyRosClock(NodeHarness& harness, const char* trace_label = nullptr)
+        : harness_(harness), trace_label_(trace_label),
+          clocks_{harness.node().get_clock(), harness.spy().get_clock()},
+          start_wall_(std::chrono::system_clock::now()),
+          start_steady_(std::chrono::steady_clock::now()),
+          epoch_ns_(clocks_.front()->now().nanoseconds()) {
         for (const auto& clock : clocks_) {
             std::lock_guard<std::mutex> lock(clock->get_clock_mutex());
             auto* handle = clock->get_clock_handle();
-            check(rcl_set_ros_time_override(handle, epoch_ns));
+            check(rcl_set_ros_time_override(handle, epoch_ns_));
             check(rcl_enable_ros_time_override(handle));
         }
-        ticker_ = std::thread([this, epoch_ns, start]() {
+        ticker_ = std::thread([this]() {
             // 时钟采样间隔低于测试输入的 5 ms 节拍，且不受配准执行器阻塞。
             constexpr auto kClockPeriod = 1ms;
             while (!stop_.load(std::memory_order_relaxed)) {
-                const auto elapsed = std::chrono::steady_clock::now() - start;
+                const auto elapsed = std::chrono::steady_clock::now() - start_steady_;
                 const auto now_ns =
-                    epoch_ns + std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() +
+                    epoch_ns_ + std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() +
                     offset_ns_.load(std::memory_order_relaxed);
                 for (const auto& clock : clocks_) {
                     std::lock_guard<std::mutex> lock(clock->get_clock_mutex());
@@ -65,6 +68,53 @@ class SteadyRosClock {
                 std::this_thread::sleep_for(kClockPeriod);
             }
         });
+        trace("clock_start");
+    }
+
+    /// 在测试驱动线程记录时钟和真实回调证据，避免诊断阻塞独立时钟线程。
+    void trace(const char* phase) {
+        if (!trace_label_) {
+            return;
+        }
+        const auto wall = std::chrono::system_clock::now();
+        const auto steady = std::chrono::steady_clock::now();
+        const auto wall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            wall.time_since_epoch()).count();
+        const auto steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            steady.time_since_epoch()).count();
+        const auto wall_elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            wall - start_wall_).count();
+        const auto steady_elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            steady - start_steady_).count();
+        const auto node_ns = clocks_[0]->now().nanoseconds();
+        const auto spy_ns = clocks_[1]->now().nanoseconds();
+        const auto diagnostics = harness_.diagnostics();
+        const auto state = harness_.last_state();
+        std::printf("CLOCK_TRACE test=%s phase=%s system_wall_ns=%" PRId64
+                    " steady_ns=%" PRId64 " node_ros_ns=%" PRId64 " spy_ros_ns=%" PRId64
+                    " wall_minus_steady_elapsed_ns=%" PRId64
+                    " ros_minus_steady_elapsed_ns=%" PRId64 " spy_minus_node_ros_ns=%" PRId64
+                    " injected_ros_offset_ns=%" PRId64 "\n",
+                    trace_label_, phase, wall_ns, steady_ns, node_ns, spy_ns,
+                    wall_elapsed - steady_elapsed, node_ns - epoch_ns_ - steady_elapsed,
+                    spy_ns - node_ns, offset_ns_.load(std::memory_order_relaxed));
+        std::printf("CALLBACK_TRACE test=%s phase=%s cloud_sent_stamp_ns=%" PRId64
+                    " odom_sent_stamp_ns=%" PRId64 " external_sent_stamp_ns=%" PRId64
+                    " odom_arrival_steady_ns=%" PRId64 " odom_processed_steady_ns=%" PRId64
+                    " odom_processed_ros_ns=%" PRId64 " odom_measurement_ns=%" PRId64
+                    " accepted_measurement_ns=%" PRId64 " accepted_source=%d"
+                    " state_stamp_ns=%" PRId64 " state_received_steady_ns=%" PRId64
+                    " state=%u source=%u pose_valid=%d tf_published=%llu reason=%s\n",
+                    trace_label_, phase, harness_.last_cloud_stamp_ns(),
+                    harness_.last_odom_stamp_ns(), harness_.last_external_stamp_ns(),
+                    diagnostics.last_odom_arrival_steady_ns,
+                    diagnostics.last_odom_processed_steady_ns,
+                    diagnostics.last_odom_processed_ros_ns, diagnostics.last_odom_measurement_ns,
+                    diagnostics.accepted_correction.sample.stamp_ns,
+                    static_cast<int>(diagnostics.accepted_correction.source), state.stamp_ns,
+                    state.received_steady_ns, static_cast<unsigned>(state.state),
+                    static_cast<unsigned>(state.source), state.pose_valid ? 1 : 0,
+                    static_cast<unsigned long long>(diagnostics.tf_published), state.reason.c_str());
     }
 
     void jump_by(std::chrono::nanoseconds offset) {
@@ -72,6 +122,7 @@ class SteadyRosClock {
     }
 
     ~SteadyRosClock() {
+        trace("clock_end");
         stop_.store(true, std::memory_order_relaxed);
         ticker_.join();
         EXPECT_EQ(error_, RCL_RET_OK) << "无法推进节点测试的 ROS 时钟";
@@ -84,7 +135,12 @@ class SteadyRosClock {
         }
     }
 
+    NodeHarness& harness_;
+    const char* trace_label_;
     std::array<rclcpp::Clock::SharedPtr, 2> clocks_;
+    std::chrono::system_clock::time_point start_wall_;
+    std::chrono::steady_clock::time_point start_steady_;
+    std::int64_t epoch_ns_;
     std::atomic_bool stop_{false};
     std::atomic<std::int64_t> offset_ns_{0};
     rcl_ret_t error_{RCL_RET_OK};
@@ -92,7 +148,7 @@ class SteadyRosClock {
 };
 
 /// 为慢配准与忙等负载测试持续供给里程计和点云，跨预热与观测共用点云截止时刻。
-void publish_alignment_test_inputs(NodeHarness& harness,
+bool publish_alignment_test_inputs(NodeHarness& harness,
                                    std::chrono::steady_clock::time_point& next_cloud) {
     constexpr auto kCloudPeriod = 100ms;  // README「接口 / 话题」的点云输入频率。
     harness.publish_odom(0.0, 0.0);
@@ -102,7 +158,9 @@ void publish_alignment_test_inputs(NodeHarness& harness,
         // 落后时只发一帧，直接推进到原节拍的下一个未来截止时刻。
         const auto overdue = std::chrono::steady_clock::now() - next_cloud;
         next_cloud += (overdue / kCloudPeriod + 1) * kCloudPeriod;
+        return true;
     }
+    return false;
 }
 
 /// 基建冒烟：节点能在测试进程里被构造、按节拍发状态、收里程计并真的跑配准。
@@ -800,15 +858,18 @@ void print_source_receipt(const char* label, const StateRecord& state) {
 TEST(LocalizationNodeTest, AutoPolicyIgnoresExternalPoseWhileLidarIsFresh) {
     TempMapDir map;
     NodeHarness harness(map_overrides(map), 5ms);
+    SteadyRosClock clock(harness, "AutoPolicyIgnoresExternalPoseWhileLidarIsFresh");
     ASSERT_TRUE(drive_until_ok(harness, 5000ms)) << "雷达链路没有进入 OK";
 
     // 雷达始终新鲜，同时持续灌外部位姿（x = 5.0，与配准结果明显不同）。
-    harness.drive(1000ms, 20ms, [&harness](std::int64_t) {
+    harness.drive(1000ms, 20ms, [&harness, &clock](std::int64_t) {
         harness.publish_odom(0.0, 0.0);
         harness.publish_cloud(10);
         harness.publish_external_pose(5.0, 0.0);
+        clock.trace("input");
     });
 
+    clock.trace("observed");
     const auto state = harness.last_state();
     print_source_receipt("auto+雷达新鲜", state);
     EXPECT_EQ(state.state, LocalizationState::STATE_OK);
@@ -820,19 +881,23 @@ TEST(LocalizationNodeTest, AutoPolicyIgnoresExternalPoseWhileLidarIsFresh) {
 TEST(LocalizationNodeTest, AutoPolicyAcceptsExternalPoseWhenLidarStalls) {
     TempMapDir map;
     NodeHarness harness(map_overrides(map), 5ms);
+    SteadyRosClock clock(harness, "AutoPolicyAcceptsExternalPoseWhenLidarStalls");
     ASSERT_TRUE(drive_until_ok(harness, 5000ms)) << "雷达链路没有进入 OK";
 
     // 停发点云，只留里程计与外部位姿：雷达位姿超时 → 外部位姿接管。
-    harness.drive(800ms, 20ms, [&harness](std::int64_t) {
+    harness.drive(800ms, 20ms, [&harness, &clock](std::int64_t) {
         harness.publish_odom(0.0, 0.0);
         harness.publish_external_pose(5.0, 0.0);
+        clock.trace("input");
     });
 
+    clock.trace("observed");
     const auto state = harness.last_state();
     print_source_receipt("auto+雷达断流", state);
     EXPECT_EQ(state.source, LocalizationState::SOURCE_EXTERNAL_ODOM);
     EXPECT_NEAR(state.x, 5.0, 0.05);
     EXPECT_EQ(state.state, LocalizationState::STATE_OK) << "外部位姿新鲜却被判成不可用";
+    EXPECT_TRUE(state.pose_valid);
 }
 
 /// L4 用例三：雷达恢复后位姿源必须翻回雷达。
@@ -840,21 +905,26 @@ TEST(LocalizationNodeTest, AutoPolicyAcceptsExternalPoseWhenLidarStalls) {
 TEST(LocalizationNodeTest, AutoPolicySwitchesBackToLidarWhenItReturns) {
     TempMapDir map;
     NodeHarness harness(map_overrides(map), 5ms);
+    SteadyRosClock clock(harness, "AutoPolicySwitchesBackToLidarWhenItReturns");
     ASSERT_TRUE(drive_until_ok(harness, 5000ms)) << "雷达链路没有进入 OK";
 
-    harness.drive(600ms, 20ms, [&harness](std::int64_t) {
+    harness.drive(600ms, 20ms, [&harness, &clock](std::int64_t) {
         harness.publish_odom(0.0, 0.0);
         harness.publish_external_pose(5.0, 0.0);
+        clock.trace("input");
     });
+    clock.trace("external_takeover");
     const auto taken_over = harness.last_state();
     print_source_receipt("雷达断流接管", taken_over);
     ASSERT_EQ(taken_over.source, LocalizationState::SOURCE_EXTERNAL_ODOM);
 
-    harness.drive(600ms, 20ms, [&harness](std::int64_t) {
+    harness.drive(600ms, 20ms, [&harness, &clock](std::int64_t) {
         harness.publish_odom(0.0, 0.0);
         harness.publish_cloud(10);
         harness.publish_external_pose(5.0, 0.0);
+        clock.trace("input");
     });
+    clock.trace("observed");
     const auto state = harness.last_state();
     print_source_receipt("雷达恢复", state);
     EXPECT_EQ(state.source, LocalizationState::SOURCE_SENTRY_LIDAR);
@@ -867,7 +937,7 @@ TEST(LocalizationNodeTest, ExternalHandoverWaitsForBracketingOdometry) {
     overrides.emplace_back("warmup_frames", 1);
     overrides.emplace_back("odom_timeout_sec", 2.0);
     NodeHarness harness(overrides, 5ms);
-    SteadyRosClock clock(harness);
+    SteadyRosClock clock(harness, "ExternalHandoverWaitsForBracketingOdometry");
     const auto stamp = harness.node().now();
     const auto before = stamp - rclcpp::Duration(100ms);
     const auto after = stamp + rclcpp::Duration(100ms);
@@ -875,6 +945,7 @@ TEST(LocalizationNodeTest, ExternalHandoverWaitsForBracketingOdometry) {
     ASSERT_GT(harness.diagnostics().odom_processed, 0U);
     harness.drive(150ms, 20ms, [&](std::int64_t) {
         harness.publish_external_pose_at(5.0, 0.0, stamp);
+        clock.trace("external_input");
     });
     ASSERT_TRUE(harness.wait_until([&] {
         const auto state = harness.last_state();
@@ -898,7 +969,7 @@ TEST(LocalizationNodeTest, ExternalHandoverDiscardsAlignmentStartedBeforeTakeove
     overrides.emplace_back("odom_timeout_sec", 3.0);
     overrides.emplace_back("lidar_timeout_sec", 0.2);
     NodeHarness harness(overrides, 1200ms, 4);
-    SteadyRosClock clock(harness);
+    SteadyRosClock clock(harness, "ExternalHandoverDiscardsAlignmentStartedBeforeTakeover");
     const auto cloud_stamp = harness.node().now();
     harness.drive(150ms, 20ms, [&](std::int64_t) {
         harness.publish_odom_at(0.0, 0.0, cloud_stamp);
@@ -911,6 +982,7 @@ TEST(LocalizationNodeTest, ExternalHandoverDiscardsAlignmentStartedBeforeTakeove
     harness.drive(100ms, 20ms, [&](std::int64_t) {
         harness.publish_odom_at(2.0, 0.0, external_stamp);
         harness.publish_external_pose_at(5.0, 0.0, external_stamp);
+        clock.trace("external_input");
     });
     ASSERT_TRUE(harness.wait_until([&] {
         return harness.diagnostics().accepted_correction.sample.stamp_ns ==
@@ -1272,11 +1344,12 @@ TEST(LocalizationNodeTest, ExternalPoseWarmupIgnoresRepeatedAndInvalidStamps) {
     // 给两段各 100 ms 的输入留出余量，区分无效戳拒绝与正常断流。
     overrides.emplace_back("odom_timeout_sec", 0.8);
     NodeHarness harness(overrides, 5ms);
-    SteadyRosClock clock(harness);
+    SteadyRosClock clock(harness, "ExternalPoseWarmupIgnoresRepeatedAndInvalidStamps");
 
     const auto first = harness.spy().now();
     harness.drive(100ms, 10ms, [&](std::int64_t) {
         harness.publish_external_pose_at(1.0, 0.0, first);
+        clock.trace("external_input");
     });
     ASSERT_TRUE(harness.wait_until([&] {
         const auto state = harness.last_state();
@@ -1287,9 +1360,13 @@ TEST(LocalizationNodeTest, ExternalPoseWarmupIgnoresRepeatedAndInvalidStamps) {
     const auto clock_offset = rclcpp::Duration(5, 0);
     harness.drive(100ms, 10ms, [&](std::int64_t) {
         harness.publish_external_pose_at(2.0, 0.0, first);
+        clock.trace("external_input");
         harness.publish_external_pose_at(3.0, 0.0, slightly_earlier);
+        clock.trace("external_input");
         harness.publish_external_pose_at(4.0, 0.0, first - clock_offset);
+        clock.trace("external_input");
         harness.publish_external_pose_at(5.0, 0.0, first + clock_offset);
+        clock.trace("external_input");
     });
     const auto warmup = harness.last_state();
     EXPECT_FALSE(warmup.pose_valid);
@@ -1297,6 +1374,7 @@ TEST(LocalizationNodeTest, ExternalPoseWarmupIgnoresRepeatedAndInvalidStamps) {
     EXPECT_DOUBLE_EQ(warmup.x, 1.0);
 
     harness.publish_external_pose(6.0, 0.0);
+    clock.trace("external_input");
     EXPECT_TRUE(harness.wait_until([&] {
         const auto state = harness.last_state();
         return state.pose_valid && state.x == 6.0;
@@ -1310,7 +1388,7 @@ TEST(LocalizationNodeTest, ExternalPoseExpiryRestartsWarmupThenLatchesLoss) {
     overrides.emplace_back("warmup_frames", 2);
     // 断流窗口跟随仓库默认值，确保用例区分到期前后的行为。
     NodeHarness harness(overrides, 5ms);
-    SteadyRosClock clock(harness);
+    SteadyRosClock clock(harness, "ExternalPoseExpiryRestartsWarmupThenLatchesLoss");
 
     const auto send_and_wait = [&](double x) {
         const auto stamp = harness.spy().now();
@@ -1319,6 +1397,7 @@ TEST(LocalizationNodeTest, ExternalPoseExpiryRestartsWarmupThenLatchesLoss) {
                 return true;
             }
             harness.publish_external_pose_at(x, 0.0, stamp);
+            clock.trace("external_input");
             return false;
         }, 300ms);
     };
@@ -1343,6 +1422,56 @@ TEST(LocalizationNodeTest, ExternalPoseExpiryRestartsWarmupThenLatchesLoss) {
     ASSERT_TRUE(send_and_wait(5.0));
     EXPECT_FALSE(harness.last_state().pose_valid);
     EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_LOST);
+}
+
+/// 注入 ROS 时钟前/后跳，明确验证 README/D69 的量测新鲜度闸门与 D57 粘滞。
+void expect_external_clock_jump(std::chrono::nanoseconds jump, const char* label) {
+    TempMapDir map;
+    NodeHarness harness(map_overrides(map), 5ms);
+    SteadyRosClock clock(harness, label);
+    // auto 无点云时才接管外部；同戳里程计使可信校正 TF 也有正常正对照。
+    harness.drive(400ms, 20ms, [&](std::int64_t) {
+        const auto stamp = harness.spy().now();
+        harness.publish_odom_at(0.0, 0.0, stamp);
+        harness.publish_external_pose_at(5.0, 0.0, stamp);
+        clock.trace("external_input");
+    });
+    ASSERT_TRUE(harness.wait_until([&] {
+        const auto state = harness.last_state();
+        return state.pose_valid && state.source == LocalizationState::SOURCE_EXTERNAL_ODOM &&
+               harness.diagnostics().tf_published > 0;
+    }, 300ms));
+    const auto accepted = harness.diagnostics().accepted_correction.sample.stamp_ns;
+    clock.trace("before_ros_jump");
+    clock.jump_by(jump);
+    ASSERT_TRUE(harness.wait_until([&] {
+        const auto state = harness.last_state();
+        return state.state == LocalizationState::STATE_LOST &&
+               state.reason == "external pose stale";
+    }, 300ms));
+    clock.trace("after_ros_jump");
+    const auto lost = harness.last_state();
+    EXPECT_EQ(lost.source, LocalizationState::SOURCE_UNKNOWN);
+    EXPECT_FALSE(lost.pose_valid);
+    EXPECT_DOUBLE_EQ(lost.confidence, 0.0);
+    const auto tf_count = harness.diagnostics().tf_published;
+    // 前跳后原量测已过期；后跳后原量测处在未来。两种跳变均不可接纳该旧戳。
+    harness.drive(100ms, 20ms, [&](std::int64_t) {
+        harness.publish_external_pose_at(9.0, 0.0, rclcpp::Time(accepted, RCL_ROS_TIME));
+        clock.trace("invalid_stamp_after_jump");
+    });
+    EXPECT_EQ(harness.diagnostics().accepted_correction.sample.stamp_ns, accepted);
+    EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_LOST);
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    EXPECT_EQ(harness.diagnostics().tf_published, tf_count);
+}
+
+TEST(LocalizationNodeTest, ExternalPoseForwardClockJumpExpiresCorrection) {
+    expect_external_clock_jump(2s, "ExternalPoseForwardClockJumpExpiresCorrection");
+}
+
+TEST(LocalizationNodeTest, ExternalPoseBackwardClockJumpRejectsFutureCorrection) {
+    expect_external_clock_jump(-2s, "ExternalPoseBackwardClockJumpRejectsFutureCorrection");
 }
 
 std::vector<rclcpp::Parameter> with_min_source_points(const TempMapDir& map, int minimum) {
@@ -1861,17 +1990,18 @@ TEST(LocalizationNodeTest, ProductionObservabilityKeepsPoseAdvancing) {
 TEST(LocalizationNodeTest, TransformIsStampedWithTheConsumedCloudTime) {
     TempMapDir map;
     NodeHarness harness(map_overrides(map), 20ms);
+    SteadyRosClock clock(harness, "TransformIsStampedWithTheConsumedCloudTime");
     ASSERT_TRUE(drive_until_ok(harness, std::chrono::milliseconds(6000))) << "预热没进 OK";
 
     std::vector<std::int64_t> cloud_stamps;
     std::vector<std::int64_t> tf_stamps;
+    auto next_cloud = std::chrono::steady_clock::now();
     harness.drive(std::chrono::milliseconds(3000), 20ms,
-                  [&harness, &cloud_stamps, &tf_stamps](std::int64_t elapsed_ms) {
-                      harness.publish_odom(0.0, 0.0);
-                      if (elapsed_ms % 100 < 20) {
-                          harness.publish_cloud(10);
+                  [&](std::int64_t) {
+                      if (publish_alignment_test_inputs(harness, next_cloud)) {
                           cloud_stamps.push_back(harness.last_cloud_stamp_ns());
                       }
+                      clock.trace("input");
                       geometry_msgs::msg::TransformStamped transform;
                       if (harness.lookup_map_to_odom(&transform)) {
                           tf_stamps.push_back(rclcpp::Time(transform.header.stamp).nanoseconds());
@@ -1923,6 +2053,7 @@ TEST(LocalizationNodeTest, TransformIsStampedWithTheConsumedCloudTime) {
 TEST(LocalizationNodeTest, CloudArrivingDuringAlignmentIsNotDropped) {
     TempMapDir map;
     NodeHarness harness(map_overrides(map), 200ms);
+    SteadyRosClock clock(harness, "CloudArrivingDuringAlignmentIsNotDropped");
     ASSERT_TRUE(drive_until_ok(harness, std::chrono::milliseconds(8000))) << "预热没进 OK";
 
     // 预热用的是 10 点云。配准替身在进入时记一笔，所以「日志刚出现一条」＝这次配准
@@ -1933,10 +2064,12 @@ TEST(LocalizationNodeTest, CloudArrivingDuringAlignmentIsNotDropped) {
                            std::chrono::milliseconds(2000)))
         << "配准节拍停了";
     harness.publish_cloud(77);
+    clock.trace("special_cloud_sent");
     const auto consumed_before = harness.diagnostics().align_runs;
     harness.drive(std::chrono::milliseconds(600), 5ms,
                   [&harness](std::int64_t) { harness.publish_odom(0.0, 0.0); });
     const auto consumed_after = harness.diagnostics().align_runs;
+    clock.trace("after_alignment");
 
     const auto sizes = harness.align_log()->source_sizes();
     const bool special_frame_aligned = std::find(sizes.begin(), sizes.end(), 77) != sizes.end();
@@ -1989,13 +2122,16 @@ TEST(LocalizationNodeTest, StateCovarianceReflectsRegistrationQuality) {
 TEST(LocalizationNodeTest, ExternalSourceCovarianceDoesNotReuseLidarQuality) {
     TempMapDir map;
     NodeHarness harness(map_overrides(map), 5ms);
+    SteadyRosClock clock(harness, "ExternalSourceCovarianceDoesNotReuseLidarQuality");
     ASSERT_TRUE(drive_until_ok(harness, std::chrono::milliseconds(5000))) << "雷达链路没有进入 OK";
 
-    harness.drive(std::chrono::milliseconds(800), 20ms, [&harness](std::int64_t) {
+    harness.drive(std::chrono::milliseconds(800), 20ms, [&harness, &clock](std::int64_t) {
         harness.publish_odom(0.0, 0.0);
         harness.publish_external_pose(5.0, 0.0);
+        clock.trace("input");
     });
 
+    clock.trace("observed");
     const auto state = harness.last_state();
     std::printf("L7 回执(外部位姿): source=%u cov[x]=%.3f\n", state.source, state.covariance[0]);
     ASSERT_EQ(state.source, LocalizationState::SOURCE_EXTERNAL_ODOM);

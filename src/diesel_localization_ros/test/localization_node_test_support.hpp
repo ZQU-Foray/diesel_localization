@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -237,6 +238,7 @@ struct StateRecord {
     std::string reason;
     double x{0.0};
     std::int64_t stamp_ns{0};
+    std::int64_t received_steady_ns{0};
     /// 6×6 位置/姿态协方差的 36 个值（行主序）。审计 L7 要求位姿与可信度一起发布。
     std::array<double, 36> covariance{};
 };
@@ -327,6 +329,8 @@ class NodeHarness {
             [this](const diesel_localization_ros::msg::LocalizationState::ConstSharedPtr message) {
                 std::lock_guard<std::mutex> lock(record_mutex_);
                 StateRecord record;
+                record.received_steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
                 record.state = message->state;
                 record.source = message->source;
                 record.pose_valid = message->pose_valid;
@@ -391,7 +395,7 @@ class NodeHarness {
 
     void publish_cloud_at(std::size_t count, const rclcpp::Time& stamp,
                           const std::string& frame = "base_footprint") {
-        last_cloud_stamp_ns_ = stamp.nanoseconds();
+        last_cloud_stamp_ns_.store(stamp.nanoseconds(), std::memory_order_relaxed);
         const auto message = make_cloud_msg(frame, stamp, count);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (!cloud_pub_) {
@@ -421,6 +425,7 @@ class NodeHarness {
             odom_pub_ = spy_->create_publisher<nav_msgs::msg::Odometry>(
                 "/aft_mapped_to_init", reliable ? rclcpp::QoS(50) : rclcpp::SensorDataQoS());
         }
+        last_odom_stamp_ns_.store(stamp.nanoseconds(), std::memory_order_relaxed);
         odom_pub_->publish(message);
     }
 
@@ -437,6 +442,7 @@ class NodeHarness {
             external_pub_ = spy_->create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(
                 "/localization/external_pose", rclcpp::QoS(20));
         }
+        last_external_stamp_ns_.store(stamp.nanoseconds(), std::memory_order_relaxed);
         external_pub_->publish(message);
     }
 
@@ -536,7 +542,15 @@ class NodeHarness {
 
     /// 最近一次 `publish_cloud()` 用的时间戳（节点时钟，ns）。audit L6 要断言
     /// `/tf` 上的 `map → odom` 用的是「被消费点云的时刻」而不是发布时刻。
-    std::int64_t last_cloud_stamp_ns() const { return last_cloud_stamp_ns_; }
+    std::int64_t last_cloud_stamp_ns() const {
+        return last_cloud_stamp_ns_.load(std::memory_order_relaxed);
+    }
+    std::int64_t last_odom_stamp_ns() const {
+        return last_odom_stamp_ns_.load(std::memory_order_relaxed);
+    }
+    std::int64_t last_external_stamp_ns() const {
+        return last_external_stamp_ns_.load(std::memory_order_relaxed);
+    }
 
     /// 收到的 `/localization/dynamic_obstacles` 帧数（审计附带 (a)）。
     std::size_t obstacle_count() {
@@ -564,7 +578,9 @@ class NodeHarness {
     std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
     std::unique_ptr<tf2_ros::TransformListener> tf_listener_;
     std::unique_ptr<tf2_ros::StaticTransformBroadcaster> static_broadcaster_;
-    std::int64_t last_cloud_stamp_ns_{0};
+    std::atomic<std::int64_t> last_cloud_stamp_ns_{0};
+    std::atomic<std::int64_t> last_odom_stamp_ns_{0};
+    std::atomic<std::int64_t> last_external_stamp_ns_{0};
     std::shared_ptr<AlignCallLog> align_log_;
     std::shared_ptr<rclcpp::Executor> executor_;
     std::thread spinner_;
