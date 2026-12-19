@@ -1513,14 +1513,16 @@ std::vector<rclcpp::Parameter> with_min_source_points(const TempMapDir& map, int
 TEST(LocalizationNodeTest, MinSourcePointsParameterTakesEffect) {
     TempMapDir map;
     NodeHarness harness(with_min_source_points(map, 200), 5ms);
+    SteadyRosClock clock(harness, "MinSourcePointsParameterTakesEffect");
 
     // 250 点满足下限：正常进 OK。
     ASSERT_TRUE(drive_until_ok(harness, 5000ms, 250)) << "满足下限的点云没有进入 OK";
 
     // 降到 30 点（< min_source_points）：必须落 DEGRADED，且理由直指点数。
-    harness.drive(800ms, 20ms, [&harness](std::int64_t) {
+    harness.drive(800ms, 20ms, [&harness, &clock](std::int64_t) {
         harness.publish_odom(0.0, 0.0);
         harness.publish_cloud(30);
+        clock.trace("low_points_input");
     });
 
     const auto state = harness.last_state();
