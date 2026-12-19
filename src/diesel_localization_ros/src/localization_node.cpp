@@ -414,18 +414,50 @@ bool LocalizationNode::lookup_input_transform(const std::string& target_frame,
 
 bool LocalizationNode::lookup_base_from(const std::string& child_frame, const rclcpp::Time& time,
                                         std::chrono::milliseconds timeout,
-                                        Eigen::Isometry3d* base_from_child) {
+                                        Eigen::Isometry3d* base_from_child,
+                                        std::string& route_error) {
     std::string error;
     const bool found = lookup_input_transform(base_frame_, child_frame, time, timeout,
                                               base_from_child, &error);
     if (!found) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "TF %s->%s 失败: %s",
                              child_frame.c_str(), base_frame_.c_str(), error.c_str());
+        record_tf_failure(route_error, base_frame_ + "<-" + child_frame + ": " + error);
     }
-    // 与原 D60 行为一致，外参查询失败由 publish_state() 报告。
-    std::lock_guard<std::mutex> lock(tf_error_mutex_);
-    tf_error_ = found ? "" : base_frame_ + "<-" + child_frame + ": " + error;
     return found;
+}
+
+std::string LocalizationNode::tf_failure_reason_locked() const {
+    std::string reason;
+    if (!cloud_tf_error_.empty()) {
+        reason = "point cloud " + cloud_tf_error_;
+    }
+    if (!odometry_tf_error_.empty()) {
+        if (!reason.empty()) {
+            reason += "; ";
+        }
+        reason += "odometry " + odometry_tf_error_;
+    }
+    return reason.empty() ? reason : "tf unavailable: " + reason;
+}
+
+void LocalizationNode::record_tf_failure(std::string& route_error, const std::string& error) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    route_error = error;
+    ++tf_fault_epoch_;
+    // 不能让故障之前的配准在恢复之后提交，也不能跨故障累积启动预热。
+    matched_cloud_.reset();
+    pending_clouds_.clear();
+    const auto now_ns = now().nanoseconds();
+    const auto source = diesel::localization::select_pose_source(
+        policy_, lidar_available_locked(now_ns), external_stamp_is_fresh(last_external_ns_, now_ns));
+    if (has_map_ && policy_ != diesel::localization::PoseSourcePolicy::kExternal &&
+        source != diesel::localization::PoseSource::kExternalOdom &&
+        !(source == diesel::localization::PoseSource::kUnknown && has_current_external_correction_)) {
+        const auto reason = tf_failure_reason_locked();
+        health_status_ = health_.enter_lost(reason, now_ns);
+        record_initialization_failure_locked(reason);
+    }
 }
 
 void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstSharedPtr cloud) {
@@ -464,19 +496,20 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
         profile_.voxel_points += static_cast<double>(points.size());
     }
 
-    Eigen::Isometry3d base_from_cloud = Eigen::Isometry3d::Identity();
-    if (!cloud->header.frame_id.empty() && cloud->header.frame_id != base_frame_) {
-        if (!lookup_base_from(cloud->header.frame_id, rclcpp::Time(cloud->header.stamp),
-                              std::chrono::milliseconds(100), &base_from_cloud)) {
-            return;
-        }
-    }
-    points = diesel::localization_map::transform_points(points, base_from_cloud);
-
     std::int64_t stamp_ns = 0;
     if (!to_timestamp_ns(cloud->header.stamp, &stamp_ns)) {
         return;
     }
+
+    Eigen::Isometry3d base_from_cloud = Eigen::Isometry3d::Identity();
+    if (!cloud->header.frame_id.empty() && cloud->header.frame_id != base_frame_) {
+        if (!lookup_base_from(cloud->header.frame_id, rclcpp::Time(cloud->header.stamp),
+                              std::chrono::milliseconds(100), &base_from_cloud,
+                              cloud_tf_error_)) {
+            return;
+        }
+    }
+    points = diesel::localization_map::transform_points(points, base_from_cloud);
 
     std::lock_guard<std::mutex> lock(mutex_);
     latest_cloud_ = std::make_shared<const diesel::localization_map::PointCloud>(std::move(points));
@@ -486,6 +519,13 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
     last_cloud_rx_ns_ = now().nanoseconds();
     // 调用前采集的云即使后来才进回调，也不能作为新人工初值的配准量测。
     if (last_relocalize_request_ns_ > 0 && stamp_ns <= last_relocalize_request_ns_) {
+        return;
+    }
+    // 同帧输入不需要查询 TF，也是该路恢复；空帧不能作为恢复证据。
+    if (!cloud->header.frame_id.empty()) {
+        cloud_tf_error_.clear();
+    }
+    if (!cloud_tf_error_.empty() || !odometry_tf_error_.empty()) {
         return;
     }
     const auto received_at = std::chrono::steady_clock::now();
@@ -549,7 +589,8 @@ void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr
     }
     Eigen::Isometry3d base_from_child = Eigen::Isometry3d::Identity();
     if (child_frame != base_frame_ &&
-        !lookup_base_from(child_frame, time, std::chrono::milliseconds(0), &base_from_child)) {
+        !lookup_base_from(child_frame, time, std::chrono::milliseconds(0), &base_from_child,
+                          odometry_tf_error_)) {
         return;
     }
     // T(odom←base) = T(odom←parent) · T(parent←child) · T(base←child)⁻¹（D74）。
@@ -560,6 +601,7 @@ void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
+    odometry_tf_error_.clear();
     // 两次配准之间协方差随时间长大：里程计外推越久，下一帧量测就该越被重视。
     if (last_odom_ns_ > 0 && stamp_ns > last_odom_ns_) {
         pose_filter_.predict(static_cast<double>(stamp_ns - last_odom_ns_) / 1e9);
@@ -892,10 +934,12 @@ void LocalizationNode::on_align_timer() {
     bool relocalizing = false;
     std::uint64_t external_epoch = 0;
     std::uint64_t relocalization_epoch = 0;
+    std::uint64_t tf_fault_epoch = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         match_pending_clouds_locked(std::chrono::steady_clock::now());
-        if (!has_map_ || !matched_cloud_) {
+        if (!has_map_ || !matched_cloud_ || !cloud_tf_error_.empty() ||
+            !odometry_tf_error_.empty()) {
             return;
         }
         stamp_ns = matched_cloud_->cloud.stamp_ns;
@@ -916,6 +960,7 @@ void LocalizationNode::on_align_timer() {
         }
         external_epoch = external_correction_epoch_;
         relocalization_epoch = relocalization_epoch_;
+        tf_fault_epoch = tf_fault_epoch_;
         cloud = *matched_cloud_->cloud.points;
         odom_to_base_at_cloud = matched_cloud_->odom_to_base;
         // 只消费快照的已匹配帧，后续点云可以在慢配准期间继续匹配（D70）。
@@ -977,8 +1022,8 @@ void LocalizationNode::on_align_timer() {
         max_align_ms_ = align_ms;
     }
     if (external_epoch != external_correction_epoch_ ||
-        relocalization_epoch != relocalization_epoch_) {
-        // 外部接管或人工重定位之前启动的配准，不得改写新校正、健康预热或质量快照。
+        relocalization_epoch != relocalization_epoch_ || tf_fault_epoch != tf_fault_epoch_) {
+        // 外部接管、人工重定位或 TF 故障之前启动的配准，不得改写校正、预热或质量。
         return;
     }
     diesel::localization::RegistrationSample sample;
@@ -1054,14 +1099,7 @@ void LocalizationNode::publish_state() {
     // 也翻不回来，`pose_source: auto` 于是退化成「谁先到谁永久接管」。
     const bool lidar_available = lidar_available_locked(now_ns);
     const bool external_available = external_stamp_is_fresh(last_external_ns_, now_ns);
-    // TF 失败记录写在回调线程（`lookup_base_from()`），这里是定时器线程：裸读是数据竞争，
-    // 必须先在 `tf_error_mutex_` 下取快照。锁序固定为 `mutex_ → tf_error_mutex_`，
-    // 反向路径不存在（`lookup_base_from()` 从不在持有 `mutex_` 时调用）。
-    std::string tf_error;
-    {
-        std::lock_guard<std::mutex> lock(tf_error_mutex_);
-        tf_error = tf_error_;
-    }
+    const std::string tf_error = tf_failure_reason_locked();
     active_source_ =
         diesel::localization::select_pose_source(policy_, lidar_available, external_available);
     const bool check_lidar_health =
@@ -1091,15 +1129,9 @@ void LocalizationNode::publish_state() {
         expire_external_pose_locked(now_ns);
         prerequisite_reason = health_status_.reason;
     } else if (check_lidar_health && !tf_error.empty()) {
-        // TF 缺失：点云与里程计在 `lookup_base_from()` 处就被丢掉，一个样本都喂不进状态机，
-        // 于是下面的 odom 超时分支（要求 `has_odom_`）与激光断流分支都不会命中，
-        // 状态永久冻在 INITIALIZING——现场只能看到每 2 s 一条 WARN（审计 L3）。
-        // 判据只看「此刻 TF 是否通」而不是「有没有里程计」：里程计照常到、只有点云帧查不到
-        // 变换时，配准同样一帧都跑不起来，这时若按激光断流报，reason 会指向错误的方向。
-        // 记录由下一次 `lookup_base_from()` 成功清除，所以健康系统里它每帧都会被抹掉。
-        // 这类故障还没有任何配准证据，`ever_ok()` 为假，TF 补上后健康状态机会自恢复（D57）。
-        health_status_ = health_.enter_lost("tf unavailable: " + tf_error, now_ns);
-        prerequisite_reason = "tf unavailable: " + tf_error;
+        // D80：故障独立留存，未恢复路优先于断流；健康状态仍按首次成功前后区分恢复。
+        health_status_ = health_.enter_lost(tf_error, now_ns);
+        prerequisite_reason = tf_error;
     } else if (check_lidar_health && has_odom_ && health_config_.odom_timeout_sec > 0.0 &&
                health_.odometry_stale(now_ns, last_odom_ns_)) {
         diesel::localization::RegistrationSample sample;
@@ -1145,7 +1177,10 @@ void LocalizationNode::publish_state() {
     }
 
     diesel::localization::HealthStatus status = health_status_;
-    if (status.state == diesel::localization::HealthState::kInitializing) {
+    if (!tf_error.empty() && prerequisite_reason == tf_error) {
+        // 公共原因显示仍在故障的路；健康监视器保留首发原因及 LOST 粘滞。
+        status.reason = tf_error;
+    } else if (status.state == diesel::localization::HealthState::kInitializing) {
         status.reason = initialization_current_reason_;
     }
     status.age_sec = last_valid_ns_ > 0 ? static_cast<double>(now_ns - last_valid_ns_) / 1e9 : 0.0;
@@ -1179,7 +1214,10 @@ void LocalizationNode::publish_tf() {
     const diesel::localization::HealthState state = health_status_.state;
     if ((state != diesel::localization::HealthState::kOk &&
          state != diesel::localization::HealthState::kDegraded) ||
-        !has_map_ || !has_odom_ || correction_tf_stamp_ns_ == 0) {
+        !has_map_ || !has_odom_ || correction_tf_stamp_ns_ == 0 ||
+        !odometry_tf_error_.empty() ||
+        (active_source_ != diesel::localization::PoseSource::kExternalOdom &&
+         !cloud_tf_error_.empty())) {
         return;
     }
     if (accepted_correction_.source == diesel::localization::PoseSource::kExternalOdom &&
@@ -1227,6 +1265,8 @@ LocalizationNode::Diagnostics LocalizationNode::diagnostics() {
     snapshot.initialization_good_frames = std::min(health_.consecutive_good_frames(),
                                                     std::max(0, health_config_.warmup_frames));
     snapshot.initialization_required_frames = health_config_.warmup_frames;
+    snapshot.cloud_tf_error = cloud_tf_error_;
+    snapshot.odometry_tf_error = odometry_tf_error_;
     return snapshot;
 }
 

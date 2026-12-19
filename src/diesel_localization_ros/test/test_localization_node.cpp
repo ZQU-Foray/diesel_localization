@@ -1191,6 +1191,79 @@ TEST(LocalizationNodeTest, InitializationMissingCloudRemembersFailureAndRecovers
     EXPECT_EQ(diag.initialization_good_frames, 3);
 }
 
+
+TEST(LocalizationNodeTest, TfFaultRoutesRecoverIndependently) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("warmup_frames", 3);
+    overrides.emplace_back("odom_timeout_sec", 3.0);
+    overrides.emplace_back("lidar_timeout_sec", 2.0);
+    NodeHarness harness(overrides, 5ms);
+    SteadyRosClock clock(harness);
+    harness.drive(400ms, 50ms, [&](std::int64_t) {
+        harness.publish_odom(0.0, 0.0, "missing_body");
+        harness.publish_cloud(10, "missing_lidar");
+    });
+    ASSERT_TRUE(harness.wait_until([&] {
+        const auto state = harness.last_state();
+        return state.reason.find("missing_body") != std::string::npos &&
+               state.reason.find("missing_lidar") != std::string::npos;
+    }, 500ms));
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    EXPECT_EQ(harness.diagnostics().tf_published, 0U);
+    harness.drive(200ms, 20ms, [&](std::int64_t) { harness.publish_cloud(10); });
+    ASSERT_TRUE(harness.wait_until([&] {
+        const auto diag = harness.diagnostics();
+        return diag.cloud_tf_error.empty() && !diag.odometry_tf_error.empty() &&
+               harness.last_state().reason.find("missing_lidar") == std::string::npos;
+    }, 500ms));
+    EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_LOST);
+    EXPECT_EQ(harness.diagnostics().initialization_good_frames, 0);
+    EXPECT_EQ(harness.diagnostics().tf_published, 0U);
+    ASSERT_TRUE(drive_until_ok(harness, 3000ms));
+    EXPECT_TRUE(harness.diagnostics().cloud_tf_error.empty());
+    EXPECT_TRUE(harness.diagnostics().odometry_tf_error.empty());
+    EXPECT_EQ(harness.diagnostics().initialization_good_frames, 3);
+}
+
+TEST(LocalizationNodeTest, TfFaultDiscardsBlockedRegistrationEvenAfterRouteRecovery) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("warmup_frames", 3);
+    overrides.emplace_back("odom_timeout_sec", 3.0);
+    overrides.emplace_back("lidar_timeout_sec", 2.0);
+    auto aligner = std::make_unique<RelocalizeBlockingAligner>();
+    auto* controlled = aligner.get();
+    NodeHarness harness(overrides, 0ms, 4, false, std::move(aligner));
+    SteadyRosClock clock(harness);
+    const auto stamp = harness.node().now();
+    harness.drive(100ms, 10ms, [&](std::int64_t) {
+        harness.publish_odom_at(0.0, 0.0, stamp);
+        harness.publish_cloud_at(10, stamp);
+    });
+    ASSERT_TRUE(harness.wait_until([&] { return controlled->entered(); }, 1000ms));
+    harness.drive(100ms, 20ms, [&](std::int64_t) {
+        harness.publish_odom(0.0, 0.0, "missing_body");
+    });
+    ASSERT_TRUE(harness.wait_until([&] {
+        return !harness.diagnostics().odometry_tf_error.empty();
+    }, 500ms));
+    harness.drive(100ms, 20ms, [&](std::int64_t) { harness.publish_odom(0.0, 0.0); });
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.diagnostics().odometry_tf_error.empty();
+    }, 500ms));
+    controlled->release();
+    ASSERT_TRUE(harness.wait_until([&] { return harness.diagnostics().align_runs > 0; }, 500ms));
+    const auto diag = harness.diagnostics();
+    EXPECT_EQ(diag.align_runs, 1U);
+    EXPECT_FALSE(diag.last_registration_accepted);
+    EXPECT_EQ(diag.initialization_good_frames, 0);
+    EXPECT_EQ(diag.accepted_correction.source, diesel::localization::PoseSource::kUnknown);
+    EXPECT_EQ(diag.tf_published, 0U);
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    ASSERT_TRUE(drive_until_ok(harness, 3000ms));
+}
+
 TEST(LocalizationNodeTest, ExternalPoseWarmupIgnoresRepeatedAndInvalidStamps) {
     TempMapDir map;
     auto overrides = map_overrides(map);

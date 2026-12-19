@@ -94,6 +94,9 @@ class LocalizationNode : public rclcpp::Node {
         std::string initialization_first_failure;
         int initialization_good_frames{0};
         int initialization_required_frames{0};
+        /// 当前独立输入路的 TF 故障；空表示该路没有待恢复的查询失败（D80）。
+        std::string cloud_tf_error;
+        std::string odometry_tf_error;
     };
     Diagnostics diagnostics();
 
@@ -179,7 +182,12 @@ class LocalizationNode : public rclcpp::Node {
     /// @param time 输入量测时刻；静态外参可在任意有效量测时刻查询。
     /// @param timeout 等待上限：点云用 100 ms 容忍 TF 晚到；里程计 200 Hz，用 0（不阻塞）。
     bool lookup_base_from(const std::string& child_frame, const rclcpp::Time& time,
-                          std::chrono::milliseconds timeout, Eigen::Isometry3d* base_from_child);
+                          std::chrono::milliseconds timeout, Eigen::Isometry3d* base_from_child,
+                          std::string& route_error);
+    /// TF 查询失败时在状态锁内记录该路故障并中断在途/待配准帧（D80）。
+    void record_tf_failure(std::string& route_error, const std::string& error);
+    /// 合并尚未恢复的两路故障，调用方须持有 mutex_。
+    std::string tf_failure_reason_locked() const;
     /// 雷达位姿是否还新鲜（`lidar_timeout_sec` 内收到过点云）。调用方须持有 `mutex_`。
     bool lidar_available_locked(std::int64_t now_ns) const;
     /// 外部位姿量测戳在节点时钟的当前有效窗口内（decision.md D69）。
@@ -226,12 +234,10 @@ class LocalizationNode : public rclcpp::Node {
     /// 地图不可用的原因（空 = 地图正常）。非空时健康状态被锁在 `LOST`，
     /// `map → odom` 一帧都不发：没有地图就没有配准，任何位姿都是无源的（decision.md D36）。
     std::string map_error_;
-    /// 最近一次 TF 查询失败的原因（空 = 最近一次查询成功）。
-    /// `on_cloud()`/`on_odometry()` 拿不到外参就丢帧，于是一个样本都进不了健康状态机；
-    /// 没有这条记录，`publish_state()` 就看不出「TF 缺失导致配准从未跑起来」，
-    /// 状态会永久冻在 `INITIALIZING`（审计 L3）。查询发生在不持 `mutex_` 的回调里，故单独配锁。
-    std::string tf_error_;
-    std::mutex tf_error_mutex_;
+    /// 两路失败只由同路有效输入清除；记录、配准提交及发布共享 mutex_（D80）。
+    std::string cloud_tf_error_;
+    std::string odometry_tf_error_;
+    std::uint64_t tf_fault_epoch_{0};
     /// 目标侧近邻索引与法向缓存，随地图生命周期只建一次（decision.md D25）。
     /// 两者都持有 `map_.cloud` 的引用，必须在 `map_` 之后声明、在 relocad 时整体重建。
     std::shared_ptr<diesel::localization_map::PointCloudIndex> map_index_;
