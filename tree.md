@@ -161,7 +161,7 @@
 │       │   └── heavy.yaml             装甲兵种预留：2027 3v3 阵容不使用（步兵×2+哨兵×1）
 │       ├── launch/
 │       │   └── localization.launch.py   选择兵种并向各节点注入参数
-│       └── test/test_localization_launch.py   验证节点参数的命名空间匹配和覆盖顺序
+│       └── test/test_localization_launch.py   验证节点参数的命名空间匹配、覆盖顺序及实际节点参数服务全量读回
 ```
 
 ## 记录约束
