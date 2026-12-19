@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 #include <rcl/time.h>
 #include <rclcpp/exceptions.hpp>
+#include <tf2_msgs/msg/tf_message.hpp>
 
 #include <algorithm>
 #include <array>
@@ -1588,6 +1589,264 @@ class RegistrationResultAligner : public Aligner {
     std::mutex mutex_;
     AlignResult result_;
 };
+
+// F6: exercise the live service, executor, state topic and TF broadcaster with
+// one same-stamp input pair per step. ROS time advances only on demand.
+class ExplicitRecoveryScenario {
+  public:
+    using Service = diesel_localization_ros::srv::Relocalize;
+
+    ExplicitRecoveryScenario() : harness_(parameters(map_), 0ms, 4, false, make_aligner()) {
+        odom_ = harness_.spy().create_publisher<nav_msgs::msg::Odometry>("/aft_mapped_to_init", 10);
+        cloud_ = harness_.spy().create_publisher<sensor_msgs::msg::PointCloud2>(
+            "/livox/lidar", rclcpp::SensorDataQoS());
+        client_ = harness_.spy().create_client<Service>("/localization/relocalize");
+        auto trace = trace_;
+        tf_ = harness_.spy().create_subscription<tf2_msgs::msg::TFMessage>(
+            "/tf", 100, [trace](tf2_msgs::msg::TFMessage::ConstSharedPtr message) {
+                std::lock_guard<std::mutex> lock(trace->mutex);
+                for (const auto& transform : message->transforms) {
+                    if (transform.header.frame_id == "map" && transform.child_frame_id == "odom") {
+                        ++trace->count;
+                        trace->last = transform;
+                    }
+                }
+            });
+    }
+
+    void ready() {
+        ASSERT_TRUE(harness_.wait_until([&] {
+            return odom_->get_subscription_count() && cloud_->get_subscription_count() &&
+                   tf_->get_publisher_count() && client_->service_is_ready();
+        }, 1500ms));
+        ASSERT_NO_FATAL_FAILURE(set_time(0));
+        ASSERT_NO_FATAL_FAILURE(observe(0));
+    }
+
+    void set_time(int milliseconds) {
+        const auto clock = harness_.node().get_clock();
+        std::lock_guard<std::mutex> lock(clock->get_clock_mutex());
+        ASSERT_EQ(rcl_set_ros_time_override(clock->get_clock_handle(), stamp(milliseconds).nanoseconds()),
+                  RCL_RET_OK);
+    }
+
+    void observe(int milliseconds) {
+        const auto before = harness_.state_count();
+        ASSERT_TRUE(harness_.wait_until([&] {
+            return harness_.state_count() >= before + 3 &&
+                   harness_.last_state().stamp_ns == stamp(milliseconds).nanoseconds();
+        }, 1500ms));
+    }
+
+    void push_odometry(int milliseconds, double x) {
+        const auto before = harness_.diagnostics().odom_processed;
+        odom_->publish(make_odom_msg("base_footprint", stamp(milliseconds), x, 0.0));
+        ASSERT_TRUE(harness_.wait_until([&] {
+            return harness_.diagnostics().odom_processed > before;
+        }, 1500ms));
+    }
+
+    void push_cloud(int milliseconds) {
+        const auto before = harness_.obstacle_count();
+        cloud_->publish(make_cloud_msg("base_footprint", stamp(milliseconds), 10));
+        ASSERT_TRUE(harness_.wait_until([&] {
+            return harness_.obstacle_count() > before &&
+                   harness_.last_obstacle_stamp_ns() == stamp(milliseconds).nanoseconds();
+        }, 1500ms));
+    }
+
+    void frame(int milliseconds, double odom_x, double pose_x, bool good = true) {
+        AlignResult result;
+        result.transform.translation().x() = pose_x;
+        result.converged = good;
+        result.fitness = 1.0;
+        result.inlier_ratio = 1.0;
+        result.mean_residual_m = 0.01;
+        aligner_->set_result(result);
+        const auto before = harness_.diagnostics().align_runs;
+        ASSERT_NO_FATAL_FAILURE(set_time(milliseconds));
+        ASSERT_NO_FATAL_FAILURE(push_odometry(milliseconds, odom_x));
+        ASSERT_NO_FATAL_FAILURE(push_cloud(milliseconds));
+        ASSERT_TRUE(harness_.wait_until([&] {
+            return harness_.diagnostics().align_runs > before;
+        }, 1500ms));
+        ASSERT_NO_FATAL_FAILURE(observe(milliseconds));
+        EXPECT_EQ(harness_.diagnostics().align_runs, before + 1);
+    }
+
+    void request(double x, std::uint8_t mode, bool accepted) {
+        auto request = std::make_shared<Service::Request>();
+        request->mode = mode;
+        request->initial_pose.pose.position.x = x;
+        request->initial_pose.pose.orientation.w = 1.0;
+        auto future = client_->async_send_request(request);
+        ASSERT_EQ(future.wait_for(1500ms), std::future_status::ready);
+        auto response = future.get();
+        EXPECT_EQ(response->accepted, accepted);
+        EXPECT_FALSE(response->message.empty());
+    }
+
+    void check_untrusted(int milliseconds, std::uint8_t state, int warmup) {
+        ASSERT_NO_FATAL_FAILURE(observe(milliseconds));
+        const auto sample = harness_.last_state();
+        const auto diagnostics = harness_.diagnostics();
+        EXPECT_EQ(sample.state, state);
+        EXPECT_FALSE(sample.pose_valid);
+        EXPECT_DOUBLE_EQ(sample.confidence, 0.0);
+        EXPECT_DOUBLE_EQ(sample.covariance[0], 1000.0);
+        EXPECT_EQ(diagnostics.initialization_good_frames, warmup);
+        // Drain already published messages, then prove that neither the broadcaster
+        // count nor actual DDS deliveries grow over several TF timer periods.
+        std::this_thread::sleep_for(100ms);
+        const auto sent = harness_.diagnostics().tf_published;
+        const auto received = tf_count();
+        EXPECT_EQ(sent, diagnostics.tf_published);
+        EXPECT_FALSE(harness_.wait_until([&] {
+            return harness_.diagnostics().tf_published != sent || tf_count() != received;
+        }, 200ms));
+        std::printf("F6 t_ms=%d state=%u valid=%d warmup=%d sent=%llu received=%zu correction_ns=%" PRId64
+                    " reason=%s\n", milliseconds, static_cast<unsigned>(sample.state),
+                    sample.pose_valid ? 1 : 0, diagnostics.initialization_good_frames,
+                    static_cast<unsigned long long>(sent), received,
+                    diagnostics.accepted_correction.sample.stamp_ns, sample.reason.c_str());
+    }
+
+    void check_trusted(int milliseconds, double correction_x, double pose_x) {
+        ASSERT_NO_FATAL_FAILURE(observe(milliseconds));
+        const auto sample = harness_.last_state();
+        EXPECT_EQ(sample.state, LocalizationState::STATE_OK);
+        EXPECT_TRUE(sample.pose_valid);
+        EXPECT_GT(sample.confidence, 0.0);
+        EXPECT_NEAR(sample.x, pose_x, 1e-6);
+        EXPECT_EQ(harness_.diagnostics().initialization_good_frames, 3);
+        ASSERT_TRUE(harness_.wait_until([&] {
+            std::lock_guard<std::mutex> lock(trace_->mutex);
+            return trace_->count > 0 && rclcpp::Time(trace_->last.header.stamp) == stamp(milliseconds);
+        }, 1500ms));
+        std::lock_guard<std::mutex> lock(trace_->mutex);
+        EXPECT_NEAR(trace_->last.transform.translation.x, correction_x, 1e-6);
+        EXPECT_EQ(harness_.diagnostics().accepted_correction.sample.stamp_ns,
+                  stamp(milliseconds).nanoseconds());
+        std::printf("F6 t_ms=%d state=%u valid=1 warmup=3 received=%zu tf_x=%.3f tf_ns=%" PRId64 "\n",
+                    milliseconds, static_cast<unsigned>(sample.state), trace_->count,
+                    trace_->last.transform.translation.x, stamp(milliseconds).nanoseconds());
+    }
+
+    NodeHarness& harness() { return harness_; }
+
+  private:
+    struct TfTrace {
+        std::mutex mutex;
+        std::size_t count{0};
+        geometry_msgs::msg::TransformStamped last;
+    };
+
+    std::size_t tf_count() {
+        std::lock_guard<std::mutex> lock(trace_->mutex);
+        return trace_->count;
+    }
+
+    static rclcpp::Time stamp(int milliseconds) {
+        return rclcpp::Time(100000000000LL + static_cast<std::int64_t>(milliseconds) * 1000000LL,
+                            RCL_ROS_TIME);
+    }
+
+    static std::vector<rclcpp::Parameter> parameters(const TempMapDir& map) {
+        auto overrides = map_overrides(map);
+        overrides.emplace_back("use_sim_time", true);
+        overrides.emplace_back("pose_source", "lidar");
+        overrides.emplace_back("warmup_frames", 3);
+        overrides.emplace_back("filter_enabled", false);
+        overrides.emplace_back("observability_ratio_threshold", 0.0);
+        return overrides;
+    }
+
+    std::unique_ptr<RegistrationResultAligner> make_aligner() {
+        auto aligner = std::make_unique<RegistrationResultAligner>();
+        aligner_ = aligner.get();
+        return aligner;
+    }
+
+    TempMapDir map_;
+    RegistrationResultAligner* aligner_{nullptr};
+    NodeHarness harness_;
+    std::shared_ptr<TfTrace> trace_{std::make_shared<TfTrace>()};
+    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_;
+    rclcpp::Client<Service>::SharedPtr client_;
+    rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr tf_;
+};
+
+TEST(LocalizationNodeTest, StartupLostRecoversWithoutServiceAfterConsecutiveGoodFrames) {
+    ExplicitRecoveryScenario recovery;
+    ASSERT_NO_FATAL_FAILURE(recovery.ready());
+    ASSERT_NO_FATAL_FAILURE(recovery.set_time(1100));
+    ASSERT_NO_FATAL_FAILURE(recovery.check_untrusted(1100, LocalizationState::STATE_LOST, 0));
+    EXPECT_EQ(recovery.harness().diagnostics().tf_published, 0U);
+    ASSERT_NO_FATAL_FAILURE(recovery.frame(1200, 0.0, 2.0));
+    ASSERT_NO_FATAL_FAILURE(recovery.check_untrusted(1200, LocalizationState::STATE_LOST, 1));
+    ASSERT_NO_FATAL_FAILURE(recovery.frame(1300, 0.0, 9.0, false));
+    ASSERT_NO_FATAL_FAILURE(recovery.check_untrusted(1300, LocalizationState::STATE_LOST, 0));
+    for (int i = 1; i <= 3; ++i) {
+        ASSERT_NO_FATAL_FAILURE(recovery.frame(1300 + 100 * i, 0.0, 2.0));
+        if (i < 3) {
+            ASSERT_NO_FATAL_FAILURE(recovery.check_untrusted(1300 + 100 * i,
+                                                            LocalizationState::STATE_LOST, i));
+            EXPECT_EQ(recovery.harness().diagnostics().tf_published, 0U);
+        }
+    }
+    ASSERT_NO_FATAL_FAILURE(recovery.check_trusted(1600, 2.0, 2.0));
+}
+
+TEST(LocalizationNodeTest, EstablishedLostRequiresServiceAndFreshWarmupBeforeTfResumes) {
+    ExplicitRecoveryScenario recovery;
+    ASSERT_NO_FATAL_FAILURE(recovery.ready());
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_NO_FATAL_FAILURE(recovery.frame(i * 100, 1.0, 3.0));
+    }
+    ASSERT_NO_FATAL_FAILURE(recovery.check_trusted(200, 2.0, 3.0));
+    const auto old_stamp = recovery.harness().diagnostics().accepted_correction.sample.stamp_ns;
+    ASSERT_NO_FATAL_FAILURE(recovery.set_time(1300));
+    ASSERT_NO_FATAL_FAILURE(recovery.check_untrusted(1300, LocalizationState::STATE_LOST, 3));
+    const auto stopped = recovery.harness().diagnostics().tf_published;
+    for (int i = 1; i <= 3; ++i) {
+        ASSERT_NO_FATAL_FAILURE(recovery.frame(1300 + i * 100, 1.0, 9.0));
+        ASSERT_NO_FATAL_FAILURE(recovery.check_untrusted(1300 + i * 100,
+                                                        LocalizationState::STATE_LOST, 3));
+        EXPECT_EQ(recovery.harness().diagnostics().accepted_correction.sample.stamp_ns, old_stamp);
+        EXPECT_FALSE(recovery.harness().diagnostics().last_registration_accepted);
+        EXPECT_EQ(recovery.harness().diagnostics().tf_published, stopped);
+    }
+    ASSERT_NO_FATAL_FAILURE(recovery.request(9.0, 255, false));
+    ASSERT_NO_FATAL_FAILURE(recovery.check_untrusted(1600, LocalizationState::STATE_LOST, 3));
+    ASSERT_NO_FATAL_FAILURE(recovery.set_time(1700));
+    ASSERT_NO_FATAL_FAILURE(recovery.push_odometry(1700, 2.0));
+    ASSERT_NO_FATAL_FAILURE(recovery.request(5.0, ExplicitRecoveryScenario::Service::Request::MODE_GEOMETRIC, true));
+    ASSERT_NO_FATAL_FAILURE(recovery.check_untrusted(1700, LocalizationState::STATE_INITIALIZING, 0));
+    EXPECT_EQ(recovery.harness().diagnostics().tf_published, stopped);
+    EXPECT_DOUBLE_EQ(recovery.harness().last_state().x, 5.0);
+    EXPECT_EQ(recovery.harness().diagnostics().accepted_correction.sample.stamp_ns, 0);
+    EXPECT_FALSE(recovery.harness().diagnostics().last_registration_accepted);
+    const auto before = recovery.harness().diagnostics().align_runs;
+    ASSERT_NO_FATAL_FAILURE(recovery.push_cloud(1700));
+    ASSERT_NO_FATAL_FAILURE(recovery.check_untrusted(1700, LocalizationState::STATE_INITIALIZING, 0));
+    EXPECT_EQ(recovery.harness().diagnostics().align_runs, before);
+    ASSERT_NO_FATAL_FAILURE(recovery.frame(1800, 3.0, 6.0));
+    ASSERT_NO_FATAL_FAILURE(recovery.check_untrusted(1800, LocalizationState::STATE_INITIALIZING, 1));
+    ASSERT_NO_FATAL_FAILURE(recovery.frame(1900, 3.0, 9.0, false));
+    ASSERT_NO_FATAL_FAILURE(recovery.check_untrusted(1900, LocalizationState::STATE_INITIALIZING, 0));
+    EXPECT_EQ(recovery.harness().diagnostics().tf_published, stopped);
+    for (int i = 1; i <= 3; ++i) {
+        ASSERT_NO_FATAL_FAILURE(recovery.frame(1900 + i * 100, 3.0 + i, 6.0 + i));
+        if (i < 3) {
+            ASSERT_NO_FATAL_FAILURE(recovery.check_untrusted(1900 + i * 100,
+                                                            LocalizationState::STATE_INITIALIZING, i));
+            EXPECT_EQ(recovery.harness().diagnostics().tf_published, stopped);
+        }
+    }
+    ASSERT_NO_FATAL_FAILURE(recovery.check_trusted(2200, 3.0, 9.0));
+    EXPECT_GT(recovery.harness().diagnostics().tf_published, stopped);
+}
 
 TEST(LocalizationNodeTest, RegistrationRejectsBadUpdateAndAcceptsDegraded) {
     TempMapDir map;
