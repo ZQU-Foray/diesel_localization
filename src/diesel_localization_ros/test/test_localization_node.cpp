@@ -3104,7 +3104,9 @@ TEST(LocalizationNodeTest, D2ProductionRolesUseActualPostVoxelPointBoundary) {
         const bool sentry = role == "sentry";
         const bool heavy = role == "heavy";
         EXPECT_EQ(harness.node().get_parameter("min_source_points").as_int(), sentry ? 100 : 0);
-        EXPECT_DOUBLE_EQ(harness.node().get_parameter("voxel_leaf_m").as_double(), heavy ? .12 : .10);
+        double configured_leaf = 0.0;
+        ASSERT_TRUE(harness.node().get_parameter("voxel_leaf_m", configured_leaf));
+        EXPECT_DOUBLE_EQ(configured_leaf, heavy ? .12 : .10);
         EXPECT_DOUBLE_EQ(harness.node().get_parameter("fov_horizontal_deg").as_double(), sentry ? 30.0 : 360.0);
         D2CloudSender sender(harness);
         ASSERT_NO_FATAL_FAILURE(sender.ready());
