@@ -77,10 +77,6 @@ DEBT_LEDGER: dict[str, str] = {
         "为什么测不到：节点测试注入假 aligner，配准调参在节点层惰性，设了不改变被测行为；"
         "何时必须补：节点测试改用真实 aligner，或 map 层新增按 ROS 参数构造 aligner 的用例"
     ),
-    "voxel_leaf_m": (
-        "为什么测不到：节点测试注入假 aligner，配准调参在节点层惰性，设了不改变被测行为；"
-        "何时必须补：节点测试改用真实 aligner，或 map 层新增按 ROS 参数构造 aligner 的用例"
-    ),
     # 健康阈值：状态机本身有用例，但全部走代码默认值；heavy 兵种这四项与默认值不同，
     # 而 heavy 口径的节点用例一条都没有。
     # 触发条件：改动 health.cpp 的判据、或新增 heavy 兵种验收时，必须补一条按 heavy

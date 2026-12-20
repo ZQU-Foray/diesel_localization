@@ -259,7 +259,7 @@ header，调用方须确认地图原点、参考点和单位。有限非零四�
 | `observability_ratio_threshold` | `0.0` | 点面残差信息矩阵归一化特征值阈值，兼作可观测性总开关。`0` 表示不启用方向约束（行为与改造前一致） |
 | `min_source_points` | `0` | 单帧源点数下限，低于即降级为 `DEGRADED(insufficient source points)`。`0` 表示不设下限 |
 | `max_unobservable_dofs` | `6` | 允许的不可观自由度上限（0..6），超过即降级为 `DEGRADED(insufficient observability)`。`6` 表示不启用 |
-| `profile_enabled` | `false` | 分段耗时统计开关：每 5 s 打印一行 `to_pcl / voxel / align` 平均耗时与配准率。默认关，关闭时只有一次判空开销（`decision.md` D25） |
+| `profile_enabled` | `false` | 分段耗时及点数统计开关：每至少 5 s 单调时间输出实际配准尝试的平均耗时、配准率与点数漏斗。默认关，关闭时不累加、不输出统计（`decision.md` D25/D88） |
 | `filter_enabled` | `false` | 融合层 6 维 EKF 开关。`false` 时位姿更新与未引入滤波时逐字节一致（见 `decision.md` D24） |
 | `filter_measurement_noise_m` | `0.05` | EKF 平移量测噪声标准差（m）。默认取 0.25 m 体素先验图静止配准误差的实测值（D22/D26） |
 | `filter_unobservable_noise_scale` | `10.0` | EKF 对不可观方向的量测噪声倍数（标准差倍数），决定该方向权重有多小；权重本身另有 1 % 硬上限，不随外推时间回升（`decision.md` D46） |
@@ -272,6 +272,12 @@ header，调用方须确认地图原点、参考点和单位。有限非零四�
 | `cloud_topic` | `/livox/lidar` | 输入点云话题 |
 | `odom_topic` | `/aft_mapped_to_init` | 输入里程计话题 |
 | `external_pose_topic` | `/localization/external_pose` | 输入外部位姿话题 |
+
+点数与耗时的统计以同一实际被配准后端消费的点云为样本：`input` 是合法消息的声明点数，
+`raw` 是解码后的有限 XYZ 点数，`crop` 是车体系裁切后点数，`voxel` 是降采样后点数，
+`align_source` / `align_target` 是后端实际源/靶点数。未配对、被覆盖、无效或裁空的输入
+不混入窗口分母；已计算但未接纳校正的配准仍计一次计算。窗口配准率以实际配准次数及单调
+时钟窗口时长计算；最近一次消费帧的量测戳和窗口计数可用于诊断。
 
 #### 地图服务节点参数（`diesel_map_server`）
 

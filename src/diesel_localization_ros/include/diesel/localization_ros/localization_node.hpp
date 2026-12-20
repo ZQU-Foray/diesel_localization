@@ -62,6 +62,35 @@ class LocalizationNode : public rclcpp::Node {
                                                                       true, true, true};
     };
 
+    /// 同一有效点云的各阶段点数与实际预处理耗时（D88）。raw 为解码后的有限 XYZ 点数。
+    struct CloudProfile {
+        std::uint64_t input_points{0};
+        std::uint64_t raw_points{0};
+        std::uint64_t crop_points{0};
+        std::uint64_t voxel_points{0};
+        double to_pcl_ms{0.0};
+        double voxel_ms{0.0};
+    };
+
+    /// 一次真实配准尝试的量测戳、该消费帧的点数和实际后端输入。
+    struct AlignmentProfile {
+        std::int64_t stamp_ns{0};
+        CloudProfile cloud;
+        std::uint64_t align_source{0};
+        std::uint64_t align_target{0};
+        double align_ms{0.0};
+    };
+
+    /// 只汇总已经执行的配准尝试，所有字段使用相同分母 samples。
+    struct ProfileTotals {
+        CloudProfile cloud;
+        std::uint64_t align_source{0};
+        std::uint64_t align_target{0};
+        double align_ms{0.0};
+        std::size_t samples{0};
+        std::int64_t window_start_steady_ns{0};
+    };
+
     /// 运行期计数和校正快照（decision.md D29/D73）。只服务于测试与现场排障，不参与任何控制逻辑。
     /// 读的时候持锁，所以拿到的是同一时刻的一致快照。
     struct Diagnostics {
@@ -85,6 +114,9 @@ class LocalizationNode : public rclcpp::Node {
         std::uint64_t align_runs{0};
         /// 单次配准耗时峰值（毫秒，steady_clock）。
         double max_align_ms{0.0};
+        /// profile_enabled 时最近一次实际配准统计及尚未输出的窗口。
+        std::optional<AlignmentProfile> last_profile;
+        ProfileTotals profile_window;
         /// 成功广播 `map -> odom` 的次数。
         std::uint64_t tf_published{0};
         /// 先验地图里被跳过的 ascii 行数（字段数不足或 x/y/z 非有限）。非 0 时装载期已告警，
@@ -155,26 +187,11 @@ class LocalizationNode : public rclcpp::Node {
     /// 配准对应距离上限，用于构建目标侧近邻索引与可观测性分析。
     double max_correspondence_distance_m_{0.5};
 
-    /// 分段耗时累加器（decision.md D25）。profile_enabled 为 false 时只多一次判空。
-    struct ProfileTotals {
-        double to_pcl_ms{0.0};
-        double voxel_ms{0.0};
-        double align_ms{0.0};
-        /// 点数漏斗（审计 L7 / decision.md D58）：原始 → 视场裁切后 → 体素后 → 送进配准的
-        /// source，以及 target（先验图体素后的点数）。耗时不能解释「配准无有效对应」，
-        /// 只有点数能：仿真实测 60000 点经 30° 裁切与 0.10 m 体素后只剩 64~70 点。
-        double raw_points{0.0};
-        double crop_points{0.0};
-        double voxel_points{0.0};
-        double align_source{0.0};
-        double align_target{0.0};
-        std::size_t samples{0};
-        std::int64_t window_start_ns{0};
-    };
+    /// 统计随待配对帧传递，窗口和最近一次统计由 mutex_ 保护（D88）。
     bool profile_enabled_{false};
     ProfileTotals profile_;
-
-    void maybe_flush_profile(std::int64_t now_ns);
+    std::optional<AlignmentProfile> last_profile_;
+    void maybe_flush_profile_locked(std::int64_t now_steady_ns);
     /// 把「地图不可用」写成一条显式事实：记下原因并把健康状态压进 `LOST`。
     /// 只被 `load_map()` 的失败分支调用（decision.md D36）。
     void mark_map_unavailable(const std::string& reason);
@@ -267,6 +284,7 @@ class LocalizationNode : public rclcpp::Node {
         std::shared_ptr<const diesel::localization_map::PointCloud> points;
         std::int64_t stamp_ns;
         std::chrono::steady_clock::time_point received_at;
+        CloudProfile profile;
     };
     struct MatchedCloud {
         PendingCloud cloud;

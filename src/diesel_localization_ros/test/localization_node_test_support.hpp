@@ -310,8 +310,12 @@ class NodeHarness {
     /// `busy_align` 为真时用忙等的 `BusyAligner`（占住 CPU），否则用 `FixedDelayAligner`。
     NodeHarness(std::vector<rclcpp::Parameter> overrides, std::chrono::microseconds align_delay,
                 std::size_t threads = 0, bool busy_align = false,
-                std::unique_ptr<Aligner> injected_aligner = nullptr) {
+                std::unique_ptr<Aligner> injected_aligner = nullptr,
+                const std::string& parameter_file = "") {
         auto options = rclcpp::NodeOptions();
+        if (!parameter_file.empty()) {
+            options.arguments({"--ros-args", "--params-file", parameter_file});
+        }
         options.parameter_overrides(overrides);
         align_log_ = std::make_shared<AlignCallLog>();
         if (injected_aligner) {

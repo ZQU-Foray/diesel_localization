@@ -2880,6 +2880,276 @@ TEST(LocalizationNodeTest, D1FullFovPreservesMountedLandmarks) {
     ASSERT_NO_FATAL_FAILURE(scenario.expect_source(all, "full_fov"));
 }
 
+class D2BlockingAligner : public Aligner {
+  public:
+    AlignResult align(const PointCloud&, const PointCloud&, const Eigen::Isometry3d&) override {
+        std::unique_lock<std::mutex> lock(mutex_);
+        const auto call = ++entered_;
+        condition_.wait_for(lock, 3000ms, [&] { return released_ >= call; });
+        AlignResult result;
+        result.converged = true;
+        result.transform = Eigen::Isometry3d::Identity();
+        result.inlier_ratio = 1.0;
+        result.fitness = 1.0;
+        return result;
+    }
+
+    std::size_t entered() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return entered_;
+    }
+
+    void release(std::size_t count) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        released_ = count;
+        condition_.notify_all();
+    }
+
+  private:
+    std::mutex mutex_;
+    std::condition_variable condition_;
+    std::size_t entered_{0};
+    std::size_t released_{0};
+};
+
+class D2CloudSender {
+  public:
+    explicit D2CloudSender(NodeHarness& harness) : harness_(harness) {
+        cloud_ = harness_.spy().create_publisher<sensor_msgs::msg::PointCloud2>(
+            "/livox/lidar", rclcpp::SensorDataQoS());
+        odom_ = harness_.spy().create_publisher<nav_msgs::msg::Odometry>(
+            "/aft_mapped_to_init", rclcpp::SensorDataQoS());
+    }
+
+    void ready() {
+        ASSERT_TRUE(harness_.wait_until([&] {
+            return cloud_->get_subscription_count() > 0 && odom_->get_subscription_count() > 0;
+        }, 1500ms));
+    }
+
+    void send(const std::vector<Eigen::Vector3f>& points) {
+        const auto before = harness_.diagnostics();
+        ASSERT_TRUE(harness_.wait_until([&] {
+            return harness_.spy().now().nanoseconds() > before.last_odom_measurement_ns;
+        }, 100ms));
+        const auto stamp = harness_.spy().now();
+        stamp_ = stamp.nanoseconds();
+        odom_->publish(make_odom_msg("base_footprint", stamp, 0.0, 0.0));
+        ASSERT_TRUE(harness_.wait_until([&] {
+            const auto after = harness_.diagnostics();
+            return after.odom_processed > before.odom_processed &&
+                   after.last_odom_measurement_ns == stamp_;
+        }, 500ms));
+        auto msg = make_cloud_msg("base_footprint", stamp, points.size());
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            std::memcpy(msg.data.data() + i * msg.point_step, points[i].data(), 3 * sizeof(float));
+        }
+        cloud_->publish(msg);
+        ASSERT_TRUE(harness_.wait_until([&] {
+            return harness_.diagnostics().last_cloud_measurement_ns == stamp_;
+        }, 500ms));
+    }
+
+    void expect_profile(std::size_t input, std::size_t raw, std::size_t crop, std::size_t voxel,
+                        const char* label) {
+        ASSERT_TRUE(harness_.wait_until([&] {
+            const auto profile = harness_.diagnostics().last_profile;
+            return profile && profile->stamp_ns == stamp_;
+        }, 700ms)) << label;
+        const auto diag = harness_.diagnostics();
+        const auto& profile = *diag.last_profile;
+        std::printf("D2_FRAME case=%s stamp=%" PRId64 " input=%" PRIu64 " raw=%" PRIu64
+                    " crop=%" PRIu64 " voxel=%" PRIu64 " source=%" PRIu64 " target=%" PRIu64
+                    " samples=%zu\n", label, profile.stamp_ns, profile.cloud.input_points,
+                    profile.cloud.raw_points, profile.cloud.crop_points, profile.cloud.voxel_points,
+                    profile.align_source, profile.align_target, diag.profile_window.samples);
+        EXPECT_EQ(profile.cloud.input_points, input);
+        EXPECT_EQ(profile.cloud.raw_points, raw);
+        EXPECT_EQ(profile.cloud.crop_points, crop);
+        EXPECT_EQ(profile.cloud.voxel_points, voxel);
+        EXPECT_EQ(profile.align_source, voxel);
+        EXPECT_GT(profile.align_target, 0U);
+        EXPECT_GE(profile.cloud.to_pcl_ms, 0.0);
+        EXPECT_GE(profile.cloud.voxel_ms, 0.0);
+        EXPECT_GE(profile.align_ms, 0.0);
+    }
+
+  private:
+    NodeHarness& harness_;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_;
+    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_;
+    std::int64_t stamp_{0};
+};
+
+TEST(LocalizationNodeTest, D2ConsumedFrameProfileExcludesOverwrittenClouds) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("profile_enabled", true);
+    overrides.emplace_back("fov_horizontal_deg", 30.0);
+    auto aligner = std::make_unique<D2BlockingAligner>();
+    auto* controlled = aligner.get();
+    NodeHarness harness(overrides, 0ms, 4, false, std::move(aligner));
+    SteadyRosClock clock(harness, "D2ConsumedFrameProfile");
+    D2CloudSender sender(harness);
+    ASSERT_NO_FATAL_FAILURE(sender.ready());
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<Eigen::Vector3f> first{{1, 0, 0}, {1, 0, 0}, {2, 0, 0},
+                                             {0, 2, 0}, {0, -2, 0}, {nan, 0, 0}};
+    ASSERT_NO_FATAL_FAILURE(sender.send(first));
+    const auto first_stamp = harness.diagnostics().last_cloud_measurement_ns;
+    ASSERT_TRUE(harness.wait_until([&] { return controlled->entered() == 1; }, 700ms));
+    const std::vector<Eigen::Vector3f> discarded(40, Eigen::Vector3f(1, 0, 0));
+    ASSERT_NO_FATAL_FAILURE(sender.send(discarded));
+    const std::vector<Eigen::Vector3f> newest{{1, 0, 0}, {1, 0, 0}, {2, 0, 0},
+                                              {3, 0, 0}, {0, 2, 0}, {0, -2, 0}};
+    ASSERT_NO_FATAL_FAILURE(sender.send(newest));
+    const auto newest_stamp = harness.diagnostics().last_cloud_measurement_ns;
+    EXPECT_EQ(harness.diagnostics().profile_window.samples, 0U);
+    EXPECT_FALSE(harness.diagnostics().last_profile.has_value());
+    controlled->release(1);
+    ASSERT_TRUE(harness.wait_until([&] { return controlled->entered() == 2; }, 700ms));
+    const auto before = harness.diagnostics();
+    ASSERT_TRUE(before.last_profile.has_value());
+    EXPECT_EQ(before.last_profile->stamp_ns, first_stamp);
+    EXPECT_EQ(before.last_profile->cloud.input_points, 6U);
+    EXPECT_EQ(before.last_profile->cloud.raw_points, 5U);
+    EXPECT_EQ(before.last_profile->cloud.crop_points, 3U);
+    EXPECT_EQ(before.last_profile->cloud.voxel_points, 2U);
+    EXPECT_EQ(before.last_profile->align_source, 2U);
+    EXPECT_EQ(before.profile_window.samples, 1U);
+    controlled->release(2);
+    ASSERT_NO_FATAL_FAILURE(sender.expect_profile(6, 6, 4, 3, "newest_consumed"));
+    const auto after = harness.diagnostics();
+    ASSERT_TRUE(after.last_profile.has_value());
+    EXPECT_EQ(after.last_profile->stamp_ns, newest_stamp);
+    EXPECT_EQ(after.align_runs, 2U);
+    const auto& window = after.profile_window;
+    std::printf("D2_WINDOW samples=%zu input=%" PRIu64 " raw=%" PRIu64 " crop=%" PRIu64
+                " voxel=%" PRIu64 " source=%" PRIu64 " target=%" PRIu64 "\n",
+                window.samples, window.cloud.input_points, window.cloud.raw_points,
+                window.cloud.crop_points, window.cloud.voxel_points, window.align_source,
+                window.align_target);
+    EXPECT_EQ(window.samples, 2U);
+    EXPECT_EQ(window.cloud.input_points, 12U);
+    EXPECT_EQ(window.cloud.raw_points, 11U);
+    EXPECT_EQ(window.cloud.crop_points, 7U);
+    EXPECT_EQ(window.cloud.voxel_points, 5U);
+    EXPECT_EQ(window.align_source, 5U);
+    EXPECT_EQ(window.align_target, 6U);
+    EXPECT_NEAR(window.align_ms, before.last_profile->align_ms + after.last_profile->align_ms, 1e-6);
+    EXPECT_NEAR(window.cloud.to_pcl_ms,
+                before.last_profile->cloud.to_pcl_ms + after.last_profile->cloud.to_pcl_ms, 1e-6);
+    EXPECT_NEAR(window.cloud.voxel_ms,
+                before.last_profile->cloud.voxel_ms + after.last_profile->cloud.voxel_ms, 1e-6);
+}
+
+std::vector<Eigen::Vector3f> d2_planar_scene() {
+    // Disjoint surface patches from the A4 node probe; normals in three directions.
+    std::vector<Eigen::Vector3f> scene;
+    for (int y = -2; y <= 2; ++y) {
+        for (int z = -9; z <= 9; ++z) {
+            scene.emplace_back(3.8F, .3F * y, .3F * z);
+        }
+    }
+    for (int x = 0; x < 9; ++x) {
+        for (int z = -9; z <= 9; ++z) {
+            scene.emplace_back(4.2F + .3F * x, -.72F, .3F * z);
+        }
+    }
+    for (int x = 0; x < 10; ++x) {
+        for (int y = -2; y <= 2; ++y) {
+            scene.emplace_back(3.8F + .3F * x, .3F * y, 3.0F);
+        }
+    }
+    for (int y = -4; y <= 4; ++y) {
+        for (int z = -9; z <= 9; ++z) {
+            scene.emplace_back(6.6F, .3F * y, .3F * z);
+        }
+    }
+    return scene;
+}
+
+std::string d2_pcd(const std::vector<Eigen::Vector3f>& points) {
+    const auto count = std::to_string(points.size());
+    std::string text = "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH " +
+                       count + "\nHEIGHT 1\nPOINTS " + count + "\nDATA ascii\n";
+    for (const auto& point : points) {
+        text += std::to_string(point.x()) + " " + std::to_string(point.y()) + " " +
+                std::to_string(point.z()) + "\n";
+    }
+    return text;
+}
+
+TEST(LocalizationNodeTest, D2ProductionRolesUseActualPostVoxelPointBoundary) {
+    const auto scene = d2_planar_scene();
+    TempMapDir map(d2_pcd(scene));
+    std::vector<Eigen::Vector3f> hundred;
+    for (std::size_t i = 0; i < 100; ++i) {
+        hundred.push_back(scene[i * scene.size() / 100]);
+    }
+    std::vector<Eigen::Vector3f> ninety_nine(hundred.begin(), std::prev(hundred.end()));
+    // Both raw counts exceed 100; only the number of distinct post-voxel points
+    // crosses 99/100. A health gate using raw rather than source count would miss the boundary.
+    const auto duplicate = hundred.front();
+    hundred.insert(hundred.end(), 6, duplicate);
+    ninety_nine.insert(ninety_nine.end(), 6, duplicate);
+    for (const std::string role : {"sentry", "infantry", "heavy"}) {
+        SCOPED_TRACE(role);
+        auto overrides = map_overrides(map);
+        // Only turn on diagnostics; health/FOV/voxel values are actually loaded by ROS from YAML.
+        overrides.emplace_back("profile_enabled", true);
+        const auto path = std::filesystem::path(sentry_yaml_path()).parent_path() / (role + ".yaml");
+        NodeHarness harness(overrides, 0ms, 4, false, nullptr, path.string());
+        SteadyRosClock clock(harness, "D2ProductionRole");
+        const bool sentry = role == "sentry";
+        const bool heavy = role == "heavy";
+        EXPECT_EQ(harness.node().get_parameter("min_source_points").as_int(), sentry ? 100 : 0);
+        EXPECT_DOUBLE_EQ(harness.node().get_parameter("voxel_leaf_m").as_double(), heavy ? .12 : .10);
+        EXPECT_DOUBLE_EQ(harness.node().get_parameter("fov_horizontal_deg").as_double(), sentry ? 30.0 : 360.0);
+        D2CloudSender sender(harness);
+        ASSERT_NO_FATAL_FAILURE(sender.ready());
+        for (int i = 0; i < 3; ++i) {
+            ASSERT_NO_FATAL_FAILURE(sender.send(hundred));
+            ASSERT_NO_FATAL_FAILURE(sender.expect_profile(106, 106, 106, 100, role.c_str()));
+        }
+        ASSERT_TRUE(harness.wait_until([&] { return harness.last_state().state == LocalizationState::STATE_OK; },
+                                       400ms)) << harness.last_state().reason;
+        ASSERT_NO_FATAL_FAILURE(sender.send(ninety_nine));
+        ASSERT_NO_FATAL_FAILURE(sender.expect_profile(105, 105, 105, 99, role.c_str()));
+        ASSERT_TRUE(harness.wait_until([&] {
+            const auto state = harness.last_state();
+            return sentry ? state.state == LocalizationState::STATE_DEGRADED &&
+                                state.reason == "insufficient source points"
+                          : state.state == LocalizationState::STATE_OK;
+        }, 200ms)) << harness.last_state().reason;
+        std::printf("D2_BOUNDARY role=%s source=99 state=%u reason=%s\n", role.c_str(),
+                    static_cast<unsigned>(harness.last_state().state), harness.last_state().reason.c_str());
+        for (int i = 0; i < 3; ++i) {
+            ASSERT_NO_FATAL_FAILURE(sender.send(hundred));
+            ASSERT_NO_FATAL_FAILURE(sender.expect_profile(106, 106, 106, 100, role.c_str()));
+        }
+        ASSERT_TRUE(harness.wait_until([&] { return harness.last_state().state == LocalizationState::STATE_OK; },
+                                       400ms)) << harness.last_state().reason;
+        // Two bins at 0.10 m, one at 0.12 m; outside bearing distinguishes sentry.
+        const std::vector<Eigen::Vector3f> role_probe{{1.21F, 0, 0}, {1.31F, 0, 0}, {0, 2, 0}};
+        ASSERT_NO_FATAL_FAILURE(sender.send(role_probe));
+        ASSERT_NO_FATAL_FAILURE(sender.expect_profile(3, 3, sentry ? 2 : 3, heavy || sentry ? 2 : 3,
+                                                       role.c_str()));
+    }
+}
+
+TEST(LocalizationNodeTest, D2ProfileDisabledDoesNotRecordOrPreventAlignment) {
+    TempMapDir map;
+    NodeHarness harness(map_overrides(map), 5ms);
+    SteadyRosClock clock(harness);
+    D2CloudSender sender(harness);
+    ASSERT_NO_FATAL_FAILURE(sender.ready());
+    ASSERT_NO_FATAL_FAILURE(sender.send({{1, 0, 0}, {2, 0, 0}, {3, 0, 0}}));
+    ASSERT_TRUE(harness.wait_until([&] { return harness.diagnostics().align_runs == 1; }, 700ms));
+    EXPECT_FALSE(harness.diagnostics().last_profile.has_value());
+    EXPECT_EQ(harness.diagnostics().profile_window.samples, 0U);
+}
+
 } // namespace
 } // namespace diesel::localization_ros::test_support
 

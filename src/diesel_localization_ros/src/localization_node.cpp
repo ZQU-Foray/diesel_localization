@@ -487,7 +487,12 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "丢弃无效点云: %s", error.c_str());
         return;
     }
-    const double decode_ms = profile_enabled_ ? elapsed_ms(profile_begin) : 0.0;
+    CloudProfile frame_profile;
+    if (profile_enabled_) {
+        frame_profile.input_points = static_cast<std::uint64_t>(cloud->width) * cloud->height;
+        frame_profile.raw_points = raw_points;
+        frame_profile.to_pcl_ms = elapsed_ms(profile_begin);
+    }
     const bool crop_enabled = fov_horizontal_deg_ < 360.0 || fov_vertical_deg_ < 180.0;
     Eigen::Isometry3d base_from_cloud = Eigen::Isometry3d::Identity();
     if (cloud->header.frame_id != base_frame_) {
@@ -512,11 +517,8 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
             return;
         }
         if (profile_enabled_) {
-            profile_.to_pcl_ms += elapsed_ms(profile_crop_begin);
+            frame_profile.to_pcl_ms += elapsed_ms(profile_crop_begin);
         }
-    }
-    if (profile_enabled_) {
-        profile_.to_pcl_ms += decode_ms;
     }
     const std::size_t crop_points = points.size();
     const auto profile_voxel_begin = std::chrono::steady_clock::now();
@@ -524,11 +526,9 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
         points = diesel::localization_map::voxel_downsample(points, voxel_leaf_m_);
     }
     if (profile_enabled_) {
-        profile_.voxel_ms += elapsed_ms(profile_voxel_begin);
-        // 漏斗只记数不改行为：三个点数是同一帧的连续快照，加起来才能看出「点是在哪一步没的」。
-        profile_.raw_points += static_cast<double>(raw_points);
-        profile_.crop_points += static_cast<double>(crop_points);
-        profile_.voxel_points += static_cast<double>(points.size());
+        frame_profile.voxel_ms = elapsed_ms(profile_voxel_begin);
+        frame_profile.crop_points = crop_points;
+        frame_profile.voxel_points = points.size();
     }
     if (!crop_enabled) {
         // 全视场无需裁切，沿用原传感器系体素划分，再转换到配准使用的 base_frame。
@@ -552,7 +552,7 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
     }
     const auto received_at = std::chrono::steady_clock::now();
     match_pending_clouds_locked(received_at);
-    PendingCloud pending{latest_cloud_, stamp_ns, received_at};
+    PendingCloud pending{latest_cloud_, stamp_ns, received_at, frame_profile};
     Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
     if (odometry_at_locked(stamp_ns, &pose)) {
         matched_cloud_ = MatchedCloud{std::move(pending), pose};
@@ -858,32 +858,27 @@ void LocalizationNode::expire_external_pose_locked(std::int64_t now_ns) {
     has_current_external_correction_ = false;
 }
 
-void LocalizationNode::maybe_flush_profile(std::int64_t now_ns) {
-    if (!profile_enabled_ || profile_.samples == 0) {
-        return;
-    }
-    if (profile_.window_start_ns == 0) {
-        profile_.window_start_ns = now_ns;
-        return;
-    }
-    // 5 s 一个统计窗口：太短会被单帧抖动带偏，太长看不出趋势（decision.md D25）。
+void LocalizationNode::maybe_flush_profile_locked(std::int64_t now_steady_ns) {
+    // 5 s 一个统计窗口，单调时间不受节点 ROS 时钟或系统墙钟跳变影响（D88）。
     constexpr std::int64_t kWindowNs = 5'000'000'000LL;
-    if (now_ns - profile_.window_start_ns < kWindowNs) {
+    const auto elapsed_ns = now_steady_ns - profile_.window_start_steady_ns;
+    if (profile_.samples == 0 || elapsed_ns < kWindowNs) {
         return;
     }
     const double frames = static_cast<double>(profile_.samples);
-    const double seconds = static_cast<double>(now_ns - profile_.window_start_ns) / 1e9;
+    const double seconds = static_cast<double>(elapsed_ns) / 1e9;
     RCLCPP_INFO(get_logger(),
-                "耗时窗口: to_pcl=%.2fms voxel=%.2fms align=%.2fms 帧数=%.0f 配准率=%.1fHz",
-                profile_.to_pcl_ms / frames, profile_.voxel_ms / frames, profile_.align_ms / frames,
-                frames, frames / seconds);
-    // 点数漏斗与耗时同一窗口：审计 L7 的问题是「配准无有效对应」，那条日志里的
-    // source=64~70 才是病因，耗时全在正常范围。没有这条，现场只能怀疑体素或地图覆盖。
+                "耗时窗口: to_pcl=%.2fms voxel=%.2fms align=%.2fms 帧数=%.0f 配准率=%.1fHz 窗口=%.3fs",
+                profile_.cloud.to_pcl_ms / frames, profile_.cloud.voxel_ms / frames,
+                profile_.align_ms / frames, frames, frames / seconds, seconds);
     RCLCPP_INFO(
-        get_logger(), "点数漏斗: raw=%.0f crop=%.0f voxel=%.0f align_source=%.0f align_target=%.0f",
-        profile_.raw_points / frames, profile_.crop_points / frames, profile_.voxel_points / frames,
-        profile_.align_source / frames, profile_.align_target / frames);
+        get_logger(),
+        "点数漏斗: raw=%.0f crop=%.0f voxel=%.0f align_source=%.0f align_target=%.0f input=%.0f samples=%.0f",
+        profile_.cloud.raw_points / frames, profile_.cloud.crop_points / frames,
+        profile_.cloud.voxel_points / frames, profile_.align_source / frames,
+        profile_.align_target / frames, profile_.cloud.input_points / frames, frames);
     profile_ = ProfileTotals{};
+    profile_.window_start_steady_ns = now_steady_ns;
 }
 
 bool LocalizationNode::odometry_at_locked(std::int64_t stamp_ns, Eigen::Isometry3d* pose) const {
@@ -945,6 +940,7 @@ void LocalizationNode::on_align_timer() {
     }
 
     diesel::localization_map::PointCloud cloud;
+    CloudProfile frame_profile;
     Eigen::Isometry3d guess = Eigen::Isometry3d::Identity();
     // 与点云同一时刻的 `odom → base`（decision.md D40）：配准用的是这一帧点云，
     // 量测换算必须用「那一刻」的里程计。父提交在第二次加锁时才读 odom_to_base_，
@@ -987,6 +983,7 @@ void LocalizationNode::on_align_timer() {
         relocalization_epoch = relocalization_epoch_;
         tf_fault_epoch = tf_fault_epoch_;
         cloud = *matched_cloud_->cloud.points;
+        frame_profile = matched_cloud_->cloud.profile;
         odom_to_base_at_cloud = matched_cloud_->odom_to_base;
         // 只消费快照的已匹配帧，后续点云可以在慢配准期间继续匹配（D70）。
         matched_cloud_.reset();
@@ -999,14 +996,9 @@ void LocalizationNode::on_align_timer() {
     const auto profile_align_begin = std::chrono::steady_clock::now();
     const auto result = aligner_->align(cloud, map_.cloud, guess);
     // 配准耗时总是量：profile 只是「打印不打印」的开关，诊断计数与它无关（decision.md D29）。
-    const double align_ms = elapsed_ms(profile_align_begin);
-    if (profile_enabled_) {
-        profile_.align_ms += align_ms;
-        profile_.align_source += static_cast<double>(cloud.size());
-        profile_.align_target += static_cast<double>(map_.cloud.size());
-        ++profile_.samples;
-        maybe_flush_profile(now().nanoseconds());
-    }
+    const auto profile_align_end = std::chrono::steady_clock::now();
+    const double align_ms = std::chrono::duration<double, std::milli>(
+                                profile_align_end - profile_align_begin).count();
     // D72：接纳使用降级质量边界；OK 边界、点数和可观性仍由健康监视器判定。
     const bool admissible =
         result.converged && diesel::localization::is_finite(result.transform) &&
@@ -1043,6 +1035,28 @@ void LocalizationNode::on_align_timer() {
 
     std::lock_guard<std::mutex> lock(mutex_);
     ++align_runs_;
+    if (profile_enabled_) {
+        // 仅在实际后端返回后汇总同一消费帧；被覆盖、超时、无效和未配对云不混入分母。
+        // 即使校正因接纳或代际检查被拒，这次实际计算仍属于性能样本。
+        if (profile_.window_start_steady_ns == 0) {
+            profile_.window_start_steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                profile_align_begin.time_since_epoch()).count();
+        }
+        last_profile_ = AlignmentProfile{stamp_ns, frame_profile, cloud.size(), map_.cloud.size(),
+                                         align_ms};
+        profile_.cloud.input_points += frame_profile.input_points;
+        profile_.cloud.raw_points += frame_profile.raw_points;
+        profile_.cloud.crop_points += frame_profile.crop_points;
+        profile_.cloud.voxel_points += frame_profile.voxel_points;
+        profile_.cloud.to_pcl_ms += frame_profile.to_pcl_ms;
+        profile_.cloud.voxel_ms += frame_profile.voxel_ms;
+        profile_.align_source += cloud.size();
+        profile_.align_target += map_.cloud.size();
+        profile_.align_ms += align_ms;
+        ++profile_.samples;
+        maybe_flush_profile_locked(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            profile_align_end.time_since_epoch()).count());
+    }
     if (align_ms > max_align_ms_) {
         max_align_ms_ = align_ms;
     }
@@ -1289,6 +1303,8 @@ LocalizationNode::Diagnostics LocalizationNode::diagnostics() {
     snapshot.last_cloud_received_ros_ns = last_cloud_rx_ns_;
     snapshot.align_runs = align_runs_;
     snapshot.max_align_ms = max_align_ms_;
+    snapshot.last_profile = last_profile_;
+    snapshot.profile_window = profile_;
     snapshot.tf_published = tf_published_;
     snapshot.skipped_pcd_lines = skipped_pcd_lines_;
     snapshot.accepted_correction = accepted_correction_;
