@@ -2914,7 +2914,8 @@ class D2BlockingAligner : public Aligner {
 
 class D2CloudSender {
   public:
-    explicit D2CloudSender(NodeHarness& harness) : harness_(harness) {
+    explicit D2CloudSender(NodeHarness& harness, bool controlled_ros_time = false)
+        : harness_(harness), controlled_ros_time_(controlled_ros_time) {
         cloud_ = harness_.spy().create_publisher<sensor_msgs::msg::PointCloud2>(
             "/livox/lidar", rclcpp::SensorDataQoS());
         odom_ = harness_.spy().create_publisher<nav_msgs::msg::Odometry>(
@@ -2929,6 +2930,16 @@ class D2CloudSender {
 
     void send(const std::vector<Eigen::Vector3f>& points) {
         const auto before = harness_.diagnostics();
+        if (controlled_ros_time_) {
+            // The production 5 Hz timer and 0.2 s cloud timeout share a boundary.
+            // Isolate point-count health from wall scheduling by stepping ROS time per frame.
+            const auto next_ns = harness_.node().now().nanoseconds() + 50'000'000;
+            for (const auto& clock : {harness_.node().get_clock(), harness_.spy().get_clock()}) {
+                std::lock_guard<std::mutex> lock(clock->get_clock_mutex());
+                ASSERT_EQ(rcl_set_ros_time_override(clock->get_clock_handle(), next_ns), RCL_RET_OK);
+                ASSERT_EQ(rcl_enable_ros_time_override(clock->get_clock_handle()), RCL_RET_OK);
+            }
+        }
         ASSERT_TRUE(harness_.wait_until([&] {
             return harness_.spy().now().nanoseconds() > before.last_odom_measurement_ns;
         }, 100ms));
@@ -2976,6 +2987,7 @@ class D2CloudSender {
 
   private:
     NodeHarness& harness_;
+    bool controlled_ros_time_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_;
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_;
     std::int64_t stamp_{0};
@@ -3100,7 +3112,6 @@ TEST(LocalizationNodeTest, D2ProductionRolesUseActualPostVoxelPointBoundary) {
         overrides.emplace_back("profile_enabled", true);
         const auto path = std::filesystem::path(sentry_yaml_path()).parent_path() / (role + ".yaml");
         NodeHarness harness(overrides, 0ms, 4, false, nullptr, path.string());
-        SteadyRosClock clock(harness, "D2ProductionRole");
         const bool sentry = role == "sentry";
         const bool heavy = role == "heavy";
         EXPECT_EQ(harness.node().get_parameter("min_source_points").as_int(), sentry ? 100 : 0);
@@ -3108,7 +3119,7 @@ TEST(LocalizationNodeTest, D2ProductionRolesUseActualPostVoxelPointBoundary) {
         ASSERT_TRUE(harness.node().get_parameter("voxel_leaf_m", configured_leaf));
         EXPECT_DOUBLE_EQ(configured_leaf, heavy ? .12 : .10);
         EXPECT_DOUBLE_EQ(harness.node().get_parameter("fov_horizontal_deg").as_double(), sentry ? 30.0 : 360.0);
-        D2CloudSender sender(harness);
+        D2CloudSender sender(harness, true);
         ASSERT_NO_FATAL_FAILURE(sender.ready());
         for (int i = 0; i < 3; ++i) {
             ASSERT_NO_FATAL_FAILURE(sender.send(hundred));
@@ -3118,7 +3129,11 @@ TEST(LocalizationNodeTest, D2ProductionRolesUseActualPostVoxelPointBoundary) {
                                        400ms)) << harness.last_state().reason;
         ASSERT_NO_FATAL_FAILURE(sender.send(ninety_nine));
         ASSERT_NO_FATAL_FAILURE(sender.expect_profile(105, 105, 105, 99, role.c_str()));
+        const auto state_count = harness.state_count();
         ASSERT_TRUE(harness.wait_until([&] {
+            if (harness.state_count() <= state_count) {
+                return false;
+            }
             const auto state = harness.last_state();
             return sentry ? state.state == LocalizationState::STATE_DEGRADED &&
                                 state.reason == "insufficient source points"
