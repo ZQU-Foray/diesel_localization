@@ -2681,7 +2681,7 @@ class D1Scenario {
     void ready() {
         ASSERT_TRUE(harness_.wait_until([&] {
             return cloud_->get_subscription_count() > 0 && odom_->get_subscription_count() > 0 &&
-                   static_tf_->get_subscription_count() > 0;
+                   static_tf_->get_subscription_count() >= 2;
         }, 1500ms));
     }
 
@@ -2699,26 +2699,42 @@ class D1Scenario {
         tf.transform.rotation.z = rotation.z();
         tf.transform.rotation.w = rotation.w();
         static_transforms_.transforms.push_back(tf);
-        static_tf_->publish(static_transforms_);
-        // Use a valid odometry child-frame conversion as an observable acknowledgement
-        // that this independent static transform has reached the node's input TF buffer.
-        const auto before = harness_.diagnostics().odom_processed;
-        harness_.drive(120ms, 20ms, [&](std::int64_t) {
-            odom_->publish(make_odom_msg(frame, harness_.spy().now(), 0.0, 0.0));
-        });
+        // Confirm reliable DDS delivery to both static listeners before sending the
+        // first mounted odometry. Give the input TF executor a separate callback window.
+        // This avoids turning a startup discovery race into a health/TF fault in a FOV test.
+        for (int i = 0; i < 3; ++i) {
+            static_tf_->publish(static_transforms_);
+            ASSERT_TRUE(static_tf_->wait_for_all_acked(500ms));
+            std::this_thread::sleep_for(40ms);
+        }
+        const auto before = harness_.diagnostics();
         ASSERT_TRUE(harness_.wait_until([&] {
-            return harness_.diagnostics().odom_processed > before &&
-                   harness_.diagnostics().odometry_tf_error.empty();
-        }, 500ms));
+            return harness_.spy().now().nanoseconds() > before.last_odom_measurement_ns;
+        }, 100ms));
+        const auto stamp = harness_.spy().now();
+        odom_->publish(make_odom_msg(frame, stamp, 0.0, 0.0));
+        ASSERT_TRUE(harness_.wait_until([&] {
+            const auto after = harness_.diagnostics();
+            return after.odom_processed > before.odom_processed &&
+                   after.last_odom_measurement_ns == stamp.nanoseconds() &&
+                   after.odometry_tf_error.empty();
+        }, 1000ms)) << "static TF was not acknowledged by the mounted odometry callback";
     }
 
     void send(const std::vector<Eigen::Vector3f>& base_points, const std::string& frame,
               const Eigen::Isometry3d& base_from_lidar) {
+        const auto before = harness_.diagnostics();
+        ASSERT_TRUE(harness_.wait_until([&] {
+            return harness_.spy().now().nanoseconds() > before.last_odom_measurement_ns;
+        }, 100ms));
         const auto stamp = harness_.spy().now();
         sent_stamp_ = stamp.nanoseconds();
         odom_->publish(make_odom_msg("base_footprint", stamp, 0.0, 0.0));
         ASSERT_TRUE(harness_.wait_until([&] {
-            return harness_.diagnostics().last_odom_measurement_ns == sent_stamp_;
+            const auto after = harness_.diagnostics();
+            return after.odom_processed > before.odom_processed &&
+                   after.last_odom_measurement_ns == sent_stamp_ &&
+                   after.odometry_tf_error.empty();
         }, 500ms));
         auto cloud = make_cloud_msg(frame, stamp, base_points.size());
         const auto lidar_from_base = base_from_lidar.inverse();
