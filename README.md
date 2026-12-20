@@ -253,8 +253,8 @@ header，调用方须确认地图原点、参考点和单位。有限非零四�
 | `recover_frames` | `3` | `DEGRADED → OK` 所需连续好帧数 |
 | `align_max_iterations` | `10` | 配准后端（默认 PCL GICP）最大迭代次数 |
 | `align_max_correspondence_m` | `0.5` | 配准后端最大对应点距离（m） |
-| `fov_horizontal_deg` | `360.0` | 水平视场开口角（度）。`360` 表示不裁切；小于 `360` 时按 `base_frame` 前向为 0° 裁切点云后再配准（见 `decision.md` D23） |
-| `fov_vertical_deg` | `180.0` | 垂直视场开口角（度）。`180` 表示不裁切 |
+| `fov_horizontal_deg` | `360.0` | 水平视场开口角（度）。`360` 表示不裁切；小于 `360` 时先按量测戳将点云转换到 `base_frame`，以车体前向为 0° 裁切后再降采样、配准（见 `decision.md` D23/D87） |
+| `fov_vertical_deg` | `180.0` | 垂直视场开口角（度），在 `base_frame` 内计算。`180` 表示不裁切 |
 | `fov_center_yaw_deg` | `0.0` | 视场中心相对 `base_frame` 前向的偏航（度），用于把裁切窗口转向感兴趣方向 |
 | `observability_ratio_threshold` | `0.0` | 点面残差信息矩阵归一化特征值阈值，兼作可观测性总开关。`0` 表示不启用方向约束（行为与改造前一致） |
 | `min_source_points` | `0` | 单帧源点数下限，低于即降级为 `DEGRADED(insufficient source points)`。`0` 表示不设下限 |

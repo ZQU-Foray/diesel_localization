@@ -487,19 +487,36 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "丢弃无效点云: %s", error.c_str());
         return;
     }
-    // 先裁切再降采样：裁切是纯空间过滤，先做可以省掉后续降采样的点数（decision.md D23/D25）。
-    if (fov_horizontal_deg_ < 360.0 || fov_vertical_deg_ < 180.0) {
+    const double decode_ms = profile_enabled_ ? elapsed_ms(profile_begin) : 0.0;
+    const bool crop_enabled = fov_horizontal_deg_ < 360.0 || fov_vertical_deg_ < 180.0;
+    Eigen::Isometry3d base_from_cloud = Eigen::Isometry3d::Identity();
+    if (cloud->header.frame_id != base_frame_) {
+        if (!lookup_base_from(cloud->header.frame_id, rclcpp::Time(cloud->header.stamp),
+                              std::chrono::milliseconds(100), &base_from_cloud,
+                              cloud_tf_error_)) {
+            return;
+        }
+    }
+
+    // FOV 的前向、中心和开口均以 base_frame 为准（README / D23），
+    // 因此偏装雷达必须先按量测戳转换，才能裁切，再对保留点降采样。
+    if (crop_enabled) {
+        points = diesel::localization_map::transform_points(points, base_from_cloud);
+        const auto profile_crop_begin = std::chrono::steady_clock::now();
         points = diesel::localization_map::crop_by_fov(points, fov_horizontal_deg_,
                                                        fov_vertical_deg_, fov_center_yaw_deg_);
         if (points.empty()) {
             RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
-                                 "视场裁切后点云为空 (h=%.1f v=%.1f yaw=%.1f)，检查 fov_* 参数",
+                                 "车体系视场裁切后点云为空 (h=%.1f v=%.1f yaw=%.1f)，检查 fov_* 参数",
                                  fov_horizontal_deg_, fov_vertical_deg_, fov_center_yaw_deg_);
             return;
         }
+        if (profile_enabled_) {
+            profile_.to_pcl_ms += elapsed_ms(profile_crop_begin);
+        }
     }
     if (profile_enabled_) {
-        profile_.to_pcl_ms += elapsed_ms(profile_begin);
+        profile_.to_pcl_ms += decode_ms;
     }
     const std::size_t crop_points = points.size();
     const auto profile_voxel_begin = std::chrono::steady_clock::now();
@@ -513,16 +530,10 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
         profile_.crop_points += static_cast<double>(crop_points);
         profile_.voxel_points += static_cast<double>(points.size());
     }
-
-    Eigen::Isometry3d base_from_cloud = Eigen::Isometry3d::Identity();
-    if (cloud->header.frame_id != base_frame_) {
-        if (!lookup_base_from(cloud->header.frame_id, rclcpp::Time(cloud->header.stamp),
-                              std::chrono::milliseconds(100), &base_from_cloud,
-                              cloud_tf_error_)) {
-            return;
-        }
+    if (!crop_enabled) {
+        // 全视场无需裁切，沿用原传感器系体素划分，再转换到配准使用的 base_frame。
+        points = diesel::localization_map::transform_points(points, base_from_cloud);
     }
-    points = diesel::localization_map::transform_points(points, base_from_cloud);
 
     std::lock_guard<std::mutex> lock(mutex_);
     latest_cloud_ = std::make_shared<const diesel::localization_map::PointCloud>(std::move(points));

@@ -18,6 +18,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cinttypes>
 #include <condition_variable>
 #include <cstdio>
@@ -2626,6 +2627,241 @@ TEST(LocalizationNodeTest, A6InvalidExternalPoseDoesNotRefreshAcceptedCorrection
         ASSERT_TRUE(harness.wait_until([&] { return harness.last_state().x == x; }, 300ms));
         EXPECT_EQ(harness.last_state().pose_valid, i == 2);
     }
+}
+
+class D1SourceRecorder : public Aligner {
+  public:
+    AlignResult align(const PointCloud& source, const PointCloud&, const Eigen::Isometry3d&) override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            source_ = source;
+        }
+        AlignResult result;
+        result.converged = true;
+        result.transform = Eigen::Isometry3d::Identity();
+        result.inlier_ratio = 1.0;
+        result.fitness = 1.0;
+        result.iterations = 1;
+        return result;
+    }
+
+    PointCloud source() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return source_;
+    }
+
+  private:
+    mutable std::mutex mutex_;
+    PointCloud source_;
+};
+
+constexpr double kD1RadPerDegree = 3.14159265358979323846 / 180.0;
+
+Eigen::Vector3f d1_landmark(double bearing, double range, double elevation = 0.0) {
+    const double yaw = bearing * kD1RadPerDegree;
+    const double pitch = elevation * kD1RadPerDegree;
+    return Eigen::Vector3f(static_cast<float>(range * std::cos(pitch) * std::cos(yaw)),
+                           static_cast<float>(range * std::cos(pitch) * std::sin(yaw)),
+                           static_cast<float>(range * std::sin(pitch)));
+}
+
+class D1Scenario {
+  public:
+    D1Scenario(double horizontal, double vertical = 180.0, double center = 0.0)
+        : harness_(parameters(map_, horizontal, vertical, center), 0ms, 4, false, make_recorder()),
+          clock_(harness_, "D1Fov") {
+        cloud_ = harness_.spy().create_publisher<sensor_msgs::msg::PointCloud2>(
+            "/livox/lidar", rclcpp::SensorDataQoS());
+        odom_ = harness_.spy().create_publisher<nav_msgs::msg::Odometry>(
+            "/aft_mapped_to_init", rclcpp::SensorDataQoS());
+        static_tf_ = harness_.spy().create_publisher<tf2_msgs::msg::TFMessage>(
+            "/tf_static", rclcpp::QoS(1).reliable().transient_local());
+    }
+
+    void ready() {
+        ASSERT_TRUE(harness_.wait_until([&] {
+            return cloud_->get_subscription_count() > 0 && odom_->get_subscription_count() > 0 &&
+                   static_tf_->get_subscription_count() > 0;
+        }, 1500ms));
+    }
+
+    void mount(const std::string& frame, const Eigen::Isometry3d& base_from_lidar) {
+        geometry_msgs::msg::TransformStamped tf;
+        tf.header.frame_id = "base_footprint";
+        tf.child_frame_id = frame;
+        tf.header.stamp = harness_.spy().now();
+        tf.transform.translation.x = base_from_lidar.translation().x();
+        tf.transform.translation.y = base_from_lidar.translation().y();
+        tf.transform.translation.z = base_from_lidar.translation().z();
+        const Eigen::Quaterniond rotation(base_from_lidar.linear());
+        tf.transform.rotation.x = rotation.x();
+        tf.transform.rotation.y = rotation.y();
+        tf.transform.rotation.z = rotation.z();
+        tf.transform.rotation.w = rotation.w();
+        static_transforms_.transforms.push_back(tf);
+        static_tf_->publish(static_transforms_);
+        // Use a valid odometry child-frame conversion as an observable acknowledgement
+        // that this independent static transform has reached the node's input TF buffer.
+        const auto before = harness_.diagnostics().odom_processed;
+        harness_.drive(120ms, 20ms, [&](std::int64_t) {
+            odom_->publish(make_odom_msg(frame, harness_.spy().now(), 0.0, 0.0));
+        });
+        ASSERT_TRUE(harness_.wait_until([&] {
+            return harness_.diagnostics().odom_processed > before &&
+                   harness_.diagnostics().odometry_tf_error.empty();
+        }, 500ms));
+    }
+
+    void send(const std::vector<Eigen::Vector3f>& base_points, const std::string& frame,
+              const Eigen::Isometry3d& base_from_lidar) {
+        const auto stamp = harness_.spy().now();
+        sent_stamp_ = stamp.nanoseconds();
+        odom_->publish(make_odom_msg("base_footprint", stamp, 0.0, 0.0));
+        ASSERT_TRUE(harness_.wait_until([&] {
+            return harness_.diagnostics().last_odom_measurement_ns == sent_stamp_;
+        }, 500ms));
+        auto cloud = make_cloud_msg(frame, stamp, base_points.size());
+        const auto lidar_from_base = base_from_lidar.inverse();
+        for (std::size_t i = 0; i < base_points.size(); ++i) {
+            const Eigen::Vector3f point = (lidar_from_base * base_points[i].cast<double>()).cast<float>();
+            std::memcpy(cloud.data.data() + i * cloud.point_step, point.data(), 3 * sizeof(float));
+        }
+        cloud_->publish(cloud);
+    }
+
+    void expect_source(const std::vector<Eigen::Vector3f>& expected, const char* label) {
+        ASSERT_TRUE(harness_.wait_until([&] {
+            return harness_.diagnostics().accepted_correction.sample.stamp_ns == sent_stamp_;
+        }, 600ms)) << label;
+        const auto actual = recorder_->source();
+        std::printf("D1_SOURCE case=%s stamp=%" PRId64 " count=%zu\n",
+                    label, sent_stamp_, actual.size());
+        for (const auto& point : actual.points) {
+            std::printf("D1_POINT case=%s x=%.6f y=%.6f z=%.6f bearing=%.5f\n",
+                        label, point.x(), point.y(), point.z(),
+                        std::atan2(point.y(), point.x()) / kD1RadPerDegree);
+        }
+        EXPECT_EQ(actual.size(), expected.size()) << label;
+        for (const auto& point : expected) {
+            EXPECT_TRUE(std::any_of(actual.points.begin(), actual.points.end(), [&](const auto& p) {
+                return (p - point).norm() < 1e-4F;
+            })) << label << " expected point " << point.transpose();
+        }
+    }
+
+    void expect_rejected(const std::vector<Eigen::Vector3f>& points, const std::string& frame,
+                         const Eigen::Isometry3d& transform) {
+        const auto before = harness_.diagnostics();
+        for (int i = 0; i < 3; ++i) {
+            ASSERT_NO_FATAL_FAILURE(send(points, frame, transform));
+            std::this_thread::sleep_for(40ms);
+        }
+        const auto after = harness_.diagnostics();
+        std::printf("D1_REJECT frame=%s before_stamp=%" PRId64 " after_stamp=%" PRId64
+                    " before_rx=%" PRId64 " after_rx=%" PRId64 " before_align=%" PRIu64
+                    " after_align=%" PRIu64 "\n", frame.c_str(), before.last_cloud_measurement_ns,
+                    after.last_cloud_measurement_ns, before.last_cloud_received_ros_ns,
+                    after.last_cloud_received_ros_ns, before.align_runs, after.align_runs);
+        EXPECT_EQ(after.last_cloud_measurement_ns, before.last_cloud_measurement_ns);
+        EXPECT_EQ(after.last_cloud_received_ros_ns, before.last_cloud_received_ros_ns);
+        EXPECT_EQ(after.align_runs, before.align_runs);
+        EXPECT_EQ(after.accepted_correction.sample.stamp_ns, before.accepted_correction.sample.stamp_ns);
+        EXPECT_LE(after.initialization_good_frames, before.initialization_good_frames);
+    }
+
+  private:
+    static std::vector<rclcpp::Parameter> parameters(const TempMapDir& map, double horizontal,
+                                                    double vertical, double center) {
+        auto overrides = map_overrides(map);
+        overrides.emplace_back("fov_horizontal_deg", horizontal);
+        overrides.emplace_back("fov_vertical_deg", vertical);
+        overrides.emplace_back("fov_center_yaw_deg", center);
+        return overrides;
+    }
+
+    std::unique_ptr<Aligner> make_recorder() {
+        auto recorder = std::make_unique<D1SourceRecorder>();
+        recorder_ = recorder.get();
+        return recorder;
+    }
+
+    TempMapDir map_;
+    D1SourceRecorder* recorder_{nullptr};
+    NodeHarness harness_;
+    SteadyRosClock clock_;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_;
+    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_;
+    rclcpp::Publisher<tf2_msgs::msg::TFMessage>::SharedPtr static_tf_;
+    tf2_msgs::msg::TFMessage static_transforms_;
+    std::int64_t sent_stamp_{0};
+};
+
+TEST(LocalizationNodeTest, D1MountedLidarUsesBaseFrameHorizontalBoundaries) {
+    D1Scenario scenario(30.0);
+    ASSERT_NO_FATAL_FAILURE(scenario.ready());
+    const std::vector<Eigen::Vector3f> all{d1_landmark(-16, 3), d1_landmark(-14, 4),
+                                          d1_landmark(14, 5), d1_landmark(16, 6)};
+    const std::vector<Eigen::Vector3f> expected{all[1], all[2]};
+    const auto identity = Eigen::Isometry3d::Identity();
+    ASSERT_NO_FATAL_FAILURE(scenario.send(all, "base_footprint", identity));
+    ASSERT_NO_FATAL_FAILURE(scenario.expect_source(expected, "base_control"));
+    Eigen::Isometry3d plus = Eigen::Isometry3d::Identity();
+    plus.linear() = Eigen::AngleAxisd(30 * kD1RadPerDegree, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    ASSERT_NO_FATAL_FAILURE(scenario.mount("d1_plus_30", plus));
+    ASSERT_NO_FATAL_FAILURE(scenario.send(all, "d1_plus_30", plus));
+    ASSERT_NO_FATAL_FAILURE(scenario.expect_source(expected, "yaw_plus_30"));
+    Eigen::Isometry3d minus = Eigen::Isometry3d::Identity();
+    minus.linear() = Eigen::AngleAxisd(-30 * kD1RadPerDegree, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    minus.translation() = Eigen::Vector3d(0.35, -0.2, 0.1);
+    ASSERT_NO_FATAL_FAILURE(scenario.mount("d1_minus_30", minus));
+    ASSERT_NO_FATAL_FAILURE(scenario.send(all, "d1_minus_30", minus));
+    ASSERT_NO_FATAL_FAILURE(scenario.expect_source(expected, "yaw_minus_30_nonzero_offset"));
+}
+
+TEST(LocalizationNodeTest, D1EmptyCropAndEmptyFrameDoNotRefreshCloud) {
+    D1Scenario scenario(30.0);
+    ASSERT_NO_FATAL_FAILURE(scenario.ready());
+    Eigen::Isometry3d mount = Eigen::Isometry3d::Identity();
+    mount.linear() = Eigen::AngleAxisd(30 * kD1RadPerDegree, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    ASSERT_NO_FATAL_FAILURE(scenario.mount("d1_empty", mount));
+    const std::vector<Eigen::Vector3f> inside{d1_landmark(-14, 4), d1_landmark(14, 5)};
+    const std::vector<Eigen::Vector3f> outside{d1_landmark(-16, 3), d1_landmark(16, 6)};
+    const auto identity = Eigen::Isometry3d::Identity();
+    ASSERT_NO_FATAL_FAILURE(scenario.send(inside, "base_footprint", identity));
+    ASSERT_NO_FATAL_FAILURE(scenario.expect_source(inside, "before_invalid_frames"));
+    ASSERT_NO_FATAL_FAILURE(scenario.expect_rejected(outside, "d1_empty", mount));
+    ASSERT_NO_FATAL_FAILURE(scenario.expect_rejected(inside, "", identity));
+    ASSERT_NO_FATAL_FAILURE(scenario.send(inside, "d1_empty", mount));
+    ASSERT_NO_FATAL_FAILURE(scenario.expect_source(inside, "after_invalid_frames"));
+}
+
+TEST(LocalizationNodeTest, D1TiltedLidarUsesBaseVerticalAndCenterYaw) {
+    D1Scenario scenario(30.0, 30.0, 20.0);
+    ASSERT_NO_FATAL_FAILURE(scenario.ready());
+    Eigen::Isometry3d mount = Eigen::Isometry3d::Identity();
+    mount.linear() = (Eigen::AngleAxisd(30 * kD1RadPerDegree, Eigen::Vector3d::UnitZ()) *
+                      Eigen::AngleAxisd(30 * kD1RadPerDegree, Eigen::Vector3d::UnitY())).toRotationMatrix();
+    mount.translation() = Eigen::Vector3d(0.3, -0.1, 0.2);
+    ASSERT_NO_FATAL_FAILURE(scenario.mount("d1_tilted", mount));
+    const std::vector<Eigen::Vector3f> all{d1_landmark(6, 4, -14), d1_landmark(34, 5, 14),
+                                          d1_landmark(4, 3), d1_landmark(36, 6),
+                                          d1_landmark(20, 7, -16), d1_landmark(20, 8, 16)};
+    const std::vector<Eigen::Vector3f> expected{all[0], all[1]};
+    ASSERT_NO_FATAL_FAILURE(scenario.send(all, "d1_tilted", mount));
+    ASSERT_NO_FATAL_FAILURE(scenario.expect_source(expected, "tilt_center_yaw"));
+}
+
+TEST(LocalizationNodeTest, D1FullFovPreservesMountedLandmarks) {
+    D1Scenario scenario(360.0);
+    ASSERT_NO_FATAL_FAILURE(scenario.ready());
+    Eigen::Isometry3d mount = Eigen::Isometry3d::Identity();
+    mount.linear() = Eigen::AngleAxisd(30 * kD1RadPerDegree, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    mount.translation() = Eigen::Vector3d(0.35, -0.2, 0.1);
+    ASSERT_NO_FATAL_FAILURE(scenario.mount("d1_full", mount));
+    const std::vector<Eigen::Vector3f> all{d1_landmark(-16, 3), d1_landmark(-14, 4),
+                                          d1_landmark(14, 5), d1_landmark(16, 6)};
+    ASSERT_NO_FATAL_FAILURE(scenario.send(all, "d1_full", mount));
+    ASSERT_NO_FATAL_FAILURE(scenario.expect_source(all, "full_fov"));
 }
 
 } // namespace
