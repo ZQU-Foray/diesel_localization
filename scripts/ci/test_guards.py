@@ -205,6 +205,15 @@ def test_params_catches_readme_default_drift() -> None:
         assert _run("check_params.py") == 1
 
 
+def test_params_catches_default_drift_with_descriptor() -> None:
+    # A2 的只读参数带描述符；增加描述符不能造成默认值比较失效。
+    with _mutated(
+        PARAM_PROBE,
+        lambda b: b.replace(b'| `config_source` | `""` |', b'| `config_source` | `"forged"` |', 1),
+    ):
+        assert _run("check_params.py") == 1
+
+
 def test_test_config_catches_new_production_switch() -> None:
     # D63 要拦的正是这种漂移：把某个兵种的生产值从代码默认值挪开，却没有配任何用例。
     # filter_enabled 三个兵种都写 false（= 代码默认值），把它改成 true 就凭空多出一个

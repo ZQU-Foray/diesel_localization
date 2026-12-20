@@ -8,6 +8,7 @@
 #include "diesel/localization_ros/conversion.hpp"
 
 #include <geometry_msgs/msg/transform_stamped.hpp>
+#include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <tf2/exceptions.h>
 #include <tf2_ros/qos.hpp>
 
@@ -69,7 +70,9 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
       clusterer_(diesel::localization_map::ResidualClustererConfig{}),
       health_() {
     map_manifest_ = declare_parameter<std::string>("map_manifest", "");
-    config_source_ = declare_parameter<std::string>("config_source", "");
+    rcl_interfaces::msg::ParameterDescriptor config_source_descriptor;
+    config_source_descriptor.read_only = true;
+    config_source_ = declare_parameter<std::string>("config_source", "", config_source_descriptor);
     map_frame_ = declare_parameter<std::string>("map_frame", "map");
     odom_frame_ = declare_parameter<std::string>("odom_frame", "odom");
     odom_parent_alias_ = declare_parameter<std::string>("odom_parent_alias", "");

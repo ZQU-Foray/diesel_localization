@@ -10,6 +10,7 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 find_package(ament_cmake REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rcl_interfaces REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
@@ -50,6 +51,7 @@ foreach(_dep diesel_localization_core diesel_localization_map)
 endforeach()
 ament_target_dependencies(${PROJECT_NAME}_lib
     rclcpp
+    rcl_interfaces
     geometry_msgs
     nav_msgs
     sensor_msgs
@@ -126,7 +128,7 @@ endif()
 
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 ament_export_dependencies(
-    rclcpp geometry_msgs nav_msgs sensor_msgs std_msgs builtin_interfaces tf2_ros tf2_msgs
+    rclcpp rcl_interfaces geometry_msgs nav_msgs sensor_msgs std_msgs builtin_interfaces tf2_ros tf2_msgs
     diesel_localization_core diesel_localization_map
 )
 ament_package()

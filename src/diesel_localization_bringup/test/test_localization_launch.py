@@ -14,7 +14,13 @@ from unittest.mock import patch
 import rclpy
 import yaml
 from rcl_interfaces.msg import Parameter as ParameterMessage
-from rcl_interfaces.srv import GetParameters, ListParameters
+from rcl_interfaces.srv import (
+    DescribeParameters,
+    GetParameters,
+    ListParameters,
+    SetParameters,
+    SetParametersAtomically,
+)
 from rclpy.parameter import Parameter
 from launch import LaunchContext, LaunchDescription, LaunchService
 from launch.actions import ExecuteProcess, GroupAction, IncludeLaunchDescription
@@ -216,10 +222,61 @@ class LocalizationLaunchTest(unittest.TestCase):
             probe.destroy_client(listing)
             probe.destroy_client(getter)
 
-    def _start_and_read_parameters(self, role, namespace, manifest, directory):
+    def _parameter_service(self, probe, service_type, name, request):
+        client = probe.create_client(service_type, name)
+        try:
+            self.assertTrue(client.wait_for_service(timeout_sec=10.0), name)
+            future = client.call_async(request)
+            rclpy.spin_until_future_complete(probe, future, timeout_sec=10.0)
+            self.assertTrue(future.done(), name)
+            self.assertIsNotNone(future.result(), name)
+            return future.result()
+        finally:
+            probe.destroy_client(client)
+
+    def _assert_source_read_only(self, probe, role, name, actual):
+        """源数据是启动元数据，实际参数服务不可更改其导出值。"""
+        descriptor = self._parameter_service(
+            probe, DescribeParameters, f"{name}/describe_parameters",
+            DescribeParameters.Request(names=["config_source"]),
+        ).descriptors[0]
+        forged = "runtime-forged.yaml#sha256=" + "0" * 64
+        message = Parameter("config_source", value=forged).to_parameter_msg()
+        response = self._parameter_service(
+            probe, SetParameters, f"{name}/set_parameters",
+            SetParameters.Request(parameters=[message]),
+        ).results[0]
+        after = self._read_node_parameters(probe, name)
+        atomic_response = self._parameter_service(
+            probe, SetParametersAtomically, f"{name}/set_parameters_atomically",
+            SetParametersAtomically.Request(parameters=[message]),
+        ).result
+        atomic_after = self._read_node_parameters(probe, name)
+        unchanged = after == actual and atomic_after == actual
+        print("A2_READ_ONLY_RUNTIME " + json.dumps({
+            "role": role, "node": name, "descriptor_read_only": descriptor.read_only,
+            "attempted_source": forged, "source_before": actual["config_source"],
+            "set_successful": response.successful, "set_reason": response.reason,
+            "source_after_set": after["config_source"],
+            "atomic_set_successful": atomic_response.successful,
+            "atomic_set_reason": atomic_response.reason,
+            "source_after_atomic_set": atomic_after["config_source"],
+            "all_parameters_unchanged": unchanged,
+        }, sort_keys=True), flush=True)
+        self.assertTrue(descriptor.read_only, name)
+        self.assertFalse(response.successful, name)
+        self.assertFalse(atomic_response.successful, name)
+        self.assertTrue(response.reason, name)
+        self.assertTrue(atomic_response.reason, name)
+        self.assertEqual(after, actual, name)
+        self.assertEqual(atomic_after, actual, name)
+
+    def _start_and_read_parameters(self, role, namespace, manifest, directory,
+                                   *, verify_source_read_only=False):
         """真实 launch 进程包含地图和定位节点，服务读回参数后结束本次进程组。"""
         original = self.share / "launch/localization.launch.py"
-        wrapper = directory / "runtime.launch.py"
+        scope = "nested" if namespace else "root"
+        wrapper = directory / f"runtime_{Path(role).stem}_{scope}.launch.py"
         config_path = self.share / "config" / role
         config_source = self._config_source(config_path)
         arguments = {
@@ -241,7 +298,7 @@ class LocalizationLaunchTest(unittest.TestCase):
         with tempfile.TemporaryFile(mode="w+b") as log:
             process = subprocess.Popen(
                 ["ros2", "launch", str(wrapper)], stdout=log, stderr=subprocess.STDOUT,
-                start_new_session=True,
+                start_new_session=True, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
             )
             probe = None
             try:
@@ -259,9 +316,12 @@ class LocalizationLaunchTest(unittest.TestCase):
                         self.assertIn(parameter, actual, name)
                         self.assertIs(type(actual[parameter]), type(value), f"{name}/{parameter}")
                         self.assertEqual(actual[parameter], value, f"{name}/{parameter}")
-                    print("A1_RUNTIME " + json.dumps({
-                        "role": role, "node": name, "expected": expected, "actual": actual,
-                    }, sort_keys=True), flush=True)
+                    if verify_source_read_only:
+                        self._assert_source_read_only(probe, role, name, actual)
+                    else:
+                        print("A1_RUNTIME " + json.dumps({
+                            "role": role, "node": name, "expected": expected, "actual": actual,
+                        }, sort_keys=True), flush=True)
                     result[key] = actual
                 self.assertIsNone(process.poll(), role)
             finally:
@@ -313,6 +373,18 @@ class LocalizationLaunchTest(unittest.TestCase):
                             expected = False if key == "verify_map_hashes" else value
                             self.assertIs(type(nested[node][key]), type(expected), key)
                             self.assertEqual(nested[node][key], expected, key)
+
+    def test_live_config_source_rejects_runtime_rewrites(self):
+        """三兵种根/嵌套的两真实节点均拒绝运行时修改来源，参数读回保持原样。"""
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            manifest = self._write_map(directory)
+            for role in ("sentry.yaml", "infantry.yaml", "heavy.yaml"):
+                for namespace in ("", "/diesel/test_robot"):
+                    with self.subTest(role=role, namespace=namespace):
+                        self._start_and_read_parameters(
+                            role, namespace, manifest, directory, verify_source_read_only=True,
+                        )
 
 
 if __name__ == "__main__":

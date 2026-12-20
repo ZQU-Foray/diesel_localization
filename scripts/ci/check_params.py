@@ -50,9 +50,9 @@ LAUNCH_INJECTED = frozenset({"map_manifest", "verify_map_hashes", "config_source
 # 两边漂移的后果是「判据悄悄失效」，因此改动时两处必须一起改（decision.md D58）。
 K_DOF_COUNT = 6
 
-# declare_parameter<T>("name", default)
+# declare_parameter<T>("name", default[, descriptor])：命名描述符是可选元数据，默认值仍逐项核对。
 DECLARE_RE = re.compile(
-    r'declare_parameter<([^>]+)>\(\s*"([^"]+)"\s*,\s*(.+?)\s*\)\s*;'
+    r'declare_parameter<([^>]+)>\(\s*"([^"]+)"\s*,\s*(.+?)(?:\s*,\s*[A-Za-z_]\w*)?\s*\)\s*;'
 )
 # constexpr double kDefaultStateRateHz = 50.0;
 CONSTEXPR_RE = re.compile(

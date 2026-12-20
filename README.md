@@ -224,7 +224,7 @@ header，调用方须确认地图原点、参考点和单位。有限非零四�
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `map_manifest` | `""` | 先验地图 `manifest.yaml` 绝对路径；为空时启动失败。由 launch 的 `map_manifest:=` 传入 |
-| `config_source` | `""` | 实际读取的兵种 YAML 绝对路径与内容 SHA-256（`路径#sha256=<hex>`）；由 launch 注入并写入启动日志，用于追溯错误车型；不由兵种 YAML 提供 |
+| `config_source` | `""` | 实际读取的兵种 YAML 绝对路径与内容 SHA-256（`路径#sha256=<hex>`）；由 launch 注入并写入启动日志，用于追溯错误车型；不由兵种 YAML 提供，启动后只读 |
 | `map_frame` | `map` | 地图坐标系名 |
 | `odom_frame` | `odom` | 本节点规范化里程计父系名 |
 | `odom_parent_alias` | `""` | 经装配确认与 `odom_frame` 完全等价的输入父帧名；空禁用，不能为 `map_frame` 或 `base_frame`，见「TF」 |
@@ -272,7 +272,7 @@ header，调用方须确认地图原点、参考点和单位。有限非零四�
 |---|---|---|
 | `map_manifest` | `""` | 先验地图 `manifest.yaml` 绝对路径；由 launch 的 `map_manifest:=` 传入 |
 | `verify_map_hashes` | `true` | 加载地图时校验 SHA-256 |
-| `config_source` | `""` | 实际读取的兵种 YAML 绝对路径与内容 SHA-256；由 launch 注入并写入启动日志 |
+| `config_source` | `""` | 实际读取的兵种 YAML 绝对路径与内容 SHA-256；由 launch 注入并写入启动日志，启动后只读 |
 | `publish_rate_hz` | `1.0` | `/localization/map_meta` 重复发布频率（Hz） |
 
 > 阈值均以 2027 赛季 12 m × 8 m 场地与 MID360 噪声水平为初值，
