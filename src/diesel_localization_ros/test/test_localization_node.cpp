@@ -21,6 +21,7 @@
 #include <cinttypes>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -2422,6 +2423,209 @@ TEST(LocalizationNodeTest, ExternalSourceCovarianceDoesNotReuseLidarQuality) {
     std::printf("L7 回执(外部位姿): source=%u cov[x]=%.3f\n", state.source, state.covariance[0]);
     ASSERT_EQ(state.source, LocalizationState::SOURCE_EXTERNAL_ODOM);
     EXPECT_DOUBLE_EQ(state.covariance[0], 1000.0);
+}
+
+TEST(LocalizationNodeTest, A6InvalidCloudsPreserveAcceptedFrameAndDoNotWarmUp) {
+    TempMapDir map;
+    NodeHarness harness(map_overrides(map), 5ms);
+    SteadyRosClock clock(harness, "A6InvalidClouds");
+    auto cloud_pub = harness.spy().create_publisher<sensor_msgs::msg::PointCloud2>(
+        "/livox/lidar", rclcpp::SensorDataQoS());
+    ASSERT_TRUE(harness.wait_until([&] { return cloud_pub->get_subscription_count() == 1; }, 500ms));
+    const auto valid = harness.spy().now();
+    harness.publish_odom_at(0.0, 0.0, valid);
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.diagnostics().last_odom_measurement_ns == valid.nanoseconds();
+    }, 500ms));
+    cloud_pub->publish(make_cloud_msg("base_footprint", valid, 10));
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.diagnostics().accepted_correction.sample.stamp_ns == valid.nanoseconds();
+    }, 500ms));
+    const auto before = harness.diagnostics();
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.last_state().state == LocalizationState::STATE_INITIALIZING;
+    }, 300ms));
+    ASSERT_FALSE(harness.last_state().pose_valid);
+    const std::vector<std::string> kinds{"zero_stamp", "empty_frame", "missing_xyz", "short_row",
+                                         "short_data", "all_nan", "negative_stamp", "invalid_nsec"};
+    for (const auto& kind : kinds) {
+        SCOPED_TRACE(kind);
+        harness.drive(60ms, 20ms, [&](std::int64_t) {
+            const auto stamp = harness.spy().now();
+            harness.publish_odom_at(0.0, 0.0, stamp);
+            auto cloud = make_cloud_msg("base_footprint", stamp, 10);
+            if (kind == "zero_stamp") {
+                cloud.header.stamp = builtin_interfaces::msg::Time{};
+            }
+            if (kind == "empty_frame") {
+                cloud.header.frame_id.clear();
+            }
+            if (kind == "missing_xyz") {
+                cloud.fields.pop_back();
+            }
+            if (kind == "short_row") {
+                cloud.row_step = cloud.point_step;
+            }
+            if (kind == "short_data") {
+                cloud.data.pop_back();
+            }
+            if (kind == "all_nan") {
+                const float nan = std::numeric_limits<float>::quiet_NaN();
+                for (std::size_t i = 0; i < cloud.data.size(); i += cloud.point_step) {
+                    std::memcpy(cloud.data.data() + i, &nan, sizeof(nan));
+                }
+            }
+            if (kind == "negative_stamp") {
+                cloud.header.stamp.sec = -1;
+            }
+            if (kind == "invalid_nsec") {
+                cloud.header.stamp.nanosec = 1000000000U;
+            }
+            cloud_pub->publish(cloud);
+        });
+        const auto after = harness.diagnostics();
+        EXPECT_EQ(after.last_cloud_measurement_ns, before.last_cloud_measurement_ns);
+        EXPECT_EQ(after.last_cloud_received_ros_ns, before.last_cloud_received_ros_ns);
+        EXPECT_EQ(after.align_runs, before.align_runs);
+        EXPECT_EQ(after.accepted_correction.sample.stamp_ns, valid.nanoseconds());
+        EXPECT_LE(after.initialization_good_frames, before.initialization_good_frames);
+        EXPECT_FALSE(harness.last_state().pose_valid);
+        std::printf("A6_CLOUD_CACHE kind=%s cached=%" PRId64 " rx=%" PRId64
+                    " accepted=%" PRId64 " align_runs=%" PRIu64 " warmup=%d\n",
+                    kind.c_str(), after.last_cloud_measurement_ns, after.last_cloud_received_ros_ns,
+                    after.accepted_correction.sample.stamp_ns, after.align_runs,
+                    after.initialization_good_frames);
+        clock.trace(kind.c_str());
+    }
+    EXPECT_EQ(harness.last_state().reason, "waiting for point cloud");
+    EXPECT_EQ(harness.diagnostics().tf_published, 0U);
+    ASSERT_TRUE(drive_until_ok(harness, 3000ms));
+    EXPECT_TRUE(harness.last_state().pose_valid);
+    EXPECT_GT(harness.diagnostics().accepted_correction.sample.stamp_ns, valid.nanoseconds());
+}
+
+TEST(LocalizationNodeTest, A6InvalidOdometryDoesNotRefreshValidMeasurement) {
+    TempMapDir map;
+    NodeHarness harness(map_overrides(map), 5ms);
+    SteadyRosClock clock(harness, "A6InvalidOdometry");
+    auto pub = harness.spy().create_publisher<nav_msgs::msg::Odometry>(
+        "/aft_mapped_to_init", rclcpp::SensorDataQoS());
+    ASSERT_TRUE(harness.wait_until([&] { return pub->get_subscription_count() == 1; }, 500ms));
+    const auto stamp = harness.spy().now();
+    pub->publish(make_odom_msg("base_footprint", stamp, 1.0, 0.0));
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.diagnostics().last_odom_measurement_ns == stamp.nanoseconds();
+    }, 500ms));
+    const auto before = harness.diagnostics();
+    std::this_thread::sleep_for(15ms);
+    std::size_t sent = 0;
+    harness.drive(700ms, 20ms, [&](std::int64_t) {
+        auto msg = make_odom_msg("base_footprint", harness.spy().now(), 999.0, 0.0);
+        switch (sent++ % 8) {
+        case 0:
+            msg.header.stamp = builtin_interfaces::msg::Time{};
+            break;
+        case 1:
+            msg.header.frame_id.clear();
+            break;
+        case 2:
+            msg.child_frame_id.clear();
+            break;
+        case 3:
+            msg.pose.pose.orientation.w = 0.0;
+            break;
+        case 4:
+            msg.pose.pose.orientation.w = std::numeric_limits<double>::max();
+            break;
+        case 5:
+            msg.pose.pose.position.x = std::numeric_limits<double>::quiet_NaN();
+            break;
+        case 6:
+            msg.header.stamp.sec = -1;
+            break;
+        case 7:
+            msg.header.stamp.nanosec = 1000000000U;
+            break;
+        }
+        pub->publish(msg);
+        harness.publish_cloud_at(10, harness.spy().now());
+    });
+    clock.trace("after_invalid_stream");
+    const auto after = harness.diagnostics();
+    EXPECT_GT(after.odom_received, before.odom_received);
+    EXPECT_EQ(after.odom_processed, before.odom_processed);
+    EXPECT_EQ(after.last_odom_measurement_ns, before.last_odom_measurement_ns);
+    EXPECT_EQ(after.last_odom_processed_ros_ns, before.last_odom_processed_ros_ns);
+    EXPECT_EQ(after.last_odom_processed_steady_ns, before.last_odom_processed_steady_ns);
+    EXPECT_EQ(after.align_runs, 0U);
+    EXPECT_EQ(after.tf_published, 0U);
+    EXPECT_TRUE(harness.has_reason("odometry stale"));
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    EXPECT_DOUBLE_EQ(harness.last_state().x, 1.0);
+    ASSERT_TRUE(drive_until_ok(harness, 3000ms));
+    EXPECT_TRUE(harness.last_state().pose_valid);
+}
+
+TEST(LocalizationNodeTest, A6InvalidExternalPoseDoesNotRefreshAcceptedCorrection) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("pose_source", "external");
+    NodeHarness harness(overrides, 5ms);
+    SteadyRosClock clock(harness, "A6InvalidExternalPose");
+    auto pub = harness.spy().create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(
+        "/localization/external_pose", rclcpp::QoS(20));
+    ASSERT_TRUE(harness.wait_until([&] { return pub->get_subscription_count() == 1; }, 500ms));
+    const auto stamp = harness.spy().now();
+    pub->publish(make_external_pose_msg("map", stamp, 1.0, 0.0));
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.diagnostics().accepted_correction.sample.stamp_ns == stamp.nanoseconds();
+    }, 500ms));
+    ASSERT_TRUE(harness.wait_until([&] { return harness.last_state().x == 1.0; }, 300ms));
+    std::size_t sent = 0;
+    harness.drive(700ms, 20ms, [&](std::int64_t) {
+        auto msg = make_external_pose_msg("map", harness.spy().now(), 999.0, 0.0);
+        switch (sent++ % 8) {
+        case 0:
+            msg.header.stamp = builtin_interfaces::msg::Time{};
+            break;
+        case 1:
+            msg.header.frame_id.clear();
+            break;
+        case 2:
+            msg.header.frame_id = "odom";
+            break;
+        case 3:
+            msg.pose.pose.orientation.w = 0.0;
+            break;
+        case 4:
+            msg.pose.pose.orientation.w = std::numeric_limits<double>::max();
+            break;
+        case 5:
+            msg.pose.pose.position.x = std::numeric_limits<double>::infinity();
+            break;
+        case 6:
+            msg.header.stamp.sec = -1;
+            break;
+        case 7:
+            msg.header.stamp.nanosec = 1000000000U;
+            break;
+        }
+        pub->publish(msg);
+    });
+    clock.trace("after_invalid_stream");
+    EXPECT_EQ(harness.diagnostics().accepted_correction.sample.stamp_ns, stamp.nanoseconds());
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_LOST);
+    EXPECT_EQ(harness.last_state().reason, "external pose stale");
+    EXPECT_EQ(harness.last_state().source, LocalizationState::SOURCE_UNKNOWN);
+    EXPECT_DOUBLE_EQ(harness.last_state().x, 0.0);
+    EXPECT_EQ(harness.diagnostics().tf_published, 0U);
+    for (int i = 0; i < 3; ++i) {
+        const double x = 2.0 + i;
+        pub->publish(make_external_pose_msg("map", harness.spy().now(), x, 0.0));
+        ASSERT_TRUE(harness.wait_until([&] { return harness.last_state().x == x; }, 300ms));
+        EXPECT_EQ(harness.last_state().pose_valid, i == 2);
+    }
 }
 
 } // namespace

@@ -472,6 +472,14 @@ void LocalizationNode::record_tf_failure(std::string& route_error, const std::st
 
 void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstSharedPtr cloud) {
     std::string error;
+    if (!validate_header(cloud->header, nullptr, &error)) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "丢弃无效点云: %s", error.c_str());
+        return;
+    }
+    std::int64_t stamp_ns = 0;
+    if (!to_timestamp_ns(cloud->header.stamp, &stamp_ns)) {
+        return;
+    }
     const auto profile_begin = std::chrono::steady_clock::now();
     diesel::localization_map::PointCloud points = to_point_cloud(*cloud, &error);
     const std::size_t raw_points = points.size();
@@ -506,13 +514,8 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
         profile_.voxel_points += static_cast<double>(points.size());
     }
 
-    std::int64_t stamp_ns = 0;
-    if (!to_timestamp_ns(cloud->header.stamp, &stamp_ns)) {
-        return;
-    }
-
     Eigen::Isometry3d base_from_cloud = Eigen::Isometry3d::Identity();
-    if (!cloud->header.frame_id.empty() && cloud->header.frame_id != base_frame_) {
+    if (cloud->header.frame_id != base_frame_) {
         if (!lookup_base_from(cloud->header.frame_id, rclcpp::Time(cloud->header.stamp),
                               std::chrono::milliseconds(100), &base_from_cloud,
                               cloud_tf_error_)) {
@@ -531,10 +534,8 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
     if (last_relocalize_request_ns_ > 0 && stamp_ns <= last_relocalize_request_ns_) {
         return;
     }
-    // 同帧输入不需要查询 TF，也是该路恢复；空帧不能作为恢复证据。
-    if (!cloud->header.frame_id.empty()) {
-        cloud_tf_error_.clear();
-    }
+    // Header 已校验，同帧输入不需查询 TF，也是该路恢复。
+    cloud_tf_error_.clear();
     if (!cloud_tf_error_.empty() || !odometry_tf_error_.empty()) {
         return;
     }
@@ -718,6 +719,8 @@ void LocalizationNode::on_external_pose(
     }
     Eigen::Isometry3d map_to_base;
     if (!to_isometry(pose->pose.pose, &map_to_base)) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                             "丢弃外部位姿: 位姿含非法数值或四元数无法归一化");
         return;
     }
 
@@ -1271,6 +1274,8 @@ LocalizationNode::Diagnostics LocalizationNode::diagnostics() {
     snapshot.last_odom_processed_ros_ns = last_odom_processed_ros_ns_;
     snapshot.last_odom_processing_delay_sec = last_odom_processing_delay_sec_;
     snapshot.recent_odom_backlog_sec = recent_odom_backlog_locked(steady_now_ns());
+    snapshot.last_cloud_measurement_ns = latest_cloud_stamp_ns_;
+    snapshot.last_cloud_received_ros_ns = last_cloud_rx_ns_;
     snapshot.align_runs = align_runs_;
     snapshot.max_align_ms = max_align_ms_;
     snapshot.tf_published = tf_published_;

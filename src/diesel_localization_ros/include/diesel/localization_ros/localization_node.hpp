@@ -78,6 +78,9 @@ class LocalizationNode : public rclcpp::Node {
         std::int64_t last_odom_processed_ros_ns{0};
         double last_odom_processing_delay_sec{0.0};
         double recent_odom_backlog_sec{0.0};
+        /// 最近接纳进入点云缓存的量测戳和有效点云接收时刻。
+        std::int64_t last_cloud_measurement_ns{0};
+        std::int64_t last_cloud_received_ros_ns{0};
         /// 实际发生的配准次数，无论后端是真配准还是注入的桩。
         std::uint64_t align_runs{0};
         /// 单次配准耗时峰值（毫秒，steady_clock）。

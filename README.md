@@ -131,6 +131,13 @@ CI 的 `dir-layout` 作业按同一规则校验。
 | 输出 | `localization/map_meta` | `diesel_localization_ros/MapMeta` | transient_local / 1 Hz |
 | 输出 | `localization/dynamic_obstacles` | `diesel_localization_ros/DynamicObstacleArray` | reliable / 10 Hz |
 
+三路输入必须带非空帧名和合法非零时间戳（秒非负、纳秒小于 10⁹）。点云需包含单值 FLOAT32
+的 x/y/z，字段不得重复、重叠或越界，宽高、点/行步长及数据长度必须一致；支持合法的行填充和
+消息大小端。NaN/Inf 点跳过，若无有限 XYZ 点则整帧拒绝。里程计子帧不能为空，里程计及外部
+位姿须为有限位置与可归一化的非近零四元数。校验失败记录原因并丢弃，不能刷新有效输入缓存、
+量测/接收时间、预热或校正；里程计回调到达计数仍记录实际到达以支持超时归因。
+后续合法输入按既有健康、恢复与显式重定位契约处理。
+
 `/aft_mapped_to_init` 的 `pose` 是 `odom → child_frame_id`：`child_frame_id` 等于
 `base_frame` 时直接使用，否则按 TF 把安装外参换算进来（`decision.md` D37）；查不到 TF
 就丢这一帧，不会拿单位阵冒充。
