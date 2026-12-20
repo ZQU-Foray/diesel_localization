@@ -69,6 +69,7 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
       clusterer_(diesel::localization_map::ResidualClustererConfig{}),
       health_() {
     map_manifest_ = declare_parameter<std::string>("map_manifest", "");
+    config_source_ = declare_parameter<std::string>("config_source", "");
     map_frame_ = declare_parameter<std::string>("map_frame", "map");
     odom_frame_ = declare_parameter<std::string>("odom_frame", "odom");
     odom_parent_alias_ = declare_parameter<std::string>("odom_parent_alias", "");
@@ -142,26 +143,32 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
     // `sentry.yaml` 与仿真 launch 里有两套阈值（1.0/0.5/0.2 与 5.0/2.0/2.5），
     // 现场对着日志吵架时最容易把「时限不同」误判成「算法不同」。
     // 这里打印的是参数合并后的**最终值**，不是 README 默认值。
-    RCLCPP_INFO(get_logger(), "有效时限: odom=%.2fs lidar=%.2fs lost=%.2fs 启动=%d 帧 恢复=%d 帧",
+    const std::string node_name = get_fully_qualified_name();
+    RCLCPP_INFO(get_logger(),
+                "有效时限: odom=%.2fs lidar=%.2fs lost=%.2fs 启动=%d 帧 恢复=%d 帧"
+                " | node=%s config_source=%s",
                 health_config_.odom_timeout_sec, health_config_.lidar_timeout_sec,
                 health_config_.lost_timeout_sec, health_config_.warmup_frames,
-                health_config_.recover_frames);
+                health_config_.recover_frames, node_name.c_str(), config_source_.c_str());
     RCLCPP_INFO(get_logger(),
                 "有效判据: fov=%.1fx%.1f° voxel=%.2fm min_source_points=%zu "
-                "max_unobservable_dofs=%d observability_ratio=%.3f",
+                "max_unobservable_dofs=%d observability_ratio=%.3f"
+                " | node=%s config_source=%s",
                 fov_horizontal_deg_, fov_vertical_deg_, voxel_leaf_m_,
                 health_config_.min_source_points, health_config_.max_unobservable_dofs,
-                observability_ratio_threshold_);
+                observability_ratio_threshold_, node_name.c_str(), config_source_.c_str());
     // 后端由编译期开关决定（decision.md D21）。启动时把实际后端打出来，
     // 免得出现「文档说 GICP、实际跑 ICP」这种只能在事后靠精度异常才发现的情况。
     // 注入后端只用于离线回放与节点级测试，日志必须明说，否则现场会误判成默认后端。
     if (aligner) {
         aligner_ = std::move(aligner);
-        RCLCPP_INFO(get_logger(), "配准后端: 注入（测试）");
+        RCLCPP_INFO(get_logger(), "配准后端: 注入（测试） | node=%s config_source=%s",
+                    node_name.c_str(), config_source_.c_str());
     } else {
         aligner_ = diesel::localization_map::make_aligner(align_options);
-        RCLCPP_INFO(get_logger(), "配准后端: %s",
-                    diesel::localization_map::default_aligner_name().c_str());
+        RCLCPP_INFO(get_logger(), "配准后端: %s | node=%s config_source=%s",
+                    diesel::localization_map::default_aligner_name().c_str(),
+                    node_name.c_str(), config_source_.c_str());
     }
 
     diesel::localization_map::ResidualClustererConfig cluster_config;

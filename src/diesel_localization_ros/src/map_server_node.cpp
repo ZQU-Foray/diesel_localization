@@ -14,6 +14,9 @@ MapServerNode::MapServerNode(const rclcpp::NodeOptions& options)
     const auto manifest = declare_parameter<std::string>("map_manifest", "");
     const bool verify = declare_parameter<bool>("verify_map_hashes", true);
     const auto rate = declare_parameter<double>("publish_rate_hz", 1.0);
+    const auto config_source = declare_parameter<std::string>("config_source", "");
+    RCLCPP_INFO(get_logger(), "配置来源: node=%s config_source=%s",
+                get_fully_qualified_name(), config_source.c_str());
 
     const auto qos = rclcpp::QoS(1).reliable().transient_local();
     meta_pub_ =

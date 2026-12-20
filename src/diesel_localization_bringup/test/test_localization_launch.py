@@ -33,6 +33,10 @@ class LocalizationLaunchTest(unittest.TestCase):
         share = FindPackageShare("diesel_localization_bringup").perform(LaunchContext())
         self.share = Path(share)
 
+    def _config_source(self, path):
+        """按 launch 的约定返回实际 YAML 路径与内容 SHA-256。"""
+        return f"{path}#sha256={hashlib.sha256(path.read_bytes()).hexdigest()}"
+
     def _run_launch(self, namespace="", **arguments):
         received = {}
 
@@ -93,12 +97,63 @@ class LocalizationLaunchTest(unittest.TestCase):
                             block["ros__parameters"],
                             map_manifest=manifest,
                             verify_map_hashes=not namespace,
+                            config_source=self._config_source(path),
                         )
                         actual = nodes[f"{namespace}/{key}"]
                         self.assertEqual(actual, expected)
                         for parameter, value in expected.items():
                             actual_type = type(actual[parameter])
                             self.assertIs(actual_type, type(value), parameter)
+
+    def test_wrong_valid_role_is_traceable_to_actual_yaml(self):
+        """结构合法但选错车型时，参数来源仍指向实际读取的 YAML。"""
+        expected_role = "sentry.yaml"
+        actual_role = "infantry.yaml"
+        path = self.share / "config" / actual_role
+        result, nodes = self._run_launch(config_name=actual_role)
+        self.assertEqual(result, 0)
+        actual_source = self._config_source(path)
+        self.assertNotEqual(actual_source, self._config_source(self.share / "config" / expected_role))
+        self.assertTrue(nodes)
+        for node in nodes.values():
+            self.assertEqual(node["config_source"], actual_source)
+
+    def test_role_yaml_cannot_forge_launch_source_or_overrides(self):
+        """显式 launch 覆盖优先，兵种 YAML 不能伪造来源、地图版本或哈希开关。"""
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "spoofed.yaml"
+            config = yaml.safe_load(
+                (self.share / "config" / "sentry.yaml").read_text(encoding="utf-8")
+            )
+            for block in config.values():
+                block["ros__parameters"].update({
+                    "config_source": "forged.yaml#sha256=00",
+                    "map_manifest": "/tmp/forged/manifest.yaml",
+                    "verify_map_hashes": False,
+                })
+            config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+            manifest = "/tmp/a2_actual/manifest.yaml"
+            result, nodes = self._run_launch(
+                config_name=str(config_path),
+                map_manifest=manifest,
+                verify_map_hashes="true",
+            )
+            expected_source = self._config_source(config_path)
+        self.assertEqual(result, 0)
+        self.assertTrue(nodes)
+        for node in nodes.values():
+            self.assertEqual(node["config_source"], expected_source)
+            self.assertEqual(node["map_manifest"], manifest)
+            self.assertIs(node["verify_map_hashes"], True)
+
+    def test_missing_role_config_does_not_start_nodes(self):
+        """不可读的车型配置在启动任何节点前失败。"""
+        with tempfile.TemporaryDirectory() as directory:
+            result, nodes = self._run_launch(
+                config_name=str(Path(directory) / "missing.yaml")
+            )
+        self.assertNotEqual(result, 0)
+        self.assertEqual(nodes, {})
 
     def test_invalid_parameter_block_does_not_start_nodes(self):
         """错误参数块会终止启动，地图节点也不会先启动。"""
@@ -165,6 +220,8 @@ class LocalizationLaunchTest(unittest.TestCase):
         """真实 launch 进程包含地图和定位节点，服务读回参数后结束本次进程组。"""
         original = self.share / "launch/localization.launch.py"
         wrapper = directory / "runtime.launch.py"
+        config_path = self.share / "config" / role
+        config_source = self._config_source(config_path)
         arguments = {
             "config_name": role, "map_manifest": str(manifest),
             "verify_map_hashes": "false" if namespace else "true",
@@ -195,7 +252,8 @@ class LocalizationLaunchTest(unittest.TestCase):
                 for key, block in config.items():
                     name = f"{namespace}/{key}"
                     expected = dict(block["ros__parameters"], map_manifest=str(manifest),
-                                    verify_map_hashes=not namespace)
+                                    verify_map_hashes=not namespace,
+                                    config_source=config_source)
                     actual = self._read_node_parameters(probe, name)
                     for parameter, value in expected.items():
                         self.assertIn(parameter, actual, name)
@@ -223,6 +281,21 @@ class LocalizationLaunchTest(unittest.TestCase):
                 print(output, flush=True)
             self.assertIn("地图版本 a1_test", output)
             self.assertIn("先验地图已加载: version=a1_test", output)
+            map_name = f"{namespace}/diesel_map_server" if namespace else "/diesel_map_server"
+            localization_name = (
+                f"{namespace}/diesel_localization" if namespace else "/diesel_localization"
+            )
+            self.assertTrue(any(
+                "配置来源" in line
+                and f"node={map_name} config_source={config_source}" in line
+                for line in output.splitlines()
+            ), f"{role}: 地图服务缺少节点来源日志")
+            for marker in ("有效时限", "有效判据", "配准后端"):
+                self.assertTrue(any(
+                    marker in line
+                    and f"node={localization_name} config_source={config_source}" in line
+                    for line in output.splitlines()
+                ), f"{role}: {marker} 缺少节点来源日志")
             return result
 
     def test_live_role_parameters_match_at_root_and_nested_namespace(self):

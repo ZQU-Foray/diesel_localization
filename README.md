@@ -224,6 +224,7 @@ header，调用方须确认地图原点、参考点和单位。有限非零四�
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `map_manifest` | `""` | 先验地图 `manifest.yaml` 绝对路径；为空时启动失败。由 launch 的 `map_manifest:=` 传入 |
+| `config_source` | `""` | 实际读取的兵种 YAML 绝对路径与内容 SHA-256（`路径#sha256=<hex>`）；由 launch 注入并写入启动日志，用于追溯错误车型；不由兵种 YAML 提供 |
 | `map_frame` | `map` | 地图坐标系名 |
 | `odom_frame` | `odom` | 本节点规范化里程计父系名 |
 | `odom_parent_alias` | `""` | 经装配确认与 `odom_frame` 完全等价的输入父帧名；空禁用，不能为 `map_frame` 或 `base_frame`，见「TF」 |
@@ -271,12 +272,18 @@ header，调用方须确认地图原点、参考点和单位。有限非零四�
 |---|---|---|
 | `map_manifest` | `""` | 先验地图 `manifest.yaml` 绝对路径；由 launch 的 `map_manifest:=` 传入 |
 | `verify_map_hashes` | `true` | 加载地图时校验 SHA-256 |
+| `config_source` | `""` | 实际读取的兵种 YAML 绝对路径与内容 SHA-256；由 launch 注入并写入启动日志 |
 | `publish_rate_hz` | `1.0` | `/localization/map_meta` 重复发布频率（Hz） |
 
 > 阈值均以 2027 赛季 12 m × 8 m 场地与 MID360 噪声水平为初值，
 > 赛前用录包标定后写入 `bringup/config/*.yaml`，**魔法数字必须注明来源**。
-> 兵种配置只需给出「非 launch 提供」的那些参数；`map_manifest` 与 `verify_map_hashes`
+> 兵种配置只需给出「非 launch 提供」的那些参数；`map_manifest`、`verify_map_hashes` 与 `config_source`
 > 由 launch 参数注入，优先于兵种配置中的同名值。
+>
+> 定位节点的 `有效时限`、`有效判据`、`配准后端` 三条启动日志及地图服务的 `配置来源` 日志，
+> 末尾都带 `node=<运行时全名> config_source=<实际 YAML 路径#sha256=...>`。`node` 用于核对
+> 命名空间，`config_source` 用于把错误车型追溯到实际安装配置；期望车型必须由集成方或
+> 其他独立装配证据给出，不能凭文件名或参数值推断，本节点只报告实际来源。
 
 ## 地图
 

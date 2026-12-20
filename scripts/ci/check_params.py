@@ -43,7 +43,7 @@ NODE_SOURCES = {
 
 # 由 launch 注入、允许不出现在兵种配置里的参数。
 # 来源：README「关键参数」段末注 + src/diesel_localization_bringup/launch/localization.launch.py。
-LAUNCH_INJECTED = frozenset({"map_manifest", "verify_map_hashes"})
+LAUNCH_INJECTED = frozenset({"map_manifest", "verify_map_hashes", "config_source"})
 
 # 位姿自由度总数，与 `src/diesel_localization_core/include/diesel/localization_map/observability.hpp`
 # 的 `kDofCount` 相同。本脚本只看 yaml，不解析 C++，所以这里按事实重述一次；

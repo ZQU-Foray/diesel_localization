@@ -3,6 +3,7 @@
 # 定位层启动文件。默认只起地图服务与定位节点；point_lio 由本仓之外的驱动栈提供。
 # 兵种差异放在 config/<config_name>，由 config_name 参数选择。
 
+import hashlib
 from pathlib import Path
 
 import yaml
@@ -36,8 +37,8 @@ def _launch_nodes(context):
         ).perform(context)
     )
     try:
-        with path.open(encoding="utf-8") as stream:
-            config = yaml.safe_load(stream)
+        raw = path.read_bytes()
+        config = yaml.safe_load(raw.decode("utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise RuntimeError(f"{path}: 无法读取兵种参数文件: {exc}") from exc
     if not isinstance(config, dict):
@@ -47,6 +48,10 @@ def _launch_nodes(context):
     overrides = {
         "map_manifest": ParameterValue(map_manifest, value_type=str),
         "verify_map_hashes": LaunchConfiguration("verify_map_hashes"),
+        # 运行时参数与日志绑定实际读取的文件内容；兵种 YAML 中的同名值不能伪造来源。
+        "config_source": ParameterValue(
+            f"{path}#sha256={hashlib.sha256(raw).hexdigest()}", value_type=str
+        ),
     }
     nodes = []
     if IfCondition(LaunchConfiguration("start_map_server")).evaluate(context):

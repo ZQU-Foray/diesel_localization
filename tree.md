@@ -129,14 +129,14 @@
 │   │   ├── include/diesel/localization_ros/
 │   │   │   ├── adapters.hpp           点云/里程计/外部位姿校验与转换
 │   │   │   ├── conversion.hpp         ROS ↔ core/map 类型转换
-│   │   │   ├── localization_node.hpp  主节点、独立输入 TF、配对缓存与校正诊断
+│   │   │   ├── localization_node.hpp  主节点、配置来源、独立输入 TF、配对缓存与校正诊断
 │   │   │   └── map_server_node.hpp    地图服务节点
 │   │   ├── src/
 │   │   │   ├── adapters.cpp
 │   │   │   ├── conversion.cpp
 │   │   │   ├── localization_node.cpp
 │   │   │   ├── localization_node_main.cpp  localization_node 可执行入口
-│   │   │   ├── map_server_node.cpp
+│   │   │   ├── map_server_node.cpp    地图服务节点，启动日志记录配置来源
 │   │   │   └── map_server_node_main.cpp    map_server_node 可执行入口
 │   │   └── test/
 │   │       ├── localization_node_test_support.hpp  节点级测试夹具（临时地图/注入后端/话题驱动及时间戳记录）
@@ -160,8 +160,8 @@
 │       │   ├── infantry.yaml
 │       │   └── heavy.yaml             装甲兵种预留：2027 3v3 阵容不使用（步兵×2+哨兵×1）
 │       ├── launch/
-│       │   └── localization.launch.py   选择兵种并向各节点注入参数
-│       └── test/test_localization_launch.py   验证节点参数的命名空间匹配、覆盖顺序及实际节点参数服务全量读回
+│       │   └── localization.launch.py   选择兵种并向各节点注入参数、地图与配置来源散列
+│       └── test/test_localization_launch.py   验证参数命名空间、覆盖顺序、配置来源追溯及实际节点参数服务全量读回
 ```
 
 ## 记录约束

@@ -131,6 +131,8 @@ class LocalizationNode : public rclcpp::Node {
 
     // 参数
     std::string map_manifest_;
+    /// 实际加载的兵种 YAML 绝对路径与 SHA-256；由 launch 注入，默认空表示未提供溯源。
+    std::string config_source_;
     std::string map_frame_{"map"};
     std::string odom_frame_{"odom"};
     std::string odom_parent_alias_;
