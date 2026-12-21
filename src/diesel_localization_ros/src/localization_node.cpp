@@ -462,6 +462,7 @@ void LocalizationNode::reset_replay_epoch_locked(std::int64_t now_ns, bool forwa
     latest_cloud_stamp_ns_ = 0;
     latest_cloud_profile_ = CloudProfile{};
     last_consumed_cloud_stamp_ns_ = 0;
+    expired_unpaired_cloud_stamp_ns_ = 0;
     last_cloud_rx_ns_ = 0;
     last_cloud_arrival_steady_ns_ = 0;
     last_cloud_processed_steady_ns_ = 0;
@@ -621,6 +622,7 @@ void LocalizationNode::record_tf_failure(std::string& route_error, const std::st
     // 不能让故障之前的配准在恢复之后提交，也不能跨故障累积启动预热。
     matched_cloud_.reset();
     pending_clouds_.clear();
+    expired_unpaired_cloud_stamp_ns_ = 0;
     const auto source = diesel::localization::select_pose_source(
         policy_, lidar_available_locked(now_ns), external_stamp_is_fresh(last_external_ns_, now_ns));
     if (has_map_ && policy_ != diesel::localization::PoseSourcePolicy::kExternal &&
@@ -637,16 +639,19 @@ bool LocalizationNode::cloud_stamp_usable_locked(std::int64_t stamp_ns) const {
         stamp_ns <= last_valid_ns_) {
         return false;
     }
-    // C2 permits a retry of an expired, unpaired cloud. Pending, matched and
-    // consumed frames cannot contribute twice.
+    if (stamp_ns > latest_cloud_stamp_ns_) {
+        return true;
+    }
+    // C2 permits a retry after a pairing timeout. Clearing a queue after a
+    // fault or a different correction is not a pairing timeout.
     const auto now = std::chrono::steady_clock::now();
-    return (!matched_cloud_ || stamp_ns != matched_cloud_->cloud.stamp_ns) &&
-           std::none_of(pending_clouds_.begin(), pending_clouds_.end(),
-                        [&](const PendingCloud& pending) {
-                            return pending.stamp_ns == stamp_ns &&
-                                   std::chrono::duration<double>(now - pending.received_at).count() <=
-                                       health_config_.lidar_timeout_sec;
-                        });
+    return expired_unpaired_cloud_stamp_ns_ == stamp_ns ||
+           std::any_of(pending_clouds_.begin(), pending_clouds_.end(),
+                       [&](const PendingCloud& pending) {
+                           return pending.stamp_ns == stamp_ns &&
+                                  std::chrono::duration<double>(now - pending.received_at).count() >
+                                      health_config_.lidar_timeout_sec;
+                       });
 }
 
 void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstSharedPtr cloud) {
@@ -661,6 +666,7 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
         return;
     }
     std::uint64_t replay_epoch;
+    std::optional<std::uint64_t> recovery_fault_epoch;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto now_ns = synchronize_clock_locked();
@@ -668,9 +674,14 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
             return;
         }
         if (!cloud_stamp_usable_locked(stamp_ns)) {
-            return;
-        }
-        if (stamp_ns == latest_cloud_stamp_ns_) {
+            const auto route = base_frame_ + "<-" + cloud->header.frame_id + ": ";
+            if (stamp_ns != latest_cloud_stamp_ns_ || cloud_tf_error_.rfind(route, 0) != 0) {
+                return;
+            }
+            // Independently verify an existing TF fault route, without giving
+            // its diagnostic packet a second life as a localization input.
+            recovery_fault_epoch = tf_fault_epoch_;
+        } else if (stamp_ns == latest_cloud_stamp_ns_) {
             if (stamp_ns > last_relocalize_request_ns_ &&
                 cloud_tf_error_.empty() && odometry_tf_error_.empty()) {
                 queue_cloud_locked(PendingCloud{latest_cloud_, stamp_ns, std::chrono::steady_clock::now(),
@@ -685,6 +696,20 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
     const std::size_t raw_points = points.size();
     if (points.empty()) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "丢弃无效点云: %s", error.c_str());
+        return;
+    }
+    if (recovery_fault_epoch) {
+        Eigen::Isometry3d transform;
+        if (!lookup_input_transform(base_frame_, cloud->header.frame_id, rclcpp::Time(cloud->header.stamp),
+                                    std::chrono::milliseconds(100), &transform, &error)) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto now_ns = synchronize_clock_locked();
+        if (replay_epoch == replay_epoch_ && *recovery_fault_epoch == tf_fault_epoch_ &&
+            replay_stamp_allowed_locked(stamp_ns, now_ns)) {
+            cloud_tf_error_.clear();
+        }
         return;
     }
     CloudProfile frame_profile;
@@ -748,6 +773,7 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
     // （use_sim_time、传感器上电时刻），跨时钟域比较会把健康状态直接判成断流。
     latest_cloud_stamp_ns_ = stamp_ns;
     latest_cloud_profile_ = frame_profile;
+    expired_unpaired_cloud_stamp_ns_ = 0;
     last_cloud_rx_ns_ = now_ns;
     last_cloud_arrival_steady_ns_ = arrival_ns;
     last_cloud_processed_steady_ns_ = steady_now_ns();
@@ -766,6 +792,9 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
 void LocalizationNode::queue_cloud_locked(PendingCloud pending) {
     const auto stamp_ns = pending.stamp_ns;
     match_pending_clouds_locked(pending.received_at);
+    if (expired_unpaired_cloud_stamp_ns_ == stamp_ns) {
+        expired_unpaired_cloud_stamp_ns_ = 0;
+    }
     Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
     if (odometry_at_locked(stamp_ns, &pose)) {
         matched_cloud_ = MatchedCloud{std::move(pending), pose};
@@ -834,13 +863,11 @@ void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr
         if (!replay_stamp_allowed_locked(stamp_ns, now_ns)) {
             return;
         }
-        if (!odometry_stamp_usable_locked(stamp_ns)) {
-            if (odom_history_.find(stamp_ns) != odom_history_.end()) {
-                record_odometry_processing_locked(stamp_ns, arrival_ns, now_ns);
-            }
+        if (!odometry_stamp_usable_locked(stamp_ns) &&
+            odom_history_.find(stamp_ns) == odom_history_.end()) {
             return;
         }
-        history_only = stamp_ns < last_odom_ns_;
+        history_only = stamp_ns <= last_odom_ns_;
         replay_epoch = replay_epoch_;
     }
     Eigen::Isometry3d parent_from_child;
@@ -887,6 +914,9 @@ void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr
         return;
     }
     if (!odometry_stamp_usable_locked(stamp_ns)) {
+        if (odom_history_.find(stamp_ns) != odom_history_.end()) {
+            record_odometry_processing_locked(stamp_ns, arrival_ns, now_ns);
+        }
         return;
     }
     const bool advances = stamp_ns > last_odom_ns_;
@@ -1045,6 +1075,7 @@ void LocalizationNode::on_external_pose(
     pending_relocalization_.reset();
     pending_clouds_.clear();
     matched_cloud_.reset();
+    expired_unpaired_cloud_stamp_ns_ = 0;
     last_valid_ns_ = stamp_ns;
     last_external_ns_ = stamp_ns;
     replay_waiting_for_external_after_forward_jump_ = false;
@@ -1191,6 +1222,9 @@ void LocalizationNode::match_pending_clouds_locked(std::chrono::steady_clock::ti
         if (waited_sec > health_config_.lidar_timeout_sec) {
             RCLCPP_WARN(get_logger(), "丢弃点云：云戳 %ld 等待包围里程计超时",
                         static_cast<long>(it->stamp_ns));
+            if (it->stamp_ns == latest_cloud_stamp_ns_) {
+                expired_unpaired_cloud_stamp_ns_ = it->stamp_ns;
+            }
             it = pending_clouds_.erase(it);
             continue;
         }
@@ -1731,6 +1765,7 @@ void LocalizationNode::on_relocalize(
         pending_relocalization_ = PendingRelocalization{initial};
         pending_clouds_.clear();
         matched_cloud_.reset();
+        expired_unpaired_cloud_stamp_ns_ = 0;
         health_.reset();
         health_status_ = diesel::localization::HealthStatus{};
         health_status_.state = diesel::localization::HealthState::kInitializing;

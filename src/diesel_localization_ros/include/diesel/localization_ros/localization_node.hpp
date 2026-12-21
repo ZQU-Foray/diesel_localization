@@ -353,6 +353,7 @@ class LocalizationNode : public rclcpp::Node {
                                            std::int64_t now_ns);
     bool cloud_stamp_usable_locked(std::int64_t stamp_ns) const;
     std::int64_t last_consumed_cloud_stamp_ns_{0};
+    std::int64_t expired_unpaired_cloud_stamp_ns_{0};
     Eigen::Isometry3d odom_to_base_{Eigen::Isometry3d::Identity()};
     std::int64_t last_odom_ns_{0};
     bool has_odom_{false};

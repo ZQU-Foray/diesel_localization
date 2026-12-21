@@ -3764,6 +3764,15 @@ TEST(LocalizationNodeTest, C3OdometryKeepsFirstPublisherAndUsesLateHistory) {
     ASSERT_TRUE(harness.wait_until([&] { return harness.state_count() > state_after; }, 700ms));
     EXPECT_NEAR(harness.last_state().x, 2.0, 1e-6);
 
+    const auto before_invalid = harness.diagnostics();
+    duplicate_pub->publish(make_odom_msg("c3_unknown_odom_child", scenario.stamp(10000), 99.0, 0.0));
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.diagnostics().odom_received > before_invalid.odom_received;
+    }, 700ms));
+    std::this_thread::sleep_for(80ms);
+    EXPECT_EQ(harness.diagnostics().odom_processed, before_invalid.odom_processed);
+    EXPECT_TRUE(harness.diagnostics().odometry_tf_error.empty());
+
     // This cloud has no left bracket until the late odometry record arrives.
     scenario.cloud(9950);
     ASSERT_TRUE(harness.wait_until([&] {
@@ -3876,6 +3885,41 @@ TEST(LocalizationNodeTest, C3AutoDoesNotAcceptExternalBeforeLatestLidarCorrectio
     external->publish(make_external_pose_msg("map", scenario.stamp(10350), 5.0, 0.0));
     ASSERT_TRUE(harness.wait_until([&] { return harness.last_state().x == 5.0; }, 700ms));
     ASSERT_NO_FATAL_FAILURE(scenario.wait_tf(10350, 1.0));
+}
+
+TEST(LocalizationNodeTest, C3ReplayCannotRequeueCloudInvalidatedByTfFault) {
+    C2ReplayScenario scenario;
+    ASSERT_NO_FATAL_FAILURE(scenario.ready());
+    ASSERT_NO_FATAL_FAILURE(scenario.clock(11000));
+    auto& harness = scenario.harness();
+    const auto odom_fault = harness.spy().create_publisher<nav_msgs::msg::Odometry>(
+        "/aft_mapped_to_init", rclcpp::SensorDataQoS());
+    ASSERT_TRUE(harness.wait_until([&] { return odom_fault->get_subscription_count() > 0; }, 700ms));
+    scenario.cloud(11000);
+    const auto stamp = scenario.stamp(11000);
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.diagnostics().last_cloud_measurement_ns == stamp.nanoseconds();
+    }, 700ms));
+    odom_fault->publish(make_odom_msg("c3_unknown_odom_child", stamp, 1.0, 0.0));
+    ASSERT_TRUE(harness.wait_until([&] { return !harness.diagnostics().odometry_tf_error.empty(); }, 700ms));
+    scenario.odom(11000, 2.0);
+    ASSERT_TRUE(harness.wait_until([&] {
+        const auto d = harness.diagnostics();
+        return d.odometry_tf_error.empty() && d.replay_current_odom_measurement_ns == stamp.nanoseconds();
+    }, 700ms));
+    const auto before = harness.diagnostics();
+    scenario.cloud(11000);
+    EXPECT_FALSE(harness.wait_until([&] {
+        return harness.diagnostics().align_runs > before.align_runs;
+    }, 150ms));
+    EXPECT_EQ(harness.diagnostics().initialization_good_frames, before.initialization_good_frames);
+    EXPECT_EQ(harness.diagnostics().accepted_correction.sample.stamp_ns, 0);
+
+    ASSERT_NO_FATAL_FAILURE(scenario.clock(11050));
+    ASSERT_NO_FATAL_FAILURE(scenario.send_pair(11050, 3.0));
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.diagnostics().align_runs == before.align_runs + 1;
+    }, 700ms));
 }
 
 } // namespace
