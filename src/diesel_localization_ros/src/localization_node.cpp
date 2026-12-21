@@ -112,20 +112,19 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
     // 融合层滤波（decision.md D24）。默认关闭；关闭时 update() 逐字节透传量测，
     // 位姿更新路径与引入滤波前完全一致。只暴露三个现场真正会调的旋钮，
     // 其余噪声参数按 D22 的实测基线取默认值。
-    diesel::localization::PoseEkfConfig filter_config;
-    filter_config.enabled = declare_parameter<bool>("filter_enabled", false);
-    filter_config.measurement_noise_translation_m =
+    filter_config_.enabled = declare_parameter<bool>("filter_enabled", false);
+    filter_config_.measurement_noise_translation_m =
         declare_parameter<double>("filter_measurement_noise_m", 0.05);
-    filter_config.unobservable_noise_scale =
+    filter_config_.unobservable_noise_scale =
         declare_parameter<double>("filter_unobservable_noise_scale", 10.0);
-    pose_filter_ = diesel::localization::PoseEkf(filter_config);
+    pose_filter_ = diesel::localization::PoseEkf(filter_config_);
     // 不可观方向的方差倍数与融合层共用同一个参数：状态消息里的协方差也要按它放大，
     // 否则下游按协方差加权时会把「其实没被约束」的方向当成高可信观测（decision.md D43）。
-    unobservable_noise_scale_ = filter_config.unobservable_noise_scale;
-    if (filter_config.enabled) {
+    unobservable_noise_scale_ = filter_config_.unobservable_noise_scale;
+    if (filter_config_.enabled) {
         RCLCPP_INFO(get_logger(), "融合层 EKF 已启用: 量测噪声=%.3f m 不可观方向倍数=%.1f",
-                    filter_config.measurement_noise_translation_m,
-                    filter_config.unobservable_noise_scale);
+                    filter_config_.measurement_noise_translation_m,
+                    filter_config_.unobservable_noise_scale);
     }
 
     diesel::localization_map::AlignOptions align_options;
@@ -270,7 +269,11 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
     }
     clock_jump_handler_ = get_clock()->create_jump_callback(
         [this] { clock_jump_notifications_.fetch_add(1); },
-        [this](const rcl_time_jump_t&) { clock_jump_notifications_.fetch_add(1); }, threshold);
+        [this](const rcl_time_jump_t& jump) {
+            clock_jump_forward_.store(jump.clock_change == RCL_ROS_TIME_NO_CHANGE &&
+                                      jump.delta.nanoseconds > 0);
+            clock_jump_notifications_.fetch_add(1);
+        }, threshold);
 
     state_timer_ =
         create_wall_timer(std::chrono::duration<double>(1.0 / std::max(1.0, state_rate)),
@@ -403,18 +406,23 @@ std::int64_t LocalizationNode::synchronize_clock_locked() {
     std::uint64_t notifications;
     std::int64_t now_ns;
     bool source_active;
+    bool forward_jump;
     do {
         notifications = clock_jump_notifications_.load();
         source_active = get_clock()->ros_time_is_active();
         // 参数请求与 TimeSource 实际切换不必同时发生，中间没有共同可用时钟。
         now_ns = replay_path && sim_time != source_active ? 0 : now().nanoseconds();
+        forward_jump = clock_jump_forward_.load();
     } while (notifications % 2 != 0 || notifications != clock_jump_notifications_.load());
     // 只有显式启用 /clock 的回放或 source 切换才开启新启动代际。
     // 普通墙钟异常继续遵守 F3/F6 的失锁及显式恢复契约。
     if (sim_time != using_sim_time_ || (replay_path && source_active != clock_source_active_) ||
         (sim_time && notifications != observed_clock_notifications_)) {
+        const bool forward_replay = sim_time && using_sim_time_ && source_active &&
+                                    clock_source_active_ && forward_jump &&
+                                    notifications != observed_clock_notifications_;
         using_sim_time_ = sim_time;
-        reset_replay_epoch_locked(now_ns);
+        reset_replay_epoch_locked(now_ns, forward_replay);
     }
     if (replay_epoch_waiting_clock_ && now_ns > 0) {
         replay_epoch_start_ns_ = now_ns;
@@ -426,12 +434,21 @@ std::int64_t LocalizationNode::synchronize_clock_locked() {
     return now_ns;
 }
 
-void LocalizationNode::reset_replay_epoch_locked(std::int64_t now_ns) {
+void LocalizationNode::reset_replay_epoch_locked(std::int64_t now_ns, bool forward_jump) {
     ++replay_epoch_;
     // 第一次建立正的回放时钟以前没有旧代际数据，允许 C1 的合法启动前包围样本。
     // 已有时间基准后的真正切段必须以新时钟起点隔离；切换中为零则等待首个正值。
     replay_epoch_start_ns_ = clock_has_seen_positive_time_ ? now_ns : 0;
     replay_epoch_waiting_clock_ = clock_has_seen_positive_time_ && now_ns <= 0;
+    // 前跳与 F3 时钟故障无法仅凭 /clock 区分。保留上段里程计量测的诊断证据，
+    // 新段实际里程计及配对历史仍清空，绝不使用这个诊断戳进行健康或配准计算。
+    if (forward_jump && clock_has_seen_positive_time_) {
+        if (last_odom_ns_ > 0) {
+            replay_previous_odom_measurement_ns_ = last_odom_ns_;
+        }
+    } else {
+        replay_previous_odom_measurement_ns_ = 0;
+    }
     odom_history_.clear();
     latest_cloud_.reset();
     latest_cloud_stamp_ns_ = 0;
@@ -460,7 +477,8 @@ void LocalizationNode::reset_replay_epoch_locked(std::int64_t now_ns) {
     odom_to_base_.setIdentity();
     map_to_base_.setIdentity();
     map_to_odom_.setIdentity();
-    pose_filter_.reset(map_to_odom_);
+    // 回放新段的先验与首次启动一致，不使用显式重定位的硬切量测先验（D5）。
+    pose_filter_ = diesel::localization::PoseEkf(filter_config_);
     cloud_tf_error_.clear();
     odometry_tf_error_.clear();
     // BufferCore::clear 清除动态历史；静态外参与地图不随回放时刻变化。
@@ -473,15 +491,17 @@ void LocalizationNode::reset_replay_epoch_locked(std::int64_t now_ns) {
     initialization_measurement_wait_.clear();
     initialization_current_reason_ = health_status_.reason;
     active_source_ = diesel::localization::PoseSource::kUnknown;
-    RCLCPP_WARN(get_logger(), "回放时钟切段: epoch=%llu start_ns=%lld use_sim_time=%d",
-                static_cast<unsigned long long>(replay_epoch_), static_cast<long long>(now_ns),
+    RCLCPP_WARN(get_logger(), "回放时钟切段: epoch=%llu start_ns=%lld observed_ns=%lld use_sim_time=%d",
+                static_cast<unsigned long long>(replay_epoch_), static_cast<long long>(replay_epoch_start_ns_),
+                static_cast<long long>(now_ns),
                 using_sim_time_);
 }
 
 bool LocalizationNode::replay_stamp_allowed_locked(std::int64_t stamp_ns, std::int64_t now_ns) {
     // 一旦显式切段，新的数据必须处于观察到的新时钟区间。不猜测上游的时钟偏移。
     if ((!using_sim_time_ && replay_epoch_ == 0) ||
-        (now_ns > 0 && stamp_ns >= replay_epoch_start_ns_ && stamp_ns <= now_ns)) {
+        (now_ns > 0 && (replay_epoch_start_ns_ == 0 ||
+                        (stamp_ns >= replay_epoch_start_ns_ && stamp_ns <= now_ns)))) {
         return true;
     }
     ++replay_rejected_stamps_;
@@ -1403,6 +1423,13 @@ void LocalizationNode::publish_state() {
     } else if (status.state == diesel::localization::HealthState::kInitializing) {
         status.reason = initialization_current_reason_;
     }
+    if (has_map_ && tf_error.empty() && !has_odom_ && !external_available &&
+        replay_previous_odom_measurement_ns_ > 0) {
+        // 用户裁决：前跳后没有新段有效输入时，公开 F3 的确定故障归因。内部仍是新段
+        // 的启动状态，首个有效新段输入进入正常预热；没有旧校正或旧里程计可用。
+        status.state = diesel::localization::HealthState::kLost;
+        status.reason = "odometry stale: node clock discontinuity or rate mismatch";
+    }
     status.age_sec = last_valid_ns_ > 0 ? static_cast<double>(now_ns - last_valid_ns_) / 1e9 : 0.0;
     if (status.state == diesel::localization::HealthState::kLost) {
         status.confidence = 0.0;
@@ -1486,7 +1513,7 @@ LocalizationNode::Diagnostics LocalizationNode::diagnostics() {
     snapshot.max_odom_lag_sec = max_odom_lag_sec_;
     snapshot.last_odom_arrival_steady_ns = last_odom_arrival_steady_ns_.load();
     snapshot.last_odom_processed_steady_ns = last_odom_processed_steady_ns_;
-    snapshot.last_odom_measurement_ns = last_odom_ns_;
+    snapshot.last_odom_measurement_ns = last_odom_ns_ > 0 ? last_odom_ns_ : replay_previous_odom_measurement_ns_;
     snapshot.last_odom_processed_ros_ns = last_odom_processed_ros_ns_;
     snapshot.last_odom_processing_delay_sec = last_odom_processing_delay_sec_;
     snapshot.recent_odom_backlog_sec = recent_odom_backlog_locked(steady_now_ns());
@@ -1502,6 +1529,8 @@ LocalizationNode::Diagnostics LocalizationNode::diagnostics() {
     snapshot.replay_epoch = replay_epoch_;
     snapshot.replay_epoch_start_ns = replay_epoch_start_ns_;
     snapshot.replay_rejected_stamps = replay_rejected_stamps_;
+    snapshot.replay_current_odom_measurement_ns = last_odom_ns_;
+    snapshot.replay_previous_odom_measurement_ns = replay_previous_odom_measurement_ns_;
     snapshot.align_runs = align_runs_;
     snapshot.max_align_ms = max_align_ms_;
     snapshot.last_profile = last_profile_;

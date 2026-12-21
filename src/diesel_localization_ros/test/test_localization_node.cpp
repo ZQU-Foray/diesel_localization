@@ -3445,12 +3445,23 @@ class C2ReplayScenario {
             return s.stamp_ns == stamp(milliseconds_).nanoseconds() && s.state == state && s.pose_valid == valid;
         }, 700ms)) << harness_.last_state().reason;
     }
-    void expect_reset() {
-        ASSERT_NO_FATAL_FAILURE(observe(LocalizationState::STATE_INITIALIZING, false));
+    void expect_reset(int previous_forward_odom_ms = 0) {
+        const auto expected_state = previous_forward_odom_ms > 0 ? LocalizationState::STATE_LOST :
+                                                                   LocalizationState::STATE_INITIALIZING;
+        ASSERT_NO_FATAL_FAILURE(observe(expected_state, false));
         const auto d = harness_.diagnostics();
         EXPECT_GT(d.replay_epoch, 0U);
         EXPECT_EQ(d.replay_epoch_start_ns, stamp(milliseconds_).nanoseconds());
-        EXPECT_EQ(d.last_odom_measurement_ns, 0);
+        EXPECT_EQ(d.replay_current_odom_measurement_ns, 0);
+        EXPECT_EQ(d.last_odom_measurement_ns, stamp(previous_forward_odom_ms).nanoseconds());
+        EXPECT_EQ(d.replay_previous_odom_measurement_ns, stamp(previous_forward_odom_ms).nanoseconds());
+        if (previous_forward_odom_ms > 0) {
+            EXPECT_EQ(harness_.last_state().reason, "odometry stale: node clock discontinuity or rate mismatch");
+            std::printf("C2_FORWARD_FAULT previous_odom=%" PRId64 " current_odom=%" PRId64
+                        " state=%u valid=%d\n", d.replay_previous_odom_measurement_ns,
+                        d.replay_current_odom_measurement_ns, static_cast<unsigned>(harness_.last_state().state),
+                        harness_.last_state().pose_valid);
+        }
         EXPECT_EQ(d.last_cloud_measurement_ns, 0);
         EXPECT_EQ(d.last_cloud_arrival_steady_ns, 0);
         EXPECT_EQ(d.last_cloud_processed_steady_ns, 0);
@@ -3517,12 +3528,13 @@ TEST(LocalizationNodeTest, C2ReplayForwardSeekClearsHistoryAndRewarms) {
     ASSERT_NO_FATAL_FAILURE(s.frame(10100, 3.0, LocalizationState::STATE_OK, true));
     ASSERT_NO_FATAL_FAILURE(s.wait_tf(10100, 0.0));
     ASSERT_NO_FATAL_FAILURE(s.clock(20000));
-    ASSERT_NO_FATAL_FAILURE(s.expect_reset());
+    ASSERT_NO_FATAL_FAILURE(s.expect_reset(10100));
     const auto before = s.harness().diagnostics();
     s.odom(10100, 99.0); s.cloud(10100); // Delayed packets from the earlier epoch.
     ASSERT_TRUE(s.harness().wait_until([&] { return s.harness().diagnostics().odom_received > before.odom_received; }, 700ms));
     std::this_thread::sleep_for(250ms);
     EXPECT_EQ(s.harness().diagnostics().odom_processed, before.odom_processed);
+    EXPECT_EQ(s.harness().diagnostics().replay_current_odom_measurement_ns, 0);
     EXPECT_EQ(s.harness().diagnostics().last_cloud_measurement_ns, 0);
     EXPECT_EQ(s.harness().diagnostics().align_runs, before.align_runs);
     ASSERT_NO_FATAL_FAILURE(s.frame(20000, 4.0, LocalizationState::STATE_INITIALIZING, false));

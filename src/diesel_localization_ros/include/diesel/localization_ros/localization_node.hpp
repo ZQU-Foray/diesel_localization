@@ -124,6 +124,9 @@ class LocalizationNode : public rclcpp::Node {
         std::uint64_t replay_epoch{0};
         std::int64_t replay_epoch_start_ns{0};
         std::uint64_t replay_rejected_stamps{0};
+        /// F3 前跳归因保留上一量测的诊断戳；该戳不属于可配对的新段历史。
+        std::int64_t replay_current_odom_measurement_ns{0};
+        std::int64_t replay_previous_odom_measurement_ns{0};
         /// 实际发生的配准次数，无论后端是真配准还是注入的桩。
         std::uint64_t align_runs{0};
         /// 单次配准耗时峰值（毫秒，steady_clock）。
@@ -285,6 +288,7 @@ class LocalizationNode : public rclcpp::Node {
     diesel::localization_map::ResidualClusterer clusterer_;
     diesel::localization::HealthMonitor health_;
     /// 融合层滤波（decision.md D24）。默认关闭，关闭时位姿更新与改造前完全一致。
+    diesel::localization::PoseEkfConfig filter_config_;
     diesel::localization::PoseEkf pose_filter_;
     diesel::localization::HealthConfig health_config_;
     diesel::localization::PoseSourcePolicy policy_{diesel::localization::PoseSourcePolicy::kAuto};
@@ -292,9 +296,10 @@ class LocalizationNode : public rclcpp::Node {
 
     /// C2：ROS 时钟回调只发原子通知，状态锁下观察并隔离回放代际，避免时钟锁反向等待。
     std::int64_t synchronize_clock_locked();
-    void reset_replay_epoch_locked(std::int64_t now_ns);
+    void reset_replay_epoch_locked(std::int64_t now_ns, bool forward_jump);
     bool replay_stamp_allowed_locked(std::int64_t stamp_ns, std::int64_t now_ns);
     std::atomic<std::uint64_t> clock_jump_notifications_{0};
+    std::atomic<bool> clock_jump_forward_{false};
     rclcpp::JumpHandler::SharedPtr clock_jump_handler_;
     std::uint64_t observed_clock_notifications_{0};
     bool using_sim_time_{false};
@@ -304,6 +309,7 @@ class LocalizationNode : public rclcpp::Node {
     std::uint64_t replay_epoch_{0};
     std::int64_t replay_epoch_start_ns_{0};
     std::uint64_t replay_rejected_stamps_{0};
+    std::int64_t replay_previous_odom_measurement_ns_{0};
 
     std::mutex mutex_;
     std::shared_ptr<const diesel::localization_map::PointCloud> latest_cloud_;
