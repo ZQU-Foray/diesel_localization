@@ -416,6 +416,11 @@ std::int64_t LocalizationNode::synchronize_clock_locked() {
         using_sim_time_ = sim_time;
         reset_replay_epoch_locked(now_ns);
     }
+    if (replay_epoch_waiting_clock_ && now_ns > 0) {
+        replay_epoch_start_ns_ = now_ns;
+        replay_epoch_waiting_clock_ = false;
+    }
+    clock_has_seen_positive_time_ = clock_has_seen_positive_time_ || now_ns > 0;
     clock_source_active_ = source_active;
     observed_clock_notifications_ = notifications;
     return now_ns;
@@ -423,7 +428,10 @@ std::int64_t LocalizationNode::synchronize_clock_locked() {
 
 void LocalizationNode::reset_replay_epoch_locked(std::int64_t now_ns) {
     ++replay_epoch_;
-    replay_epoch_start_ns_ = now_ns;
+    // 第一次建立正的回放时钟以前没有旧代际数据，允许 C1 的合法启动前包围样本。
+    // 已有时间基准后的真正切段必须以新时钟起点隔离；切换中为零则等待首个正值。
+    replay_epoch_start_ns_ = clock_has_seen_positive_time_ ? now_ns : 0;
+    replay_epoch_waiting_clock_ = clock_has_seen_positive_time_ && now_ns <= 0;
     odom_history_.clear();
     latest_cloud_.reset();
     latest_cloud_stamp_ns_ = 0;

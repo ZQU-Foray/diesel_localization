@@ -299,6 +299,8 @@ class LocalizationNode : public rclcpp::Node {
     std::uint64_t observed_clock_notifications_{0};
     bool using_sim_time_{false};
     bool clock_source_active_{false};
+    bool clock_has_seen_positive_time_{false};
+    bool replay_epoch_waiting_clock_{false};
     std::uint64_t replay_epoch_{0};
     std::int64_t replay_epoch_start_ns_{0};
     std::uint64_t replay_rejected_stamps_{0};

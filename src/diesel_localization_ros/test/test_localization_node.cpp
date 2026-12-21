@@ -1628,9 +1628,17 @@ class ExplicitRecoveryScenario {
 
     void set_time(int milliseconds) {
         const auto clock = harness_.node().get_clock();
+        const auto target = stamp(milliseconds).nanoseconds();
+        auto current = clock->now().nanoseconds();
         std::lock_guard<std::mutex> lock(clock->get_clock_mutex());
-        ASSERT_EQ(rcl_set_ros_time_override(clock->get_clock_handle(), stamp(milliseconds).nanoseconds()),
-                  RCL_RET_OK);
+        // F6 模拟同一时段内连续断流，而不是 C2 回放 seek。按原 100 ms 输入节拍推进
+        // 受控时钟到同一个截止戳，确保超时仍由 F6 健康契约触发。
+        constexpr std::int64_t kStepNs = 100'000'000;
+        while (current > 0 && target - current > kStepNs) {
+            current += kStepNs;
+            ASSERT_EQ(rcl_set_ros_time_override(clock->get_clock_handle(), current), RCL_RET_OK);
+        }
+        ASSERT_EQ(rcl_set_ros_time_override(clock->get_clock_handle(), target), RCL_RET_OK);
     }
 
     void observe(int milliseconds) {
