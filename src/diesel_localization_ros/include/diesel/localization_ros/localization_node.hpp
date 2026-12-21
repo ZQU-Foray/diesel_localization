@@ -112,6 +112,18 @@ class LocalizationNode : public rclcpp::Node {
         /// 最近接纳进入点云缓存的量测戳和有效点云接收时刻。
         std::int64_t last_cloud_measurement_ns{0};
         std::int64_t last_cloud_received_ros_ns{0};
+        /// C2：有效云的回调进入、处理完成，以及输出发布时刻分别记录。
+        std::int64_t last_cloud_arrival_steady_ns{0};
+        std::int64_t last_cloud_processed_steady_ns{0};
+        std::int64_t last_state_published_ros_ns{0};
+        std::int64_t last_state_published_steady_ns{0};
+        std::int64_t last_tf_published_ros_ns{0};
+        std::int64_t last_tf_published_steady_ns{0};
+        std::int64_t last_tf_measurement_ns{0};
+        /// 显式 ROS 回放时钟切段代际、观察到的起点及拒绝戳计数。
+        std::uint64_t replay_epoch{0};
+        std::int64_t replay_epoch_start_ns{0};
+        std::uint64_t replay_rejected_stamps{0};
         /// 实际发生的配准次数，无论后端是真配准还是注入的桩。
         std::uint64_t align_runs{0};
         /// 单次配准耗时峰值（毫秒，steady_clock）。
@@ -208,9 +220,10 @@ class LocalizationNode : public rclcpp::Node {
     /// @param timeout 等待上限：点云用 100 ms 容忍 TF 晚到；里程计 200 Hz，用 0（不阻塞）。
     bool lookup_base_from(const std::string& child_frame, const rclcpp::Time& time,
                           std::chrono::milliseconds timeout, Eigen::Isometry3d* base_from_child,
-                          std::string& route_error);
+                          std::string& route_error, std::uint64_t replay_epoch);
     /// TF 查询失败时在状态锁内记录该路故障并中断在途/待配准帧（D80）。
-    void record_tf_failure(std::string& route_error, const std::string& error);
+    void record_tf_failure(std::string& route_error, const std::string& error,
+                           std::uint64_t replay_epoch);
     /// 合并尚未恢复的两路故障，调用方须持有 mutex_。
     std::string tf_failure_reason_locked() const;
     /// 雷达位姿是否还新鲜（`lidar_timeout_sec` 内收到过点云）。调用方须持有 `mutex_`。
@@ -277,11 +290,31 @@ class LocalizationNode : public rclcpp::Node {
     diesel::localization::PoseSourcePolicy policy_{diesel::localization::PoseSourcePolicy::kAuto};
     diesel::localization::PoseSource active_source_{diesel::localization::PoseSource::kUnknown};
 
+    /// C2：ROS 时钟回调只发原子通知，状态锁下观察并隔离回放代际，避免时钟锁反向等待。
+    std::int64_t synchronize_clock_locked();
+    void reset_replay_epoch_locked(std::int64_t now_ns);
+    bool replay_stamp_allowed_locked(std::int64_t stamp_ns, std::int64_t now_ns);
+    std::atomic<std::uint64_t> clock_jump_notifications_{0};
+    rclcpp::JumpHandler::SharedPtr clock_jump_handler_;
+    std::uint64_t observed_clock_notifications_{0};
+    bool using_sim_time_{false};
+    bool clock_source_active_{false};
+    std::uint64_t replay_epoch_{0};
+    std::int64_t replay_epoch_start_ns_{0};
+    std::uint64_t replay_rejected_stamps_{0};
+
     std::mutex mutex_;
     std::shared_ptr<const diesel::localization_map::PointCloud> latest_cloud_;
     std::int64_t latest_cloud_stamp_ns_{0};
     /// 最近一帧点云的节点接收时刻（ns）。用于判定激光断流，避免依赖消息时间戳。
     std::int64_t last_cloud_rx_ns_{0};
+    std::int64_t last_cloud_arrival_steady_ns_{0};
+    std::int64_t last_cloud_processed_steady_ns_{0};
+    std::int64_t last_state_published_ros_ns_{0};
+    std::int64_t last_state_published_steady_ns_{0};
+    std::int64_t last_tf_published_ros_ns_{0};
+    std::int64_t last_tf_published_steady_ns_{0};
+    std::int64_t last_tf_measurement_ns_{0};
     struct PendingCloud {
         std::shared_ptr<const diesel::localization_map::PointCloud> points;
         std::int64_t stamp_ns;

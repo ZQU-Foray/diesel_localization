@@ -93,6 +93,7 @@ install(
 
 if(BUILD_TESTING)
     find_package(ament_cmake_gtest REQUIRED)
+    find_package(rosgraph_msgs REQUIRED)
 
     function(diesel_add_test name source)
         ament_add_gtest(${name} ${source})
@@ -109,6 +110,7 @@ if(BUILD_TESTING)
         TIMEOUT 180
     )
     target_link_libraries(test_localization_node ${PROJECT_NAME}_lib)
+    ament_target_dependencies(test_localization_node rosgraph_msgs)
     # 生产参数夹具（D63，评审意见 3）：用例必须从 sentry.yaml 实物读生产值，不能再手抄。
     # 路径在配置期由 CMake 解析成绝对路径注入，不依赖运行时 cwd，也不走 ament 资源路径
     # ——sentry.yaml 的权威出处是 bringup 包，而 ament 前缀只含「已安装」的那一份，

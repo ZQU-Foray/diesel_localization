@@ -25,6 +25,7 @@
     <depend>diesel_localization_map</depend>
 
     <test_depend>ament_cmake_gtest</test_depend>
+    <test_depend>rosgraph_msgs</test_depend>
 
     <member_of_group>rosidl_interface_packages</member_of_group>
 

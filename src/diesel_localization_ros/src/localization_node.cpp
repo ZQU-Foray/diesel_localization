@@ -256,6 +256,22 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
 
     load_map();
 
+    // 回放任意回退、时钟源切换，或一次前跳达到现有失锁时限，都开启新代际（D90）。
+    // post callback 可能持有 ROS 时钟锁，不能在其中访问节点状态锁或 now()。
+    using_sim_time_ = get_parameter("use_sim_time").as_bool();
+    clock_source_active_ = get_clock()->ros_time_is_active();
+    rcl_jump_threshold_t threshold{};
+    threshold.on_clock_change = true;
+    threshold.min_backward.nanoseconds = -1;
+    const double forward_ns = health_config_.lost_timeout_sec * 1e9;
+    if (std::isfinite(forward_ns) && forward_ns > 0.0 &&
+        forward_ns < static_cast<double>(std::numeric_limits<std::int64_t>::max())) {
+        threshold.min_forward.nanoseconds = static_cast<std::int64_t>(std::ceil(forward_ns));
+    }
+    clock_jump_handler_ = get_clock()->create_jump_callback(
+        [this] { clock_jump_notifications_.fetch_add(1); },
+        [this](const rcl_time_jump_t&) { clock_jump_notifications_.fetch_add(1); }, threshold);
+
     state_timer_ =
         create_wall_timer(std::chrono::duration<double>(1.0 / std::max(1.0, state_rate)),
                           std::bind(&LocalizationNode::on_state_timer, this), publish_group_);
@@ -296,6 +312,7 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
 }
 
 LocalizationNode::~LocalizationNode() {
+    clock_jump_handler_.reset();
     input_tf_stop_.store(true);
     input_tf_executor_->cancel();
     if (input_tf_thread_.joinable()) {
@@ -380,8 +397,93 @@ void LocalizationNode::mark_map_unavailable(const std::string& reason) {
     health_status_ = health_.enter_lost("map unavailable: " + reason, now().nanoseconds());
 }
 
+std::int64_t LocalizationNode::synchronize_clock_locked() {
+    const bool sim_time = get_parameter("use_sim_time").as_bool();
+    const bool replay_path = sim_time || using_sim_time_ || replay_epoch_ != 0;
+    std::uint64_t notifications;
+    std::int64_t now_ns;
+    bool source_active;
+    do {
+        notifications = clock_jump_notifications_.load();
+        source_active = get_clock()->ros_time_is_active();
+        // 参数请求与 TimeSource 实际切换不必同时发生，中间没有共同可用时钟。
+        now_ns = replay_path && sim_time != source_active ? 0 : now().nanoseconds();
+    } while (notifications % 2 != 0 || notifications != clock_jump_notifications_.load());
+    // 只有显式启用 /clock 的回放或 source 切换才开启新启动代际。
+    // 普通墙钟异常继续遵守 F3/F6 的失锁及显式恢复契约。
+    if (sim_time != using_sim_time_ || (replay_path && source_active != clock_source_active_) ||
+        (sim_time && notifications != observed_clock_notifications_)) {
+        using_sim_time_ = sim_time;
+        reset_replay_epoch_locked(now_ns);
+    }
+    clock_source_active_ = source_active;
+    observed_clock_notifications_ = notifications;
+    return now_ns;
+}
+
+void LocalizationNode::reset_replay_epoch_locked(std::int64_t now_ns) {
+    ++replay_epoch_;
+    replay_epoch_start_ns_ = now_ns;
+    odom_history_.clear();
+    latest_cloud_.reset();
+    latest_cloud_stamp_ns_ = 0;
+    last_cloud_rx_ns_ = 0;
+    last_cloud_arrival_steady_ns_ = 0;
+    last_cloud_processed_steady_ns_ = 0;
+    pending_clouds_.clear();
+    matched_cloud_.reset();
+    pending_relocalization_.reset();
+    last_relocalize_request_ns_ = 0;
+    last_odom_ns_ = 0;
+    has_odom_ = false;
+    last_odom_arrival_steady_ns_.store(0);
+    last_odom_processed_steady_ns_ = 0;
+    last_odom_processed_ros_ns_ = 0;
+    last_odom_processing_delay_sec_ = 0.0;
+    last_valid_ns_ = 0;
+    last_external_ns_ = 0;
+    has_current_external_correction_ = false;
+    accepted_correction_ = CorrectionMetadata{};
+    last_registration_accepted_ = false;
+    correction_tf_stamp_ns_ = 0;
+    last_tf_measurement_ns_ = 0;
+    last_tf_published_ros_ns_ = 0;
+    last_tf_published_steady_ns_ = 0;
+    odom_to_base_.setIdentity();
+    map_to_base_.setIdentity();
+    map_to_odom_.setIdentity();
+    pose_filter_.reset(map_to_odom_);
+    cloud_tf_error_.clear();
+    odometry_tf_error_.clear();
+    // BufferCore::clear 清除动态历史；静态外参与地图不随回放时刻变化。
+    tf_buffer_.clear();
+    health_.reset();
+    health_status_ = diesel::localization::HealthStatus{};
+    health_status_.state = diesel::localization::HealthState::kInitializing;
+    health_status_.reason = "replay clock epoch changed";
+    initialization_first_failure_.clear();
+    initialization_measurement_wait_.clear();
+    initialization_current_reason_ = health_status_.reason;
+    active_source_ = diesel::localization::PoseSource::kUnknown;
+    RCLCPP_WARN(get_logger(), "回放时钟切段: epoch=%llu start_ns=%lld use_sim_time=%d",
+                static_cast<unsigned long long>(replay_epoch_), static_cast<long long>(now_ns),
+                using_sim_time_);
+}
+
+bool LocalizationNode::replay_stamp_allowed_locked(std::int64_t stamp_ns, std::int64_t now_ns) {
+    // 一旦显式切段，新的数据必须处于观察到的新时钟区间。不猜测上游的时钟偏移。
+    if ((!using_sim_time_ && replay_epoch_ == 0) ||
+        (now_ns > 0 && stamp_ns >= replay_epoch_start_ns_ && stamp_ns <= now_ns)) {
+        return true;
+    }
+    ++replay_rejected_stamps_;
+    return false;
+}
+
 void LocalizationNode::on_input_tf(const tf2_msgs::msg::TFMessage::ConstSharedPtr& message,
                                    bool is_static) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto now_ns = synchronize_clock_locked();
     for (const auto& transform : message->transforms) {
         const auto& parent = transform.header.frame_id;
         const auto& child = transform.child_frame_id;
@@ -389,6 +491,13 @@ void LocalizationNode::on_input_tf(const tf2_msgs::msg::TFMessage::ConstSharedPt
         if ((parent == map_frame_ && child == odom_frame_) ||
             (parent == odom_frame_ && child == map_frame_)) {
             continue;
+        }
+        if (!is_static && (using_sim_time_ || replay_epoch_ != 0)) {
+            std::int64_t stamp_ns = 0;
+            if (!to_timestamp_ns(transform.header.stamp, &stamp_ns) ||
+                !replay_stamp_allowed_locked(stamp_ns, now_ns)) {
+                continue;
+            }
         }
         try {
             tf_buffer_.setTransform(transform, "input_tf", is_static);
@@ -405,34 +514,45 @@ bool LocalizationNode::lookup_input_transform(const std::string& target_frame,
                                                std::chrono::milliseconds timeout,
                                                Eigen::Isometry3d* target_from_source,
                                                std::string* error) {
-    try {
-        const auto stamped = tf_buffer_.lookupTransform(target_frame, source_frame, time, timeout);
-        geometry_msgs::msg::Pose pose;
-        pose.position.x = stamped.transform.translation.x;
-        pose.position.y = stamped.transform.translation.y;
-        pose.position.z = stamped.transform.translation.z;
-        pose.orientation = stamped.transform.rotation;
-        if (to_isometry(pose, target_from_source)) {
-            return true;
+    // 查的是量测时刻的 TF，但阻塞上限是处理等待时间：/clock 暂停时也必须到期。
+    // 仍沿用调用者的等待上限（点云 100 ms、里程计 0）；按 TF2 的 10 ms 节拍重查。
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    do {
+        try {
+            const auto stamped = tf_buffer_.lookupTransform(target_frame, source_frame, time,
+                                                             std::chrono::milliseconds(0));
+            geometry_msgs::msg::Pose pose;
+            pose.position.x = stamped.transform.translation.x;
+            pose.position.y = stamped.transform.translation.y;
+            pose.position.z = stamped.transform.translation.z;
+            pose.orientation = stamped.transform.rotation;
+            if (to_isometry(pose, target_from_source)) {
+                return true;
+            }
+            *error = "TF 位姿无效";
+            return false;
+        } catch (const tf2::TransformException& exception) {
+            *error = exception.what();
         }
-        *error = "TF 位姿无效";
-    } catch (const tf2::TransformException& exception) {
-        *error = exception.what();
-    }
-    return false;
+        const auto current = std::chrono::steady_clock::now();
+        if (current >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_until(std::min(deadline, current + std::chrono::milliseconds(10)));
+    } while (true);
 }
 
 bool LocalizationNode::lookup_base_from(const std::string& child_frame, const rclcpp::Time& time,
                                         std::chrono::milliseconds timeout,
                                         Eigen::Isometry3d* base_from_child,
-                                        std::string& route_error) {
+                                        std::string& route_error, std::uint64_t replay_epoch) {
     std::string error;
     const bool found = lookup_input_transform(base_frame_, child_frame, time, timeout,
                                               base_from_child, &error);
     if (!found) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "TF %s->%s 失败: %s",
                              child_frame.c_str(), base_frame_.c_str(), error.c_str());
-        record_tf_failure(route_error, base_frame_ + "<-" + child_frame + ": " + error);
+        record_tf_failure(route_error, base_frame_ + "<-" + child_frame + ": " + error, replay_epoch);
     }
     return found;
 }
@@ -451,14 +571,18 @@ std::string LocalizationNode::tf_failure_reason_locked() const {
     return reason.empty() ? reason : "tf unavailable: " + reason;
 }
 
-void LocalizationNode::record_tf_failure(std::string& route_error, const std::string& error) {
+void LocalizationNode::record_tf_failure(std::string& route_error, const std::string& error,
+                                        std::uint64_t replay_epoch) {
     std::lock_guard<std::mutex> lock(mutex_);
+    const auto now_ns = synchronize_clock_locked();
+    if (replay_epoch != replay_epoch_) {
+        return;
+    }
     route_error = error;
     ++tf_fault_epoch_;
     // 不能让故障之前的配准在恢复之后提交，也不能跨故障累积启动预热。
     matched_cloud_.reset();
     pending_clouds_.clear();
-    const auto now_ns = now().nanoseconds();
     const auto source = diesel::localization::select_pose_source(
         policy_, lidar_available_locked(now_ns), external_stamp_is_fresh(last_external_ns_, now_ns));
     if (has_map_ && policy_ != diesel::localization::PoseSourcePolicy::kExternal &&
@@ -471,6 +595,7 @@ void LocalizationNode::record_tf_failure(std::string& route_error, const std::st
 }
 
 void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstSharedPtr cloud) {
+    const auto arrival_ns = steady_now_ns();
     std::string error;
     if (!validate_header(cloud->header, nullptr, &error)) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "丢弃无效点云: %s", error.c_str());
@@ -479,6 +604,15 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
     std::int64_t stamp_ns = 0;
     if (!to_timestamp_ns(cloud->header.stamp, &stamp_ns)) {
         return;
+    }
+    std::uint64_t replay_epoch;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto now_ns = synchronize_clock_locked();
+        if (!replay_stamp_allowed_locked(stamp_ns, now_ns)) {
+            return;
+        }
+        replay_epoch = replay_epoch_;
     }
     const auto profile_begin = std::chrono::steady_clock::now();
     diesel::localization_map::PointCloud points = to_point_cloud(*cloud, &error);
@@ -498,7 +632,7 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
     if (cloud->header.frame_id != base_frame_) {
         if (!lookup_base_from(cloud->header.frame_id, rclcpp::Time(cloud->header.stamp),
                               std::chrono::milliseconds(100), &base_from_cloud,
-                              cloud_tf_error_)) {
+                              cloud_tf_error_, replay_epoch)) {
             return;
         }
     }
@@ -536,11 +670,17 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
+    const auto now_ns = synchronize_clock_locked();
+    if (replay_epoch != replay_epoch_ || !replay_stamp_allowed_locked(stamp_ns, now_ns)) {
+        return;
+    }
     latest_cloud_ = std::make_shared<const diesel::localization_map::PointCloud>(std::move(points));
     latest_cloud_stamp_ns_ = stamp_ns;
     // 激光活性用“接收时刻”判定，不用消息 stamp：实车驱动的时间戳可能与节点时钟不同源
     // （use_sim_time、传感器上电时刻），跨时钟域比较会把健康状态直接判成断流。
-    last_cloud_rx_ns_ = now().nanoseconds();
+    last_cloud_rx_ns_ = now_ns;
+    last_cloud_arrival_steady_ns_ = arrival_ns;
+    last_cloud_processed_steady_ns_ = steady_now_ns();
     // 调用前采集的云即使后来才进回调，也不能作为新人工初值的配准量测。
     if (last_relocalize_request_ns_ > 0 && stamp_ns <= last_relocalize_request_ns_) {
         return;
@@ -589,6 +729,15 @@ void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr
     if (!to_timestamp_ns(odometry->header.stamp, &stamp_ns)) {
         return;
     }
+    std::uint64_t replay_epoch;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto now_ns = synchronize_clock_locked();
+        if (!replay_stamp_allowed_locked(stamp_ns, now_ns)) {
+            return;
+        }
+        replay_epoch = replay_epoch_;
+    }
     Eigen::Isometry3d parent_from_child;
     if (!to_isometry(odometry->pose.pose, &parent_from_child)) {
         return;
@@ -612,7 +761,7 @@ void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr
     Eigen::Isometry3d base_from_child = Eigen::Isometry3d::Identity();
     if (child_frame != base_frame_ &&
         !lookup_base_from(child_frame, time, std::chrono::milliseconds(0), &base_from_child,
-                          odometry_tf_error_)) {
+                          odometry_tf_error_, replay_epoch)) {
         return;
     }
     // T(odom←base) = T(odom←parent) · T(parent←child) · T(base←child)⁻¹（D74）。
@@ -623,6 +772,10 @@ void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
+    const auto now_ns = synchronize_clock_locked();
+    if (replay_epoch != replay_epoch_ || !replay_stamp_allowed_locked(stamp_ns, now_ns)) {
+        return;
+    }
     odometry_tf_error_.clear();
     // 两次配准之间协方差随时间长大：里程计外推越久，下一帧量测就该越被重视。
     if (last_odom_ns_ > 0 && stamp_ns > last_odom_ns_) {
@@ -644,9 +797,10 @@ void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr
     ++odom_processed_;
     match_relocalization_locked();
     match_pending_clouds_locked(std::chrono::steady_clock::now());
-    match_external_correction_locked(now().nanoseconds());
+    match_external_correction_locked(now_ns);
+    last_odom_arrival_steady_ns_.store(arrival_ns);
     last_odom_processed_steady_ns_ = steady_now_ns();
-    last_odom_processed_ros_ns_ = now().nanoseconds();
+    last_odom_processed_ros_ns_ = now_ns;
     last_odom_processing_delay_sec_ =
         static_cast<double>(last_odom_processed_steady_ns_ - arrival_ns) / 1e9;
     // 消息年龄包含传感器时基和上游传输，只保留峰值作历史统计。
@@ -728,6 +882,15 @@ void LocalizationNode::on_external_pose(
     if (!to_timestamp_ns(pose->header.stamp, &stamp_ns)) {
         return;
     }
+    std::uint64_t replay_epoch;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto now_ns = synchronize_clock_locked();
+        if (!replay_stamp_allowed_locked(stamp_ns, now_ns)) {
+            return;
+        }
+        replay_epoch = replay_epoch_;
+    }
     Eigen::Isometry3d map_to_base;
     if (!to_isometry(pose->pose.pose, &map_to_base)) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
@@ -747,8 +910,9 @@ void LocalizationNode::on_external_pose(
     sample.fitness = 0.0;
 
     std::lock_guard<std::mutex> lock(mutex_);
-    const std::int64_t now_ns = now().nanoseconds();
-    if (!has_map_ || stamp_ns <= last_external_ns_ || stamp_ns <= last_relocalize_request_ns_ ||
+    const std::int64_t now_ns = synchronize_clock_locked();
+    if (replay_epoch != replay_epoch_ || !replay_stamp_allowed_locked(stamp_ns, now_ns) ||
+        !has_map_ || stamp_ns <= last_external_ns_ || stamp_ns <= last_relocalize_request_ns_ ||
         !external_stamp_is_fresh(stamp_ns, now_ns)) {
         return;
     }
@@ -825,7 +989,7 @@ void LocalizationNode::match_external_correction_locked(std::int64_t now_ns) {
 
 bool LocalizationNode::lidar_available_locked(std::int64_t now_ns) const {
     // 「可用」= 时限内收到过点云。不用配准队列：配准消费掉它之后雷达仍然是活的。
-    if (last_cloud_rx_ns_ <= 0) {
+    if (last_cloud_rx_ns_ <= 0 || last_cloud_rx_ns_ > now_ns) {
         return false;
     }
     if (health_config_.lidar_timeout_sec <= 0.0) {
@@ -956,8 +1120,10 @@ void LocalizationNode::on_align_timer() {
     std::uint64_t external_epoch = 0;
     std::uint64_t relocalization_epoch = 0;
     std::uint64_t tf_fault_epoch = 0;
+    std::uint64_t replay_epoch = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        synchronize_clock_locked();
         match_pending_clouds_locked(std::chrono::steady_clock::now());
         if (!has_map_ || !matched_cloud_ || !cloud_tf_error_.empty() ||
             !odometry_tf_error_.empty()) {
@@ -982,6 +1148,7 @@ void LocalizationNode::on_align_timer() {
         external_epoch = external_correction_epoch_;
         relocalization_epoch = relocalization_epoch_;
         tf_fault_epoch = tf_fault_epoch_;
+        replay_epoch = replay_epoch_;
         cloud = *matched_cloud_->cloud.points;
         frame_profile = matched_cloud_->cloud.profile;
         odom_to_base_at_cloud = matched_cloud_->odom_to_base;
@@ -1034,6 +1201,7 @@ void LocalizationNode::on_align_timer() {
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
+    const auto now_ns = synchronize_clock_locked();
     ++align_runs_;
     if (profile_enabled_) {
         // 仅在实际后端返回后汇总同一消费帧；被覆盖、超时、无效和未配对云不混入分母。
@@ -1061,7 +1229,8 @@ void LocalizationNode::on_align_timer() {
         max_align_ms_ = align_ms;
     }
     if (external_epoch != external_correction_epoch_ ||
-        relocalization_epoch != relocalization_epoch_ || tf_fault_epoch != tf_fault_epoch_) {
+        relocalization_epoch != relocalization_epoch_ || tf_fault_epoch != tf_fault_epoch_ ||
+        replay_epoch != replay_epoch_) {
         // 外部接管、人工重定位或 TF 故障之前启动的配准，不得改写校正、预热或质量。
         return;
     }
@@ -1075,7 +1244,7 @@ void LocalizationNode::on_align_timer() {
     sample.condition_number = observability_enabled ? observability.condition_number : 0.0;
     sample.unobservable_count = observability_enabled ? observability.unobservable_count : 0;
     // 配准已结束并重新持锁：健康判活用现在的最新有效里程计，校正仍用开算时的同云戳快照。
-    update_lidar_health_locked(sample, now().nanoseconds());
+    update_lidar_health_locked(sample, now_ns);
     if (!health_.ever_ok()) {
         if (health_status_.state == diesel::localization::HealthState::kLost) {
             record_initialization_failure_locked(health_status_.reason);
@@ -1135,7 +1304,7 @@ void LocalizationNode::on_align_timer() {
 
 void LocalizationNode::publish_state() {
     std::lock_guard<std::mutex> lock(mutex_);
-    const std::int64_t now_ns = now().nanoseconds();
+    const std::int64_t now_ns = synchronize_clock_locked();
     // 位姿源每拍重算（decision.md D38）：`select_pose_source()` 回答的是「此刻哪条源可用」，
     // 不是「历史上谁接管过」。父提交只在收到外部位姿时改一次 active_source_，雷达恢复后
     // 也翻不回来，`pose_source: auto` 于是退化成「谁先到谁永久接管」。
@@ -1245,11 +1414,17 @@ void LocalizationNode::publish_state() {
     uncertainty.inlier_ratio = accepted_correction_.sample.inlier_ratio;
     uncertainty.unobservable_fraction = accepted_correction_.unobservable_fraction;
     uncertainty.unobservable_scale = unobservable_noise_scale_;
+    if (using_sim_time_ && clock_jump_notifications_.load() != observed_clock_notifications_) {
+        return; // 跳变开始后，下一拍必须先隔离旧代际。
+    }
     state_pub_->publish(to_msg_state(status, pose, active_source_, now_ns, uncertainty));
+    last_state_published_ros_ns_ = now_ns;
+    last_state_published_steady_ns_ = steady_now_ns();
 }
 
 void LocalizationNode::publish_tf() {
     std::lock_guard<std::mutex> lock(mutex_);
+    const auto now_ns = synchronize_clock_locked();
     // 只放行 OK / DEGRADED（decision.md D36）：闸门原来写成「非 LOST」，等于把
     // `INITIALIZING` 也算成可信——可那时还没有任何一帧配准证据，发出去的
     // `map → odom` 只能是构造时那个恒等矩阵。README 健康契约要求「LOST 停发」，
@@ -1263,7 +1438,6 @@ void LocalizationNode::publish_tf() {
          !cloud_tf_error_.empty())) {
         return;
     }
-    const auto now_ns = now().nanoseconds();
     if (accepted_correction_.source == diesel::localization::PoseSource::kExternalOdom) {
         if (!external_stamp_is_fresh(correction_tf_stamp_ns_, now_ns)) {
             return;
@@ -1286,7 +1460,13 @@ void LocalizationNode::publish_tf() {
     message.transform.rotation.y = quaternion.y();
     message.transform.rotation.z = quaternion.z();
     message.transform.rotation.w = quaternion.w();
+    if (using_sim_time_ && clock_jump_notifications_.load() != observed_clock_notifications_) {
+        return;
+    }
     tf_broadcaster_->sendTransform(message);
+    last_tf_published_ros_ns_ = now_ns;
+    last_tf_published_steady_ns_ = steady_now_ns();
+    last_tf_measurement_ns_ = correction_tf_stamp_ns_;
     ++tf_published_;
 }
 
@@ -1304,6 +1484,16 @@ LocalizationNode::Diagnostics LocalizationNode::diagnostics() {
     snapshot.recent_odom_backlog_sec = recent_odom_backlog_locked(steady_now_ns());
     snapshot.last_cloud_measurement_ns = latest_cloud_stamp_ns_;
     snapshot.last_cloud_received_ros_ns = last_cloud_rx_ns_;
+    snapshot.last_cloud_arrival_steady_ns = last_cloud_arrival_steady_ns_;
+    snapshot.last_cloud_processed_steady_ns = last_cloud_processed_steady_ns_;
+    snapshot.last_state_published_ros_ns = last_state_published_ros_ns_;
+    snapshot.last_state_published_steady_ns = last_state_published_steady_ns_;
+    snapshot.last_tf_published_ros_ns = last_tf_published_ros_ns_;
+    snapshot.last_tf_published_steady_ns = last_tf_published_steady_ns_;
+    snapshot.last_tf_measurement_ns = last_tf_measurement_ns_;
+    snapshot.replay_epoch = replay_epoch_;
+    snapshot.replay_epoch_start_ns = replay_epoch_start_ns_;
+    snapshot.replay_rejected_stamps = replay_rejected_stamps_;
     snapshot.align_runs = align_runs_;
     snapshot.max_align_ms = max_align_ms_;
     snapshot.last_profile = last_profile_;
@@ -1335,8 +1525,12 @@ void LocalizationNode::on_obstacle_timer() {
     Eigen::Isometry3d current_map_to_base;
     std::int64_t stamp_ns = 0;
     std::int64_t received_ns = 0;
+    std::int64_t now_ns = 0;
+    std::uint64_t replay_epoch = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        now_ns = synchronize_clock_locked();
+        replay_epoch = replay_epoch_;
         // 聚类处理的是「最近收到的那帧点云」，不是「等待配准的那帧」：配准消费独立的已匹配帧，
         // 聚类仍使用最新收到的点云（audit L6）。
         if (!has_map_ || last_cloud_rx_ns_ <= 0) {
@@ -1351,12 +1545,17 @@ void LocalizationNode::on_obstacle_timer() {
     // 时钟域，传感器时钟与节点时钟差几秒（或上游用仿真时间）时，跨域相减得到的是无意义的差值
     // ——要么把新鲜数据当过期丢掉，要么把过期数据当新鲜用（audit 附带 a）。
     constexpr std::int64_t kObstacleCloudFreshnessNs = 1'000'000'000LL;
-    if (now().nanoseconds() - received_ns > kObstacleCloudFreshnessNs) {
+    if (now_ns - received_ns > kObstacleCloudFreshnessNs || now_ns < received_ns) {
         return;
     }
     const auto in_map = diesel::localization_map::transform_points(cloud, current_map_to_base);
     const auto clusters = clusterer_.cluster(in_map);
-    obstacle_pub_->publish(to_msg_obstacles(clusters, map_frame_, stamp_ns));
+    std::lock_guard<std::mutex> lock(mutex_);
+    synchronize_clock_locked();
+    if (replay_epoch == replay_epoch_ &&
+        (!using_sim_time_ || clock_jump_notifications_.load() == observed_clock_notifications_)) {
+        obstacle_pub_->publish(to_msg_obstacles(clusters, map_frame_, stamp_ns));
+    }
 }
 
 void LocalizationNode::on_relocalize(
@@ -1394,6 +1593,12 @@ void LocalizationNode::on_relocalize(
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        const auto now_ns = synchronize_clock_locked();
+        if ((using_sim_time_ || replay_epoch_ != 0) && now_ns <= 0) {
+            response->accepted = false;
+            response->message = "waiting for ROS replay clock";
+            return;
+        }
         const Eigen::Isometry3d correction = initial * odom_to_base_.inverse();
         if (!diesel::localization::is_finite(correction)) {
             response->accepted = false;
@@ -1401,7 +1606,7 @@ void LocalizationNode::on_relocalize(
             return;
         }
         ++relocalization_epoch_;
-        last_relocalize_request_ns_ = now().nanoseconds();
+        last_relocalize_request_ns_ = now_ns;
         pending_relocalization_ = PendingRelocalization{initial};
         pending_clouds_.clear();
         matched_cloud_.reset();
