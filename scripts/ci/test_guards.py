@@ -216,11 +216,16 @@ def test_params_catches_default_drift_with_descriptor() -> None:
 
 def test_test_config_catches_new_production_switch() -> None:
     # D63 要拦的正是这种漂移：把某个兵种的生产值从代码默认值挪开，却没有配任何用例。
-    # filter_enabled 三个兵种都写 false（= 代码默认值），把它改成 true 就凭空多出一个
-    # 「生产开着、测试从没跑过」的分支——审计 P2-1 的 EKF 全关就是这个形状。
+    # D3 已实际覆盖 EKF 开关；旧反例因此应成为正对照，证明真实覆盖后能通过门禁。
     with _mutated(
         CONFIG_PROBE,
         lambda b: b.replace(b"filter_enabled: false", b"filter_enabled: true", 1),
+    ):
+        assert _run("check_test_config.py") == 0
+    # 量测噪声仍未按生产参数名专项覆盖，改为非默认值必须被同一条棘轮拦住。
+    with _mutated(
+        CONFIG_PROBE,
+        lambda b: b.replace(b"filter_measurement_noise_m: 0.05", b"filter_measurement_noise_m: 0.06", 1),
     ):
         assert _run("check_test_config.py") == 1
 
