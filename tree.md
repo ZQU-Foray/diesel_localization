@@ -76,7 +76,7 @@
 │   │       ├── test_geometry.cpp
 │   │       ├── test_health.cpp
 │   │       ├── test_manifest.cpp
-│   │       ├── test_pose_ekf.cpp
+│   │       ├── test_pose_ekf.cpp                   融合层常值预测、方向增益、D89 非零力臂参考噪声与后验
 │   │       └── test_sha256.cpp
 │   │
 │   ├── diesel_localization_map/         L3 地图与配准，无 ROS

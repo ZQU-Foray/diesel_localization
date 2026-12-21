@@ -190,8 +190,9 @@ const Eigen::Isometry3d& PoseEkf::update_in_basis(
             scales[mode] = config_.unobservable_noise_scale;
         }
     }
-    const Matrix6 noise = scales.asDiagonal() * directions.transpose() * variance.asDiagonal() *
-                          directions * scales.asDiagonal();
+    // 量测噪声与先验都从世界原点移到相同力臂，再在特征基中放大弱模式（D89）。
+    const Matrix6 noise = scales.asDiagonal() * to_basis * variance.asDiagonal() *
+                          to_basis.transpose() * scales.asDiagonal();
     Matrix6 gain = prior * (prior + noise).inverse();
     // 强方向的残差不能通过相关项注入弱方向；弱方向自己的残差保留 D46 的 1% 上限。
     for (int mode = 0; mode < kPoseDofCount; ++mode) {
