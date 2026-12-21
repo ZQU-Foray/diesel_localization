@@ -57,11 +57,13 @@ std::array<double, kPoseDofCount * kPoseDofCount> pose_covariance(const PoseUnce
     for (std::size_t dof = 0; dof < kPoseDofCount; ++dof) {
         const double sigma = dof < 3 ? sigma_position : sigma_rotation;
         double variance = sigma * sigma;
-        // 不可观方向：本帧点云在这些自由度上没有约束，位姿全靠里程计承担，
-        // 因此方差按 `filter_unobservable_noise_scale` 的平方放大（默认 10 倍 → 100 倍方差）。
-        if (!input.observable[dof]) {
-            variance *= scale_squared;
-        }
+        // 协方差要求 map 坐标轴对角项。将特征方向的不确定性投影回坐标轴，
+        // 混合方向按投影平方权重膨胀；完全不可观轴仍按 scale² 放大（D89）。
+        const double fraction = input.observable[dof]
+                                    ? std::clamp(finite_or(input.unobservable_fraction[dof], 1.0),
+                                                 0.0, 1.0)
+                                    : 1.0;
+        variance *= 1.0 + fraction * (scale_squared - 1.0);
         covariance[dof * kPoseDofCount + dof] = variance;
     }
     return covariance;

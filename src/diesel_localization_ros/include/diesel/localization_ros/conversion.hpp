@@ -62,6 +62,8 @@ struct PoseUncertainty {
     /// 不可观方向的「标准差倍数」，取自 ROS 参数 `filter_unobservable_noise_scale`。
     /// 语义是标准差倍数，落到方差上是平方关系。
     double unobservable_scale{1.0};
+    /// 不可观子空间在每个坐标轴上的占比（0..1）；兼容按轴的布尔掩码。
+    std::array<double, kPoseDofCount> unobservable_fraction{};
 };
 
 /// 由不确定性输入算出 `PoseWithCovariance::covariance` 的 36 个值（行主序 6×6）。

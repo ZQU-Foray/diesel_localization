@@ -5,6 +5,7 @@
 
 #include "diesel/localization/pose_ekf.hpp"
 
+#include <Eigen/Eigenvalues>
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -218,4 +219,42 @@ TEST(PoseEkf, RotationResidualTakesShortWayAround) {
 }
 
 } // namespace
+TEST(PoseEkf, D3ObliqueBasisKeepsWeakModeGainCappedAndCovarianceValid) {
+    PoseEkf ekf(enabled_config());
+    Eigen::Isometry3d initial = Eigen::Isometry3d::Identity();
+    initial.translation() = Eigen::Vector3d(3.0, -2.0, 0.5);
+    ekf.reset(initial);
+    Eigen::Matrix<double, kPoseDofCount, kPoseDofCount> basis =
+        Eigen::Matrix<double, kPoseDofCount, kPoseDofCount>::Identity();
+    const Eigen::Vector3d tangent(1.0 / std::sqrt(2.0), -1.0 / std::sqrt(2.0), 0.0);
+    const Eigen::Vector3d normal(1.0 / std::sqrt(2.0), 1.0 / std::sqrt(2.0), 0.0);
+    basis.col(0).head<3>() = tangent;
+    basis.col(1).head<3>() = normal;
+    const std::array<bool, kPoseDofCount> observable{false, true, true, true, true, true};
+    ekf.predict(100.0);
+    Eigen::Isometry3d measurement = initial;
+    measurement.translation() += tangent + 0.4 * normal;
+    const Eigen::Vector3d lever = initial.translation();
+    const Eigen::Isometry3d output = ekf.update_in_basis(measurement, basis, observable, lever);
+    // Express the actual correction in the same lever coordinates used by the filter.
+    const Eigen::Isometry3d delta = output * initial.inverse();
+    const Eigen::AngleAxisd rotation(delta.linear());
+    const Eigen::Vector3d at_lever = delta.translation() +
+                                     (rotation.angle() * rotation.axis()).cross(lever);
+    EXPECT_GE(at_lever.dot(tangent), 0.0);
+    EXPECT_LE(at_lever.dot(tangent), kMaxUnobservableGain + 1e-10);
+    EXPECT_GT(at_lever.dot(normal), 0.2);
+    EXPECT_TRUE(ekf.covariance().allFinite());
+    EXPECT_TRUE(ekf.covariance().isApprox(ekf.covariance().transpose(), 1e-12));
+    ekf.predict(100000.0);
+    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, kPoseDofCount, kPoseDofCount>> solver(
+        ekf.covariance());
+    ASSERT_EQ(solver.info(), Eigen::Success);
+    EXPECT_GE(solver.eigenvalues().minCoeff(), -1e-12);
+    EXPECT_LE((ekf.covariance().topLeftCorner<3, 3>().diagonal().maxCoeff()), kMaxVarianceTranslationM2);
+    EXPECT_LE((ekf.covariance().bottomRightCorner<3, 3>().diagonal().maxCoeff()), kMaxVarianceRotationRad2);
+    std::printf("D3_EKF tangent=%.6f normal=%.6f min_eigen=%.6f\n", at_lever.dot(tangent),
+                at_lever.dot(normal), solver.eigenvalues().minCoeff());
+}
+
 } // namespace diesel::localization

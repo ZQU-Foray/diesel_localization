@@ -66,6 +66,13 @@ class PoseEkf {
     const Eigen::Isometry3d& update(const Eigen::Isometry3d& measurement,
                                     const std::array<bool, kPoseDofCount>* observable = nullptr);
 
+    /// 按几何信息矩阵的正交特征基更新；弱方向增益上限沿特征方向执行（D89）。
+    /// lever_origin 与配准投影使用同一 map 系旋转原点。位姿及内部协方差转换回原误差坐标。
+    const Eigen::Isometry3d& update_in_basis(
+        const Eigen::Isometry3d& measurement,
+        const Eigen::Matrix<double, kPoseDofCount, kPoseDofCount>& directions,
+        const std::array<bool, kPoseDofCount>& observable, const Eigen::Vector3d& lever_origin);
+
     const Eigen::Isometry3d& estimate() const { return estimate_; }
 
     const Eigen::Matrix<double, kPoseDofCount, kPoseDofCount>& covariance() const {
@@ -75,6 +82,11 @@ class PoseEkf {
     bool enabled() const { return config_.enabled; }
 
   private:
+    const Eigen::Isometry3d& apply_update(
+        const Eigen::Matrix<double, kPoseDofCount, 1>& residual,
+        const Eigen::Matrix<double, kPoseDofCount, kPoseDofCount>& gain,
+        const Eigen::Matrix<double, kPoseDofCount, kPoseDofCount>& noise);
+
     PoseEkfConfig config_;
     Eigen::Isometry3d estimate_{Eigen::Isometry3d::Identity()};
     Eigen::Matrix<double, kPoseDofCount, kPoseDofCount> covariance_{

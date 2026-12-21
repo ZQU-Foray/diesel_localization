@@ -58,8 +58,10 @@ class LocalizationNode : public rclcpp::Node {
     struct CorrectionMetadata {
         diesel::localization::PoseSource source{diesel::localization::PoseSource::kUnknown};
         diesel::localization::RegistrationSample sample;
+        /// 特征方向掩码与 map 坐标轴投影占比分别保存，不能混用索引（D89）。
         std::array<bool, diesel::localization_map::kDofCount> observable{true, true, true,
                                                                       true, true, true};
+        std::array<double, diesel::localization_map::kDofCount> unobservable_fraction{};
     };
 
     /// 同一有效点云的各阶段点数与实际预处理耗时（D88）。raw 为解码后的有限 XYZ 点数。

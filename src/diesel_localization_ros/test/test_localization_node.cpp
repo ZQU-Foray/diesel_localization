@@ -1972,6 +1972,7 @@ TEST(LocalizationNodeTest, RejectedRegistrationPreservesAcceptedCorrectionMetada
     EXPECT_DOUBLE_EQ(retained.sample.inlier_ratio, first.sample.inlier_ratio);
     EXPECT_DOUBLE_EQ(retained.sample.fitness, first.sample.fitness);
     EXPECT_EQ(retained.observable, first.observable);
+    EXPECT_EQ(retained.unobservable_fraction, first.unobservable_fraction);
     EXPECT_TRUE(harness.last_state().pose_valid);
     EXPECT_DOUBLE_EQ(harness.last_state().confidence, 0.0);
     EXPECT_DOUBLE_EQ(harness.last_state().covariance[0], 1000.0);
@@ -2928,7 +2929,7 @@ class D2CloudSender {
         }, 1500ms));
     }
 
-    void send(const std::vector<Eigen::Vector3f>& points) {
+    void send(const std::vector<Eigen::Vector3f>& points, double odom_x = 0.0) {
         const auto before = harness_.diagnostics();
         if (controlled_ros_time_) {
             // The production 5 Hz timer and 0.2 s cloud timeout share a boundary.
@@ -2945,7 +2946,7 @@ class D2CloudSender {
         }, 100ms));
         const auto stamp = harness_.spy().now();
         stamp_ = stamp.nanoseconds();
-        odom_->publish(make_odom_msg("base_footprint", stamp, 0.0, 0.0));
+        odom_->publish(make_odom_msg("base_footprint", stamp, odom_x, 0.0));
         ASSERT_TRUE(harness_.wait_until([&] {
             const auto after = harness_.diagnostics();
             return after.odom_processed > before.odom_processed &&
@@ -3165,6 +3166,122 @@ TEST(LocalizationNodeTest, D2ProfileDisabledDoesNotRecordOrPreventAlignment) {
     ASSERT_TRUE(harness.wait_until([&] { return harness.diagnostics().align_runs == 1; }, 700ms));
     EXPECT_FALSE(harness.diagnostics().last_profile.has_value());
     EXPECT_EQ(harness.diagnostics().profile_window.samples, 0U);
+}
+
+
+// An open, ground-only scene constrains height and two tilts. A narrow strip of
+// that same ground loses another tilt. Neither constrains travel along x.
+std::vector<Eigen::Vector3f> d3_ground(int x_radius, int y_radius, double odom_x = 0.0) {
+    std::vector<Eigen::Vector3f> points;
+    for (int x = -x_radius; x <= x_radius; ++x) {
+        for (int y = -y_radius; y <= y_radius; ++y) {
+            points.emplace_back(static_cast<float>(0.1 * x - odom_x), 0.1F * y, 0.F);
+        }
+    }
+    return points;
+}
+
+void d3_ground_scenario(bool filter_enabled) {
+    TempMapDir map(d2_pcd(d3_ground(25, 25)));
+    std::string threshold_text, max_dofs_text, error;
+    double threshold = 0.0;
+    int max_dofs = 0;
+    ASSERT_TRUE(production_value_or_fail("observability_ratio_threshold", &threshold_text, &error));
+    ASSERT_TRUE(production_value_or_fail("max_unobservable_dofs", &max_dofs_text, &error));
+    ASSERT_TRUE(to_double_parameter("observability_ratio_threshold", threshold_text, &threshold, &error));
+    ASSERT_TRUE(to_int_parameter("max_unobservable_dofs", max_dofs_text, &max_dofs, &error));
+    ASSERT_EQ(max_dofs, 3);
+    ASSERT_GT(threshold, 0.0);
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("observability_ratio_threshold", threshold);
+    overrides.emplace_back("max_unobservable_dofs", static_cast<std::int64_t>(max_dofs));
+    overrides.emplace_back("filter_enabled", filter_enabled);
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* registration = aligner.get();
+    NodeHarness harness(overrides, 0ms, 4, false, std::move(aligner));
+    D2CloudSender sender(harness, true);
+    ASSERT_NO_FATAL_FAILURE(sender.ready());
+
+    // A known 0.15 m false correction along the ground is independent of the
+    // odometry movement. A 0.08 m height correction is geometrically constrained.
+    constexpr double kBaseVariance = 0.05 * 0.05 / 0.8;
+    constexpr double kWeakVariance = 100.0 * kBaseVariance;
+    double odom_x = 0.0;
+    auto drive_frame = [&](bool narrow, bool expect_valid, unsigned expected_state) {
+        odom_x += 0.12;
+        AlignResult result;
+        result.transform.translation() = Eigen::Vector3d(odom_x + 0.15, 0.0, 0.08);
+        result.converged = true;
+        result.fitness = 1.0;
+        result.inlier_ratio = 0.8;
+        result.mean_residual_m = 0.05;
+        registration->set_result(result);
+        const auto before = harness.diagnostics().align_runs;
+        ASSERT_NO_FATAL_FAILURE(sender.send(d3_ground(12, narrow ? 1 : 12, odom_x), odom_x));
+        ASSERT_TRUE(harness.wait_until([&] {
+            const auto diag = harness.diagnostics();
+            return diag.align_runs == before + 1 && diag.last_registration_accepted &&
+                   diag.accepted_correction.sample.stamp_ns == diag.last_cloud_measurement_ns;
+        }, 700ms));
+        const auto state_count = harness.state_count();
+        ASSERT_TRUE(harness.wait_until([&] {
+            return harness.state_count() > state_count && harness.last_state().state == expected_state;
+        }, 400ms)) << harness.last_state().reason;
+        const auto diag = harness.diagnostics();
+        const auto state = harness.last_state();
+        const auto rank = diag.accepted_correction.sample.unobservable_count;
+        std::printf("D3_GROUND filter=%d narrow=%d weak=%d odom_x=%.6f x=%.6f z=%.6f state=%u valid=%d"
+                    " cov=%.8f,%.8f,%.8f,%.8f,%.8f,%.8f reason=%s\n",
+                    filter_enabled, narrow, rank, odom_x, state.x, state.z,
+                    static_cast<unsigned>(state.state), state.pose_valid,
+                    state.covariance[0], state.covariance[7], state.covariance[14],
+                    state.covariance[21], state.covariance[28], state.covariance[35],
+                    state.reason.c_str());
+        EXPECT_EQ(rank, narrow ? 4 : 3);
+        EXPECT_EQ(state.pose_valid, expect_valid);
+        EXPECT_NEAR(state.x, odom_x, 0.005);
+        EXPECT_NEAR(state.y, 0.0, 0.005);
+        if (expect_valid) {
+            EXPECT_NEAR(state.covariance[0], kWeakVariance, 0.005);
+            EXPECT_NEAR(state.covariance[7], kWeakVariance, 0.005);
+            EXPECT_NEAR(state.covariance[14], kBaseVariance, 0.002);
+            EXPECT_NEAR(state.covariance[35], kWeakVariance, 0.005);
+            if (!narrow) {
+                EXPECT_NEAR(state.covariance[21], kBaseVariance, 0.002);
+            } else {
+                EXPECT_EQ(state.reason, "insufficient observability");
+                EXPECT_GT(state.covariance[21], 0.20);
+            }
+            if (filter_enabled) {
+                EXPECT_GT(state.z, 0.02) << "strong height direction must not use the weak-mode gain";
+                EXPECT_LE(state.z, 0.085);
+            } else {
+                EXPECT_NEAR(state.z, 0.08, 0.005);
+            }
+            for (int row = 0; row < 6; ++row) {
+                for (int col = 0; col < 6; ++col) {
+                    if (row != col) {
+                        EXPECT_DOUBLE_EQ(state.covariance[row * 6 + col], 0.0);
+                    }
+                }
+            }
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(drive_frame(false, false, LocalizationState::STATE_INITIALIZING));
+    ASSERT_NO_FATAL_FAILURE(drive_frame(false, false, LocalizationState::STATE_INITIALIZING));
+    ASSERT_NO_FATAL_FAILURE(drive_frame(false, true, LocalizationState::STATE_OK));
+    ASSERT_NO_FATAL_FAILURE(drive_frame(true, true, LocalizationState::STATE_DEGRADED));
+    ASSERT_NO_FATAL_FAILURE(drive_frame(false, true, LocalizationState::STATE_DEGRADED));
+    ASSERT_NO_FATAL_FAILURE(drive_frame(false, true, LocalizationState::STATE_DEGRADED));
+    ASSERT_NO_FATAL_FAILURE(drive_frame(false, true, LocalizationState::STATE_OK));
+}
+
+TEST(LocalizationNodeTest, D3GroundRankBoundaryAndPhysicalAxisCovariance) {
+    d3_ground_scenario(false);
+}
+
+TEST(LocalizationNodeTest, D3EkfDoesNotSuppressObservableHeightOrFreezeOdometry) {
+    d3_ground_scenario(true);
 }
 
 } // namespace

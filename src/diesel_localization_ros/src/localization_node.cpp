@@ -1110,8 +1110,10 @@ void LocalizationNode::on_align_timer() {
             // 只平滑 map -> odom（D24）：量测由几何修正后的位姿换算而来，输出再与当前
             // 里程计合回 map -> base，所以 TF 频率与坐标系语义都不变。
             const Eigen::Isometry3d measurement = map_to_base_ * odom_to_base_at_cloud.inverse();
-            map_to_odom_ = pose_filter_.update(
-                measurement, observability_enabled ? &observability.observable : nullptr);
+            map_to_odom_ = observability_enabled
+                               ? pose_filter_.update_in_basis(measurement, observability.eigenvectors,
+                                                              observability.observable, map_to_odom_origin)
+                               : pose_filter_.update(measurement);
             map_to_base_ = map_to_odom_ * odom_to_base_at_cloud;
         } else {
             map_to_odom_ = map_to_base_ * odom_to_base_at_cloud.inverse();
@@ -1121,6 +1123,7 @@ void LocalizationNode::on_align_timer() {
                                                    sample};
         if (observability_enabled) {
             accepted_correction_.observable = observability.observable;
+            accepted_correction_.unobservable_fraction = observability.unobservable_axis_fractions();
         }
         last_registration_accepted_ = true;
         correction_tf_stamp_ns_ = stamp_ns;
@@ -1240,7 +1243,7 @@ void LocalizationNode::publish_state() {
          status.state == diesel::localization::HealthState::kDegraded);
     uncertainty.mean_residual_m = accepted_correction_.sample.mean_residual_m;
     uncertainty.inlier_ratio = accepted_correction_.sample.inlier_ratio;
-    uncertainty.observable = accepted_correction_.observable;
+    uncertainty.unobservable_fraction = accepted_correction_.unobservable_fraction;
     uncertainty.unobservable_scale = unobservable_noise_scale_;
     state_pub_->publish(to_msg_state(status, pose, active_source_, now_ns, uncertainty));
 }

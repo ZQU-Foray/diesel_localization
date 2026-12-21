@@ -237,6 +237,8 @@ struct StateRecord {
     double confidence{0.0};
     std::string reason;
     double x{0.0};
+    double y{0.0};
+    double z{0.0};
     std::int64_t stamp_ns{0};
     std::int64_t received_steady_ns{0};
     /// 6×6 位置/姿态协方差的 36 个值（行主序）。审计 L7 要求位姿与可信度一起发布。
@@ -341,6 +343,8 @@ class NodeHarness {
                 record.confidence = message->confidence;
                 record.reason = message->reason;
                 record.x = message->pose.pose.position.x;
+                record.y = message->pose.pose.position.y;
+                record.z = message->pose.pose.position.z;
                 record.covariance = message->pose.covariance;
                 record.stamp_ns =
                     static_cast<std::int64_t>(message->header.stamp.sec) * 1000000000LL +
