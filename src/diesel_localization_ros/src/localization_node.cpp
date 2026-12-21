@@ -491,6 +491,7 @@ void LocalizationNode::reset_replay_epoch_locked(std::int64_t now_ns, bool forwa
     // 回放新段的先验与首次启动一致，不使用显式重定位的硬切量测先验（D5）。
     pose_filter_ = diesel::localization::PoseEkf(filter_config_);
     cloud_tf_error_.clear();
+    cloud_tf_failure_stamp_ns_ = 0;
     odometry_tf_error_.clear();
     // BufferCore::clear 清除动态历史；静态外参与地图不随回放时刻变化。
     tf_buffer_.clear();
@@ -591,7 +592,8 @@ bool LocalizationNode::lookup_base_from(const std::string& child_frame, const rc
     if (!found) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "TF %s->%s 失败: %s",
                              child_frame.c_str(), base_frame_.c_str(), error.c_str());
-        record_tf_failure(route_error, base_frame_ + "<-" + child_frame + ": " + error, replay_epoch);
+        record_tf_failure(route_error, base_frame_ + "<-" + child_frame + ": " + error,
+                          time.nanoseconds(), replay_epoch);
     }
     return found;
 }
@@ -611,13 +613,16 @@ std::string LocalizationNode::tf_failure_reason_locked() const {
 }
 
 void LocalizationNode::record_tf_failure(std::string& route_error, const std::string& error,
-                                        std::uint64_t replay_epoch) {
+                                        std::int64_t query_stamp_ns, std::uint64_t replay_epoch) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto now_ns = synchronize_clock_locked();
     if (replay_epoch != replay_epoch_) {
         return;
     }
     route_error = error;
+    if (&route_error == &cloud_tf_error_) {
+        cloud_tf_failure_stamp_ns_ = query_stamp_ns;
+    }
     ++tf_fault_epoch_;
     // 不能让故障之前的配准在恢复之后提交，也不能跨故障累积启动预热。
     matched_cloud_.reset();
@@ -667,6 +672,7 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
     }
     std::uint64_t replay_epoch;
     std::optional<std::uint64_t> recovery_fault_epoch;
+    std::int64_t recovery_stamp_ns = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto now_ns = synchronize_clock_locked();
@@ -681,6 +687,7 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
             // Independently verify an existing TF fault route, without giving
             // its diagnostic packet a second life as a localization input.
             recovery_fault_epoch = tf_fault_epoch_;
+            recovery_stamp_ns = cloud_tf_failure_stamp_ns_;
         } else if (stamp_ns == latest_cloud_stamp_ns_) {
             if (stamp_ns > last_relocalize_request_ns_ &&
                 cloud_tf_error_.empty() && odometry_tf_error_.empty()) {
@@ -700,7 +707,7 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
     }
     if (recovery_fault_epoch) {
         Eigen::Isometry3d transform;
-        if (!lookup_input_transform(base_frame_, cloud->header.frame_id, rclcpp::Time(cloud->header.stamp),
+        if (!lookup_input_transform(base_frame_, cloud->header.frame_id, rclcpp::Time(recovery_stamp_ns, RCL_ROS_TIME),
                                     std::chrono::milliseconds(100), &transform, &error)) {
             return;
         }
@@ -709,6 +716,7 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
         if (replay_epoch == replay_epoch_ && *recovery_fault_epoch == tf_fault_epoch_ &&
             replay_stamp_allowed_locked(stamp_ns, now_ns)) {
             cloud_tf_error_.clear();
+            cloud_tf_failure_stamp_ns_ = 0;
         }
         return;
     }
@@ -783,6 +791,7 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
     }
     // Header 已校验，同帧输入不需查询 TF，也是该路恢复。
     cloud_tf_error_.clear();
+    cloud_tf_failure_stamp_ns_ = 0;
     if (!cloud_tf_error_.empty() || !odometry_tf_error_.empty()) {
         return;
     }

@@ -229,7 +229,7 @@ class LocalizationNode : public rclcpp::Node {
                           std::string& route_error, std::uint64_t replay_epoch);
     /// TF 查询失败时在状态锁内记录该路故障并中断在途/待配准帧（D80）。
     void record_tf_failure(std::string& route_error, const std::string& error,
-                           std::uint64_t replay_epoch);
+                           std::int64_t query_stamp_ns, std::uint64_t replay_epoch);
     /// 合并尚未恢复的两路故障，调用方须持有 mutex_。
     std::string tf_failure_reason_locked() const;
     /// 雷达位姿是否还新鲜（`lidar_timeout_sec` 内收到过点云）。调用方须持有 `mutex_`。
@@ -280,6 +280,7 @@ class LocalizationNode : public rclcpp::Node {
     std::string map_error_;
     /// 两路失败只由同路有效输入清除；记录、配准提交及发布共享 mutex_（D80）。
     std::string cloud_tf_error_;
+    std::int64_t cloud_tf_failure_stamp_ns_{0};
     std::string odometry_tf_error_;
     std::uint64_t tf_fault_epoch_{0};
     /// 目标侧近邻索引与法向缓存，随地图生命周期只建一次（decision.md D25）。

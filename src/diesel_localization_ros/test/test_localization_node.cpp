@@ -3922,6 +3922,39 @@ TEST(LocalizationNodeTest, C3ReplayCannotRequeueCloudInvalidatedByTfFault) {
     }, 700ms));
 }
 
+TEST(LocalizationNodeTest, C3CloudTfRecoveryChecksTheOriginalFailureStamp) {
+    C2ReplayScenario scenario;
+    ASSERT_NO_FATAL_FAILURE(scenario.ready());
+    ASSERT_NO_FATAL_FAILURE(scenario.clock(11000));
+    const std::string frame = "c3_dynamic_mount";
+    ASSERT_NO_FATAL_FAILURE(scenario.mount(11000, frame, false));
+    ASSERT_NO_FATAL_FAILURE(scenario.send_pair(11000, 1.0, frame));
+    auto& harness = scenario.harness();
+    ASSERT_TRUE(harness.wait_until([&] { return harness.diagnostics().align_runs == 1; }, 700ms));
+    ASSERT_NO_FATAL_FAILURE(scenario.clock(11050));
+    scenario.cloud(11050, frame);
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.diagnostics().cloud_tf_error.find(frame) != std::string::npos;
+    }, 700ms));
+    const auto fault = harness.diagnostics();
+
+    // Independent dynamic TF exists at the consumed stamp only.
+    scenario.cloud(11000, frame);
+    EXPECT_FALSE(harness.wait_until([&] { return harness.diagnostics().cloud_tf_error.empty(); }, 220ms));
+    EXPECT_EQ(harness.diagnostics().cloud_tf_error, fault.cloud_tf_error);
+    EXPECT_EQ(harness.diagnostics().align_runs, fault.align_runs);
+    EXPECT_EQ(harness.diagnostics().initialization_good_frames, fault.initialization_good_frames);
+
+    // Supplying the original missing transform repairs only that diagnostic route.
+    ASSERT_NO_FATAL_FAILURE(scenario.mount(11050, frame, false));
+    scenario.cloud(11000, frame);
+    ASSERT_TRUE(harness.wait_until([&] { return harness.diagnostics().cloud_tf_error.empty(); }, 700ms));
+    const auto recovered = harness.diagnostics();
+    EXPECT_EQ(recovered.last_cloud_received_ros_ns, fault.last_cloud_received_ros_ns);
+    EXPECT_EQ(recovered.align_runs, fault.align_runs);
+    EXPECT_EQ(recovered.initialization_good_frames, fault.initialization_good_frames);
+}
+
 } // namespace
 } // namespace diesel::localization_ros::test_support
 
