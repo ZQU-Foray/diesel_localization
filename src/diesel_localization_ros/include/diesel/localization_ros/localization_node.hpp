@@ -319,6 +319,7 @@ class LocalizationNode : public rclcpp::Node {
     std::mutex mutex_;
     std::shared_ptr<const diesel::localization_map::PointCloud> latest_cloud_;
     std::int64_t latest_cloud_stamp_ns_{0};
+    CloudProfile latest_cloud_profile_;
     /// 最近一帧点云的节点接收时刻（ns）。用于判定激光断流，避免依赖消息时间戳。
     std::int64_t last_cloud_rx_ns_{0};
     std::int64_t last_cloud_arrival_steady_ns_{0};
@@ -338,6 +339,7 @@ class LocalizationNode : public rclcpp::Node {
         PendingCloud cloud;
         Eigen::Isometry3d odom_to_base;
     };
+    void queue_cloud_locked(PendingCloud pending);
     std::deque<PendingCloud> pending_clouds_;
     std::optional<MatchedCloud> matched_cloud_;
     /// 当前可发布的 map → odom 校正量测戳；无同戳里程计时为 0（D75）。

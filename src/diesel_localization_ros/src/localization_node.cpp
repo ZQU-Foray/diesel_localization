@@ -460,6 +460,7 @@ void LocalizationNode::reset_replay_epoch_locked(std::int64_t now_ns, bool forwa
     odom_history_.clear();
     latest_cloud_.reset();
     latest_cloud_stamp_ns_ = 0;
+    latest_cloud_profile_ = CloudProfile{};
     last_consumed_cloud_stamp_ns_ = 0;
     last_cloud_rx_ns_ = 0;
     last_cloud_arrival_steady_ns_ = 0;
@@ -669,6 +670,14 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
         if (!cloud_stamp_usable_locked(stamp_ns)) {
             return;
         }
+        if (stamp_ns == latest_cloud_stamp_ns_) {
+            if (stamp_ns > last_relocalize_request_ns_ &&
+                cloud_tf_error_.empty() && odometry_tf_error_.empty()) {
+                queue_cloud_locked(PendingCloud{latest_cloud_, stamp_ns, std::chrono::steady_clock::now(),
+                                                latest_cloud_profile_});
+            }
+            return;
+        }
         replay_epoch = replay_epoch_;
     }
     const auto profile_begin = std::chrono::steady_clock::now();
@@ -734,16 +743,14 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
     if (!cloud_stamp_usable_locked(stamp_ns)) {
         return;
     }
-    auto converted = std::make_shared<const diesel::localization_map::PointCloud>(std::move(points));
+    latest_cloud_ = std::make_shared<const diesel::localization_map::PointCloud>(std::move(points));
     // 激光活性用“接收时刻”判定，不用消息 stamp：实车驱动的时间戳可能与节点时钟不同源
     // （use_sim_time、传感器上电时刻），跨时钟域比较会把健康状态直接判成断流。
-    if (stamp_ns > latest_cloud_stamp_ns_) {
-        latest_cloud_ = converted;
-        latest_cloud_stamp_ns_ = stamp_ns;
-        last_cloud_rx_ns_ = now_ns;
-        last_cloud_arrival_steady_ns_ = arrival_ns;
-        last_cloud_processed_steady_ns_ = steady_now_ns();
-    }
+    latest_cloud_stamp_ns_ = stamp_ns;
+    latest_cloud_profile_ = frame_profile;
+    last_cloud_rx_ns_ = now_ns;
+    last_cloud_arrival_steady_ns_ = arrival_ns;
+    last_cloud_processed_steady_ns_ = steady_now_ns();
     // 调用前采集的云即使后来才进回调，也不能作为新人工初值的配准量测。
     if (last_relocalize_request_ns_ > 0 && stamp_ns <= last_relocalize_request_ns_) {
         return;
@@ -753,9 +760,12 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
     if (!cloud_tf_error_.empty() || !odometry_tf_error_.empty()) {
         return;
     }
-    const auto received_at = std::chrono::steady_clock::now();
-    match_pending_clouds_locked(received_at);
-    PendingCloud pending{std::move(converted), stamp_ns, received_at, frame_profile};
+    queue_cloud_locked(PendingCloud{latest_cloud_, stamp_ns, std::chrono::steady_clock::now(), frame_profile});
+}
+
+void LocalizationNode::queue_cloud_locked(PendingCloud pending) {
+    const auto stamp_ns = pending.stamp_ns;
+    match_pending_clouds_locked(pending.received_at);
     Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
     if (odometry_at_locked(stamp_ns, &pose)) {
         matched_cloud_ = MatchedCloud{std::move(pending), pose};

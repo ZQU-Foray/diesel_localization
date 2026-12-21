@@ -3819,6 +3819,38 @@ TEST(LocalizationNodeTest, C3CloudReplayDoesNotRefreshOrRegressCorrection) {
     ASSERT_NO_FATAL_FAILURE(scenario.wait_tf(10200, 0.0));
 }
 
+TEST(LocalizationNodeTest, C3ExpiredUnpairedCloudRetriesWithOriginalPayload) {
+    C2ReplayScenario scenario;
+    ASSERT_NO_FATAL_FAILURE(scenario.ready());
+    ASSERT_NO_FATAL_FAILURE(scenario.clock(11000));
+    auto& harness = scenario.harness();
+    const auto publisher = harness.spy().create_publisher<sensor_msgs::msg::PointCloud2>(
+        "/livox/lidar", rclcpp::SensorDataQoS());
+    ASSERT_TRUE(harness.wait_until([&] { return publisher->get_subscription_count() > 0; }, 700ms));
+    scenario.cloud(11000);
+    const auto stamp = scenario.stamp(11000);
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.diagnostics().last_cloud_measurement_ns == stamp.nanoseconds();
+    }, 700ms));
+    const auto first = harness.diagnostics();
+    const double timeout = harness.node().get_parameter("lidar_timeout_sec").as_double();
+    std::this_thread::sleep_for(std::chrono::duration<double>(timeout) + 100ms);
+    scenario.odom(11000, 2.0);
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.diagnostics().replay_current_odom_measurement_ns == stamp.nanoseconds();
+    }, 700ms));
+    EXPECT_EQ(harness.diagnostics().align_runs, first.align_runs);
+    publisher->publish(make_cloud_msg("c3_unavailable_mount", stamp, 30));
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.diagnostics().align_runs == first.align_runs + 1;
+    }, 700ms));
+    const auto sizes = harness.align_log()->source_sizes();
+    ASSERT_EQ(sizes.size(), 1U);
+    EXPECT_EQ(sizes.front(), 10U);
+    EXPECT_EQ(harness.diagnostics().last_cloud_arrival_steady_ns, first.last_cloud_arrival_steady_ns);
+    EXPECT_TRUE(harness.diagnostics().cloud_tf_error.empty());
+}
+
 TEST(LocalizationNodeTest, C3AutoDoesNotAcceptExternalBeforeLatestLidarCorrection) {
     C2ReplayScenario scenario(false, nullptr, "auto");
     ASSERT_NO_FATAL_FAILURE(scenario.ready());
