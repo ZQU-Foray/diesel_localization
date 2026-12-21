@@ -440,14 +440,22 @@ void LocalizationNode::reset_replay_epoch_locked(std::int64_t now_ns, bool forwa
     // 已有时间基准后的真正切段必须以新时钟起点隔离；切换中为零则等待首个正值。
     replay_epoch_start_ns_ = clock_has_seen_positive_time_ ? now_ns : 0;
     replay_epoch_waiting_clock_ = clock_has_seen_positive_time_ && now_ns <= 0;
-    // 前跳与 F3 时钟故障无法仅凭 /clock 区分。保留上段里程计量测的诊断证据，
-    // 新段实际里程计及配对历史仍清空，绝不使用这个诊断戳进行健康或配准计算。
+    // 前跳与 F3 时钟故障无法仅凭 /clock 区分。保留上段量测的诊断证据，
+    // 新段实际量测及配对历史仍清空，诊断戳不参与新段健康、配对或校正。
     if (forward_jump && clock_has_seen_positive_time_) {
         if (last_odom_ns_ > 0) {
             replay_previous_odom_measurement_ns_ = last_odom_ns_;
         }
+        if (policy_ == diesel::localization::PoseSourcePolicy::kExternal &&
+            accepted_correction_.source == diesel::localization::PoseSource::kExternalOdom) {
+            replay_previous_external_measurement_ns_ = accepted_correction_.sample.stamp_ns;
+            replay_waiting_for_external_after_forward_jump_ =
+                replay_previous_external_measurement_ns_ > 0;
+        }
     } else {
         replay_previous_odom_measurement_ns_ = 0;
+        replay_previous_external_measurement_ns_ = 0;
+        replay_waiting_for_external_after_forward_jump_ = false;
     }
     odom_history_.clear();
     latest_cloud_.reset();
@@ -968,6 +976,7 @@ void LocalizationNode::on_external_pose(
     matched_cloud_.reset();
     last_valid_ns_ = stamp_ns;
     last_external_ns_ = stamp_ns;
+    replay_waiting_for_external_after_forward_jump_ = false;
     has_current_external_correction_ = true;
     accepted_correction_ = CorrectionMetadata{diesel::localization::PoseSource::kExternalOdom, sample};
     last_registration_accepted_ = false;
@@ -1423,7 +1432,11 @@ void LocalizationNode::publish_state() {
     } else if (status.state == diesel::localization::HealthState::kInitializing) {
         status.reason = initialization_current_reason_;
     }
-    if (has_map_ && tf_error.empty() && !has_odom_ && !external_available &&
+    if (has_map_ && replay_waiting_for_external_after_forward_jump_) {
+        // 外部位姿是本模式的有效来源；辅助里程计不能代替它解除前跳后的失锁状态。
+        status.state = diesel::localization::HealthState::kLost;
+        status.reason = "external pose stale: node clock discontinuity or rate mismatch";
+    } else if (has_map_ && tf_error.empty() && !has_odom_ && !external_available &&
         replay_previous_odom_measurement_ns_ > 0) {
         // 用户裁决：前跳后没有新段有效输入时，公开 F3 的确定故障归因。内部仍是新段
         // 的启动状态，首个有效新段输入进入正常预热；没有旧校正或旧里程计可用。
@@ -1531,6 +1544,8 @@ LocalizationNode::Diagnostics LocalizationNode::diagnostics() {
     snapshot.replay_rejected_stamps = replay_rejected_stamps_;
     snapshot.replay_current_odom_measurement_ns = last_odom_ns_;
     snapshot.replay_previous_odom_measurement_ns = replay_previous_odom_measurement_ns_;
+    snapshot.replay_current_external_measurement_ns = last_external_ns_;
+    snapshot.replay_previous_external_measurement_ns = replay_previous_external_measurement_ns_;
     snapshot.align_runs = align_runs_;
     snapshot.max_align_ms = max_align_ms_;
     snapshot.last_profile = last_profile_;

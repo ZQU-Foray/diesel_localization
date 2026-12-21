@@ -3599,6 +3599,82 @@ TEST(LocalizationNodeTest, C2ReplayExternalSeekClearsFreshnessAndRestartsWarmup)
     EXPECT_NEAR(s.harness().last_state().x, 6.0, 1e-6);
 }
 
+TEST(LocalizationNodeTest, C2ReplayExternalForwardSeekReportsLostAndRewarms) {
+    C2ReplayScenario s(true);
+    ASSERT_NO_FATAL_FAILURE(s.ready());
+    ASSERT_NO_FATAL_FAILURE(s.frame(40000, 1.0, LocalizationState::STATE_INITIALIZING, false));
+    ASSERT_NO_FATAL_FAILURE(s.frame(40050, 2.0, LocalizationState::STATE_INITIALIZING, false));
+    ASSERT_NO_FATAL_FAILURE(s.frame(40100, 3.0, LocalizationState::STATE_OK, true));
+    auto& harness = s.harness();
+    const auto before = harness.diagnostics();
+    // 一次前跳恰好达到已配置阈值，仍须切段和报告失锁。
+    const int jump_ms = static_cast<int>(std::lround(
+        harness.node().get_parameter("lost_timeout_sec").as_double() * 1000));
+    const int new_start = 40100 + jump_ms;
+    ASSERT_NO_FATAL_FAILURE(s.clock(new_start));
+    ASSERT_NO_FATAL_FAILURE(s.observe(LocalizationState::STATE_LOST, false));
+    EXPECT_EQ(harness.last_state().reason, "external pose stale: node clock discontinuity or rate mismatch");
+    const auto cut = harness.diagnostics();
+    EXPECT_EQ(cut.replay_epoch, before.replay_epoch + 1);
+    EXPECT_EQ(cut.replay_epoch_start_ns, C2ReplayScenario::stamp(new_start).nanoseconds());
+    EXPECT_EQ(cut.replay_previous_external_measurement_ns,
+              C2ReplayScenario::stamp(40100).nanoseconds());
+    EXPECT_EQ(cut.replay_previous_odom_measurement_ns, 0);
+    EXPECT_EQ(cut.replay_current_external_measurement_ns, 0);
+    EXPECT_EQ(cut.accepted_correction.sample.stamp_ns, 0);
+    EXPECT_EQ(cut.initialization_good_frames, 0);
+    EXPECT_EQ(cut.last_tf_measurement_ns, 0);
+
+    s.external_pose(40100, 99.0);
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.diagnostics().replay_rejected_stamps > cut.replay_rejected_stamps;
+    }, 700ms));
+    ASSERT_NO_FATAL_FAILURE(s.observe(LocalizationState::STATE_LOST, false));
+    EXPECT_EQ(harness.diagnostics().accepted_correction.sample.stamp_ns, 0);
+
+    ASSERT_NO_FATAL_FAILURE(s.frame(new_start, 4.0, LocalizationState::STATE_INITIALIZING, false));
+    ASSERT_NO_FATAL_FAILURE(s.frame(new_start + 50, 5.0, LocalizationState::STATE_INITIALIZING, false));
+    ASSERT_NO_FATAL_FAILURE(s.frame(new_start + 100, 6.0, LocalizationState::STATE_OK, true));
+    const auto recovered = harness.diagnostics();
+    EXPECT_EQ(recovered.replay_current_external_measurement_ns,
+              C2ReplayScenario::stamp(new_start + 100).nanoseconds());
+    EXPECT_EQ(recovered.replay_previous_external_measurement_ns, cut.replay_previous_external_measurement_ns);
+    EXPECT_EQ(recovered.tf_published, cut.tf_published);
+}
+
+TEST(LocalizationNodeTest, C2ReplayExternalForwardSeekDropsPairedTfUntilRewarmed) {
+    C2ReplayScenario s(true);
+    ASSERT_NO_FATAL_FAILURE(s.ready());
+    auto& harness = s.harness();
+    ASSERT_NO_FATAL_FAILURE(s.frame(40000, 1.0, LocalizationState::STATE_INITIALIZING, false));
+    ASSERT_NO_FATAL_FAILURE(s.frame(40050, 2.0, LocalizationState::STATE_INITIALIZING, false));
+    ASSERT_NO_FATAL_FAILURE(s.frame(40100, 3.0, LocalizationState::STATE_OK, true));
+    s.odom(40100, 1.0);
+    ASSERT_NO_FATAL_FAILURE(s.wait_tf(40100, 2.0));
+
+    ASSERT_NO_FATAL_FAILURE(s.clock(50000));
+    ASSERT_NO_FATAL_FAILURE(s.observe(LocalizationState::STATE_LOST, false));
+    const auto cut = harness.diagnostics();
+    EXPECT_EQ(cut.last_tf_measurement_ns, 0);
+    EXPECT_EQ(cut.accepted_correction.sample.stamp_ns, 0);
+    EXPECT_EQ(cut.replay_current_odom_measurement_ns, 0);
+    s.odom(50000, 1.0);
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.diagnostics().replay_current_odom_measurement_ns ==
+               C2ReplayScenario::stamp(50000).nanoseconds();
+    }, 700ms));
+    ASSERT_NO_FATAL_FAILURE(s.observe(LocalizationState::STATE_LOST, false));
+    EXPECT_EQ(harness.last_state().reason, "external pose stale: node clock discontinuity or rate mismatch");
+    ASSERT_NO_FATAL_FAILURE(s.frame(50000, 4.0, LocalizationState::STATE_INITIALIZING, false));
+    ASSERT_NO_FATAL_FAILURE(s.frame(50050, 5.0, LocalizationState::STATE_INITIALIZING, false));
+    EXPECT_EQ(harness.diagnostics().tf_published, cut.tf_published);
+    ASSERT_NO_FATAL_FAILURE(s.frame(50100, 6.0, LocalizationState::STATE_OK, true));
+    // 新外部位姿尚未同戳配对时不得使用旧校正或旧里程计发布 TF。
+    EXPECT_EQ(harness.diagnostics().tf_published, cut.tf_published);
+    s.odom(50100, 2.0);
+    ASSERT_NO_FATAL_FAILURE(s.wait_tf(50100, 4.0));
+}
+
 TEST(LocalizationNodeTest, C2ReplayClockSourceSwitchStartsANewEpoch) {
     C2ReplayScenario s(true);
     ASSERT_NO_FATAL_FAILURE(s.ready());

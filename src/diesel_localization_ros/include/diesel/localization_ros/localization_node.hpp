@@ -127,6 +127,9 @@ class LocalizationNode : public rclcpp::Node {
         /// F3 前跳归因保留上一量测的诊断戳；该戳不属于可配对的新段历史。
         std::int64_t replay_current_odom_measurement_ns{0};
         std::int64_t replay_previous_odom_measurement_ns{0};
+        /// External pose timestamps for the current replay epoch and the previous forward jump.
+        std::int64_t replay_current_external_measurement_ns{0};
+        std::int64_t replay_previous_external_measurement_ns{0};
         /// 实际发生的配准次数，无论后端是真配准还是注入的桩。
         std::uint64_t align_runs{0};
         /// 单次配准耗时峰值（毫秒，steady_clock）。
@@ -310,6 +313,8 @@ class LocalizationNode : public rclcpp::Node {
     std::int64_t replay_epoch_start_ns_{0};
     std::uint64_t replay_rejected_stamps_{0};
     std::int64_t replay_previous_odom_measurement_ns_{0};
+    std::int64_t replay_previous_external_measurement_ns_{0};
+    bool replay_waiting_for_external_after_forward_jump_{false};
 
     std::mutex mutex_;
     std::shared_ptr<const diesel::localization_map::PointCloud> latest_cloud_;
