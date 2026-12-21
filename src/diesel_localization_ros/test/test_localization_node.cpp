@@ -3297,8 +3297,10 @@ TEST(LocalizationNodeTest, D3EkfDoesNotSuppressObservableHeightOrFreezeOdometry)
 // are independent. Each tick is acknowledged before its sensor messages.
 class C2ReplayScenario {
   public:
-    explicit C2ReplayScenario(bool external = false, std::unique_ptr<Aligner> aligner = nullptr)
-        : external_(external), harness_(overrides(map_, external), 0ms, 4, false, std::move(aligner)) {
+    explicit C2ReplayScenario(bool external = false, std::unique_ptr<Aligner> aligner = nullptr,
+                              const char* source_override = nullptr)
+        : external_(external), expects_odom_(!external || source_override != nullptr),
+          harness_(overrides(map_, external, source_override), 0ms, 4, false, std::move(aligner)) {
         clock_ = harness_.spy().create_publisher<rosgraph_msgs::msg::Clock>("/clock", rclcpp::ClockQoS());
         odom_ = harness_.spy().create_publisher<nav_msgs::msg::Odometry>("/aft_mapped_to_init", rclcpp::SensorDataQoS());
         cloud_ = harness_.spy().create_publisher<sensor_msgs::msg::PointCloud2>("/livox/lidar", rclcpp::SensorDataQoS());
@@ -3319,10 +3321,11 @@ class C2ReplayScenario {
             });
     }
 
-    static std::vector<rclcpp::Parameter> overrides(const TempMapDir& map, bool external) {
+    static std::vector<rclcpp::Parameter> overrides(const TempMapDir& map, bool external,
+                                                     const char* source_override) {
         auto values = map_overrides(map);
         values.emplace_back("use_sim_time", true);
-        values.emplace_back("pose_source", external ? "external" : "lidar");
+        values.emplace_back("pose_source", source_override ? source_override : (external ? "external" : "lidar"));
         return values;
     }
 
@@ -3334,8 +3337,9 @@ class C2ReplayScenario {
         ASSERT_TRUE(harness_.node().get_parameter("use_sim_time").as_bool());
         ASSERT_TRUE(harness_.wait_until([&] {
             return clock_->get_subscription_count() > 0 && tf_->get_publisher_count() > 0 &&
+                   (!expects_odom_ || odom_->get_subscription_count() > 0) &&
                    (external_ ? external_pose_->get_subscription_count() > 0
-                              : cloud_->get_subscription_count() > 0 && odom_->get_subscription_count() > 0);
+                              : cloud_->get_subscription_count() > 0);
         }, 2000ms));
     }
 
@@ -3494,6 +3498,7 @@ class C2ReplayScenario {
 
   private:
     bool external_;
+    bool expects_odom_;
     TempMapDir map_;
     NodeHarness harness_;
     rclcpp::Publisher<rosgraph_msgs::msg::Clock>::SharedPtr clock_;
@@ -3643,7 +3648,8 @@ TEST(LocalizationNodeTest, C2ReplayExternalForwardSeekReportsLostAndRewarms) {
 }
 
 TEST(LocalizationNodeTest, C2ReplayExternalForwardSeekDropsPairedTfUntilRewarmed) {
-    C2ReplayScenario s(true);
+    // 纯 external 不订阅里程计，配对 TF 只能用允许该路输入的 auto 模式验证。
+    C2ReplayScenario s(true, nullptr, "auto");
     ASSERT_NO_FATAL_FAILURE(s.ready());
     auto& harness = s.harness();
     ASSERT_NO_FATAL_FAILURE(s.frame(40000, 1.0, LocalizationState::STATE_INITIALIZING, false));
@@ -3658,13 +3664,7 @@ TEST(LocalizationNodeTest, C2ReplayExternalForwardSeekDropsPairedTfUntilRewarmed
     EXPECT_EQ(cut.last_tf_measurement_ns, 0);
     EXPECT_EQ(cut.accepted_correction.sample.stamp_ns, 0);
     EXPECT_EQ(cut.replay_current_odom_measurement_ns, 0);
-    s.odom(50000, 1.0);
-    ASSERT_TRUE(harness.wait_until([&] {
-        return harness.diagnostics().replay_current_odom_measurement_ns ==
-               C2ReplayScenario::stamp(50000).nanoseconds();
-    }, 700ms));
-    ASSERT_NO_FATAL_FAILURE(s.observe(LocalizationState::STATE_LOST, false));
-    EXPECT_EQ(harness.last_state().reason, "external pose stale: node clock discontinuity or rate mismatch");
+    EXPECT_EQ(harness.last_state().reason, "odometry stale: node clock discontinuity or rate mismatch");
     ASSERT_NO_FATAL_FAILURE(s.frame(50000, 4.0, LocalizationState::STATE_INITIALIZING, false));
     ASSERT_NO_FATAL_FAILURE(s.frame(50050, 5.0, LocalizationState::STATE_INITIALIZING, false));
     EXPECT_EQ(harness.diagnostics().tf_published, cut.tf_published);

@@ -1433,7 +1433,7 @@ void LocalizationNode::publish_state() {
         status.reason = initialization_current_reason_;
     }
     if (has_map_ && replay_waiting_for_external_after_forward_jump_) {
-        // 外部位姿是本模式的有效来源；辅助里程计不能代替它解除前跳后的失锁状态。
+        // 纯外部位姿模式要等到本段实际接纳外部输入，内部仍按启动契约预热。
         status.state = diesel::localization::HealthState::kLost;
         status.reason = "external pose stale: node clock discontinuity or rate mismatch";
     } else if (has_map_ && tf_error.empty() && !has_odom_ && !external_available &&
