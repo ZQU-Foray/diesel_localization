@@ -460,6 +460,7 @@ void LocalizationNode::reset_replay_epoch_locked(std::int64_t now_ns, bool forwa
     odom_history_.clear();
     latest_cloud_.reset();
     latest_cloud_stamp_ns_ = 0;
+    last_consumed_cloud_stamp_ns_ = 0;
     last_cloud_rx_ns_ = 0;
     last_cloud_arrival_steady_ns_ = 0;
     last_cloud_processed_steady_ns_ = 0;
@@ -630,6 +631,23 @@ void LocalizationNode::record_tf_failure(std::string& route_error, const std::st
     }
 }
 
+bool LocalizationNode::cloud_stamp_usable_locked(std::int64_t stamp_ns) const {
+    if (stamp_ns < latest_cloud_stamp_ns_ || stamp_ns <= last_consumed_cloud_stamp_ns_ ||
+        stamp_ns <= last_valid_ns_) {
+        return false;
+    }
+    // C2 permits a retry of an expired, unpaired cloud. Pending, matched and
+    // consumed frames cannot contribute twice.
+    const auto now = std::chrono::steady_clock::now();
+    return (!matched_cloud_ || stamp_ns != matched_cloud_->cloud.stamp_ns) &&
+           std::none_of(pending_clouds_.begin(), pending_clouds_.end(),
+                        [&](const PendingCloud& pending) {
+                            return pending.stamp_ns == stamp_ns &&
+                                   std::chrono::duration<double>(now - pending.received_at).count() <=
+                                       health_config_.lidar_timeout_sec;
+                        });
+}
+
 void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstSharedPtr cloud) {
     const auto arrival_ns = steady_now_ns();
     std::string error;
@@ -646,6 +664,9 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
         std::lock_guard<std::mutex> lock(mutex_);
         const auto now_ns = synchronize_clock_locked();
         if (!replay_stamp_allowed_locked(stamp_ns, now_ns)) {
+            return;
+        }
+        if (!cloud_stamp_usable_locked(stamp_ns)) {
             return;
         }
         replay_epoch = replay_epoch_;
@@ -710,13 +731,19 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
     if (replay_epoch != replay_epoch_ || !replay_stamp_allowed_locked(stamp_ns, now_ns)) {
         return;
     }
-    latest_cloud_ = std::make_shared<const diesel::localization_map::PointCloud>(std::move(points));
-    latest_cloud_stamp_ns_ = stamp_ns;
+    if (!cloud_stamp_usable_locked(stamp_ns)) {
+        return;
+    }
+    auto converted = std::make_shared<const diesel::localization_map::PointCloud>(std::move(points));
     // 激光活性用“接收时刻”判定，不用消息 stamp：实车驱动的时间戳可能与节点时钟不同源
     // （use_sim_time、传感器上电时刻），跨时钟域比较会把健康状态直接判成断流。
-    last_cloud_rx_ns_ = now_ns;
-    last_cloud_arrival_steady_ns_ = arrival_ns;
-    last_cloud_processed_steady_ns_ = steady_now_ns();
+    if (stamp_ns > latest_cloud_stamp_ns_) {
+        latest_cloud_ = converted;
+        latest_cloud_stamp_ns_ = stamp_ns;
+        last_cloud_rx_ns_ = now_ns;
+        last_cloud_arrival_steady_ns_ = arrival_ns;
+        last_cloud_processed_steady_ns_ = steady_now_ns();
+    }
     // 调用前采集的云即使后来才进回调，也不能作为新人工初值的配准量测。
     if (last_relocalize_request_ns_ > 0 && stamp_ns <= last_relocalize_request_ns_) {
         return;
@@ -728,7 +755,7 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
     }
     const auto received_at = std::chrono::steady_clock::now();
     match_pending_clouds_locked(received_at);
-    PendingCloud pending{latest_cloud_, stamp_ns, received_at, frame_profile};
+    PendingCloud pending{std::move(converted), stamp_ns, received_at, frame_profile};
     Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
     if (odometry_at_locked(stamp_ns, &pose)) {
         matched_cloud_ = MatchedCloud{std::move(pending), pose};
@@ -746,6 +773,30 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
         RCLCPP_WARN(get_logger(), "丢弃点云：云戳 %ld 缺少包围里程计且等待已禁用",
                     static_cast<long>(stamp_ns));
     }
+}
+
+double LocalizationNode::odometry_history_window_sec() const {
+    return std::max(0.0, health_config_.odom_timeout_sec) +
+           std::max(0.0, health_config_.lidar_timeout_sec);
+}
+
+bool LocalizationNode::odometry_stamp_usable_locked(std::int64_t stamp_ns) const {
+    return stamp_ns > last_odom_ns_ ||
+           (static_cast<double>(last_odom_ns_ - stamp_ns) / 1e9 <= odometry_history_window_sec() &&
+            odom_history_.find(stamp_ns) == odom_history_.end());
+}
+
+void LocalizationNode::record_odometry_processing_locked(std::int64_t stamp_ns,
+                                                          std::int64_t arrival_ns,
+                                                          std::int64_t now_ns) {
+    // F3 measures callback activity separately from the last effective pose.
+    ++odom_processed_;
+    last_odom_processed_steady_ns_ = steady_now_ns();
+    last_odom_processed_ros_ns_ = now_ns;
+    last_odom_processing_delay_sec_ =
+        static_cast<double>(last_odom_processed_steady_ns_ - arrival_ns) / 1e9;
+    const double lag_sec = static_cast<double>(now_ns - stamp_ns) / 1e9;
+    max_odom_lag_sec_ = std::max(max_odom_lag_sec_, lag_sec);
 }
 
 void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr odometry) {
@@ -766,12 +817,20 @@ void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr
         return;
     }
     std::uint64_t replay_epoch;
+    bool history_only;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto now_ns = synchronize_clock_locked();
         if (!replay_stamp_allowed_locked(stamp_ns, now_ns)) {
             return;
         }
+        if (!odometry_stamp_usable_locked(stamp_ns)) {
+            if (odom_history_.find(stamp_ns) != odom_history_.end()) {
+                record_odometry_processing_locked(stamp_ns, arrival_ns, now_ns);
+            }
+            return;
+        }
+        history_only = stamp_ns < last_odom_ns_;
         replay_epoch = replay_epoch_;
     }
     Eigen::Isometry3d parent_from_child;
@@ -795,10 +854,15 @@ void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr
         odom_from_parent.setIdentity();
     }
     Eigen::Isometry3d base_from_child = Eigen::Isometry3d::Identity();
-    if (child_frame != base_frame_ &&
-        !lookup_base_from(child_frame, time, std::chrono::milliseconds(0), &base_from_child,
-                          odometry_tf_error_, replay_epoch)) {
-        return;
+    if (child_frame != base_frame_) {
+        const bool found = history_only
+                               ? lookup_input_transform(base_frame_, child_frame, time,
+                                                        std::chrono::milliseconds(0), &base_from_child, &error)
+                               : lookup_base_from(child_frame, time, std::chrono::milliseconds(0),
+                                                  &base_from_child, odometry_tf_error_, replay_epoch);
+        if (!found) {
+            return;
+        }
     }
     // T(odom←base) = T(odom←parent) · T(parent←child) · T(base←child)⁻¹（D74）。
     const Eigen::Isometry3d odom_to_base =
@@ -812,36 +876,33 @@ void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr
     if (replay_epoch != replay_epoch_ || !replay_stamp_allowed_locked(stamp_ns, now_ns)) {
         return;
     }
-    odometry_tf_error_.clear();
-    // 两次配准之间协方差随时间长大：里程计外推越久，下一帧量测就该越被重视。
-    if (last_odom_ns_ > 0 && stamp_ns > last_odom_ns_) {
-        pose_filter_.predict(static_cast<double>(stamp_ns - last_odom_ns_) / 1e9);
+    if (!odometry_stamp_usable_locked(stamp_ns)) {
+        return;
+    }
+    const bool advances = stamp_ns > last_odom_ns_;
+    if (advances) {
+        odometry_tf_error_.clear();
+        // 只由新的实时里程计推进 EKF。
+        if (last_odom_ns_ > 0) {
+            pose_filter_.predict(static_cast<double>(stamp_ns - last_odom_ns_) / 1e9);
+        }
+        odom_to_base_ = odom_to_base;
+        last_odom_ns_ = stamp_ns;
+        has_odom_ = true;
     }
     // Keep one predecessor beyond the retention window for interpolation at its boundary.
     odom_history_.emplace(stamp_ns, odom_to_base);
     const auto newest = odom_history_.rbegin()->first;
-    const double history_sec = std::max(0.0, health_config_.odom_timeout_sec) +
-                               std::max(0.0, health_config_.lidar_timeout_sec);
+    const double history_sec = odometry_history_window_sec();
     while (odom_history_.size() > 1 &&
            static_cast<double>(newest - std::next(odom_history_.begin())->first) / 1e9 >
                history_sec) {
         odom_history_.erase(odom_history_.begin());
     }
-    odom_to_base_ = odom_to_base;
-    last_odom_ns_ = stamp_ns;
-    has_odom_ = true;
-    ++odom_processed_;
     match_relocalization_locked();
     match_pending_clouds_locked(std::chrono::steady_clock::now());
     match_external_correction_locked(now_ns);
-    last_odom_arrival_steady_ns_.store(arrival_ns);
-    last_odom_processed_steady_ns_ = steady_now_ns();
-    last_odom_processed_ros_ns_ = now_ns;
-    last_odom_processing_delay_sec_ =
-        static_cast<double>(last_odom_processed_steady_ns_ - arrival_ns) / 1e9;
-    // 消息年龄包含传感器时基和上游传输，只保留峰值作历史统计。
-    const double lag_sec = static_cast<double>(last_odom_processed_ros_ns_ - stamp_ns) / 1e9;
-    max_odom_lag_sec_ = std::max(max_odom_lag_sec_, lag_sec);
+    record_odometry_processing_locked(stamp_ns, arrival_ns, now_ns);
 }
 
 double LocalizationNode::recent_odom_backlog_locked(std::int64_t steady_ns) const {
@@ -948,7 +1009,7 @@ void LocalizationNode::on_external_pose(
     std::lock_guard<std::mutex> lock(mutex_);
     const std::int64_t now_ns = synchronize_clock_locked();
     if (replay_epoch != replay_epoch_ || !replay_stamp_allowed_locked(stamp_ns, now_ns) ||
-        !has_map_ || stamp_ns <= last_external_ns_ || stamp_ns <= last_relocalize_request_ns_ ||
+        !has_map_ || stamp_ns <= last_valid_ns_ || stamp_ns <= last_relocalize_request_ns_ ||
         !external_stamp_is_fresh(stamp_ns, now_ns)) {
         return;
     }
@@ -1086,8 +1147,7 @@ bool LocalizationNode::odometry_at_locked(std::int64_t stamp_ns, Eigen::Isometry
     if (odom_history_.empty()) {
         return false;
     }
-    const double history_sec = std::max(0.0, health_config_.odom_timeout_sec) +
-                               std::max(0.0, health_config_.lidar_timeout_sec);
+    const double history_sec = odometry_history_window_sec();
     if (static_cast<double>(odom_history_.rbegin()->first - stamp_ns) / 1e9 > history_sec) {
         return false;
     }
@@ -1167,9 +1227,7 @@ void LocalizationNode::on_align_timer() {
             return;
         }
         stamp_ns = matched_cloud_->cloud.stamp_ns;
-        if ((last_relocalize_request_ns_ > 0 && stamp_ns <= last_relocalize_request_ns_) ||
-            (accepted_correction_.source == diesel::localization::PoseSource::kExternalOdom &&
-             stamp_ns <= accepted_correction_.sample.stamp_ns)) {
+        if (stamp_ns <= last_relocalize_request_ns_ || stamp_ns <= last_valid_ns_) {
             matched_cloud_.reset();
             return;
         }
@@ -1189,6 +1247,7 @@ void LocalizationNode::on_align_timer() {
         cloud = *matched_cloud_->cloud.points;
         frame_profile = matched_cloud_->cloud.profile;
         odom_to_base_at_cloud = matched_cloud_->odom_to_base;
+        last_consumed_cloud_stamp_ns_ = stamp_ns;
         // 只消费快照的已匹配帧，后续点云可以在慢配准期间继续匹配（D70）。
         matched_cloud_.reset();
         map_to_odom_origin = map_to_odom_.translation();

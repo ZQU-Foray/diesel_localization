@@ -345,6 +345,12 @@ class LocalizationNode : public rclcpp::Node {
     /// 每次外部位姿接管递增，用于丢弃接管前已启动的配准。
     std::uint64_t external_correction_epoch_{0};
     std::map<std::int64_t, Eigen::Isometry3d> odom_history_;
+    double odometry_history_window_sec() const;
+    bool odometry_stamp_usable_locked(std::int64_t stamp_ns) const;
+    void record_odometry_processing_locked(std::int64_t stamp_ns, std::int64_t arrival_ns,
+                                           std::int64_t now_ns);
+    bool cloud_stamp_usable_locked(std::int64_t stamp_ns) const;
+    std::int64_t last_consumed_cloud_stamp_ns_{0};
     Eigen::Isometry3d odom_to_base_{Eigen::Isometry3d::Identity()};
     std::int64_t last_odom_ns_{0};
     bool has_odom_{false};

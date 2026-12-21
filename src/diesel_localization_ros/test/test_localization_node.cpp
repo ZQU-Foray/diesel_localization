@@ -3743,6 +3743,109 @@ TEST(LocalizationNodeTest, C2ReplayClearsDynamicTfAndBoundsWaitWhileClockPaused)
     ASSERT_NO_FATAL_FAILURE(s.frame(70100, 4.0, LocalizationState::STATE_OK, true));
 }
 
+TEST(LocalizationNodeTest, C3OdometryKeepsFirstPublisherAndUsesLateHistory) {
+    C2ReplayScenario scenario;
+    ASSERT_NO_FATAL_FAILURE(scenario.ready());
+    ASSERT_NO_FATAL_FAILURE(scenario.clock(10000));
+    auto& harness = scenario.harness();
+    const auto duplicate_pub = harness.spy().create_publisher<nav_msgs::msg::Odometry>(
+        "/aft_mapped_to_init", rclcpp::SensorDataQoS());
+    ASSERT_TRUE(harness.wait_until([&] { return duplicate_pub->get_subscription_count() > 0; }, 700ms));
+    scenario.odom(10000, 2.0);
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.diagnostics().replay_current_odom_measurement_ns == scenario.stamp(10000).nanoseconds();
+    }, 700ms));
+    const auto original = harness.diagnostics();
+    duplicate_pub->publish(make_odom_msg("base_footprint", scenario.stamp(10000), 99.0, 0.0));
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.diagnostics().odom_processed > original.odom_processed;
+    }, 700ms));
+    auto state_after = harness.state_count();
+    ASSERT_TRUE(harness.wait_until([&] { return harness.state_count() > state_after; }, 700ms));
+    EXPECT_NEAR(harness.last_state().x, 2.0, 1e-6);
+
+    // This cloud has no left bracket until the late odometry record arrives.
+    scenario.cloud(9950);
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.diagnostics().last_cloud_measurement_ns == scenario.stamp(9950).nanoseconds();
+    }, 700ms));
+    EXPECT_EQ(harness.diagnostics().align_runs, original.align_runs);
+    scenario.odom(9950, 1.0);
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.diagnostics().accepted_correction.sample.stamp_ns == scenario.stamp(9950).nanoseconds();
+    }, 700ms));
+    EXPECT_EQ(harness.diagnostics().replay_current_odom_measurement_ns, scenario.stamp(10000).nanoseconds());
+    state_after = harness.state_count();
+    ASSERT_TRUE(harness.wait_until([&] { return harness.state_count() > state_after; }, 700ms));
+    EXPECT_NEAR(harness.last_state().x, 2.0, 1e-6);
+
+    // Outside the existing history window the packet cannot become an exact match.
+    const auto before_too_old = harness.diagnostics();
+    scenario.odom(9000, 77.0);
+    ASSERT_TRUE(harness.wait_until([&] {
+        return harness.diagnostics().odom_received > before_too_old.odom_received;
+    }, 700ms));
+    std::this_thread::sleep_for(80ms);
+    EXPECT_EQ(harness.diagnostics().odom_processed, before_too_old.odom_processed);
+    EXPECT_EQ(harness.diagnostics().replay_current_odom_measurement_ns, scenario.stamp(10000).nanoseconds());
+}
+
+TEST(LocalizationNodeTest, C3CloudReplayDoesNotRefreshOrRegressCorrection) {
+    C2ReplayScenario scenario;
+    ASSERT_NO_FATAL_FAILURE(scenario.ready());
+    ASSERT_NO_FATAL_FAILURE(scenario.frame(10000, 1.0, LocalizationState::STATE_INITIALIZING, false));
+    ASSERT_NO_FATAL_FAILURE(scenario.frame(10050, 2.0, LocalizationState::STATE_INITIALIZING, false));
+    ASSERT_NO_FATAL_FAILURE(scenario.frame(10100, 3.0, LocalizationState::STATE_OK, true));
+    ASSERT_NO_FATAL_FAILURE(scenario.wait_tf(10100, 0.0));
+    auto& harness = scenario.harness();
+    const auto publisher = harness.spy().create_publisher<sensor_msgs::msg::PointCloud2>(
+        "/livox/lidar", rclcpp::SensorDataQoS());
+    ASSERT_TRUE(harness.wait_until([&] { return publisher->get_subscription_count() > 0; }, 700ms));
+    const auto before = harness.diagnostics();
+    ASSERT_NO_FATAL_FAILURE(scenario.clock(10150));
+    publisher->publish(make_cloud_msg("base_footprint", scenario.stamp(10100), 20));
+    publisher->publish(make_cloud_msg("base_footprint", scenario.stamp(10050), 20));
+    scenario.cloud(10100, "c3_unavailable_mount");
+    std::this_thread::sleep_for(160ms);
+    const auto after = harness.diagnostics();
+    EXPECT_EQ(after.align_runs, before.align_runs);
+    EXPECT_EQ(after.last_cloud_measurement_ns, before.last_cloud_measurement_ns);
+    EXPECT_EQ(after.last_cloud_received_ros_ns, before.last_cloud_received_ros_ns);
+    EXPECT_EQ(after.accepted_correction.sample.stamp_ns, before.accepted_correction.sample.stamp_ns);
+    EXPECT_EQ(after.last_tf_measurement_ns, before.last_tf_measurement_ns);
+    EXPECT_TRUE(after.cloud_tf_error.empty());
+    ASSERT_NO_FATAL_FAILURE(scenario.observe(LocalizationState::STATE_OK, true));
+    ASSERT_NO_FATAL_FAILURE(scenario.frame(10200, 4.0, LocalizationState::STATE_OK, true));
+    ASSERT_NO_FATAL_FAILURE(scenario.wait_tf(10200, 0.0));
+}
+
+TEST(LocalizationNodeTest, C3AutoDoesNotAcceptExternalBeforeLatestLidarCorrection) {
+    C2ReplayScenario scenario(false, nullptr, "auto");
+    ASSERT_NO_FATAL_FAILURE(scenario.ready());
+    ASSERT_NO_FATAL_FAILURE(scenario.frame(10000, 1.0, LocalizationState::STATE_INITIALIZING, false));
+    ASSERT_NO_FATAL_FAILURE(scenario.frame(10050, 2.0, LocalizationState::STATE_INITIALIZING, false));
+    ASSERT_NO_FATAL_FAILURE(scenario.frame(10100, 3.0, LocalizationState::STATE_OK, true));
+    ASSERT_NO_FATAL_FAILURE(scenario.wait_tf(10100, 0.0));
+    auto& harness = scenario.harness();
+    const auto external = harness.spy().create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(
+        "/localization/external_pose", rclcpp::QoS(20));
+    ASSERT_TRUE(harness.wait_until([&] { return external->get_subscription_count() > 0; }, 700ms));
+    ASSERT_NO_FATAL_FAILURE(scenario.clock(10350)); // lidar expired, odometry is still fresh.
+    for (const int stamp : {10090, 10100}) {
+        external->publish(make_external_pose_msg("map", scenario.stamp(stamp), 99.0, 0.0));
+    }
+    ASSERT_TRUE(external->wait_for_all_acked(300ms));
+    std::this_thread::sleep_for(100ms);
+    EXPECT_EQ(harness.diagnostics().accepted_correction.sample.stamp_ns, scenario.stamp(10100).nanoseconds());
+    EXPECT_EQ(harness.diagnostics().replay_current_external_measurement_ns, 0);
+
+    // The first fresh external result can still take over with new paired TF.
+    scenario.odom(10350, 4.0);
+    external->publish(make_external_pose_msg("map", scenario.stamp(10350), 5.0, 0.0));
+    ASSERT_TRUE(harness.wait_until([&] { return harness.last_state().x == 5.0; }, 700ms));
+    ASSERT_NO_FATAL_FAILURE(scenario.wait_tf(10350, 1.0));
+}
+
 } // namespace
 } // namespace diesel::localization_ros::test_support
 
