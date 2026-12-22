@@ -28,7 +28,7 @@
 ├── README.md                      本仓定位、接口、坐标系、地图与健康契约
 ├── AGENTS.md                      AI 协作规范
 ├── plan.md                        开发计划（M0–M12 与 P2 可选；完成状态以文件内勾选为准）
-├── decision.md                    关键工程决策（D1–D61；D17 为空号，缘由见 D18 编号说明）
+├── decision.md                    关键工程决策（按 D 编号记录）
 ├── tree.md                        本文件
 ├── CODEOWNERS                     Review 自动分派
 ├── .diesel-layer                   所属层与依赖边界（CI 校验）
@@ -49,7 +49,7 @@
 │       ├── check_test_config.py   生产非默认参数必须有具名测试覆盖（债务台账只许缩）
 │       ├── check_tree_doc.py      本文件与实际跟踪文件双向一致
 │       ├── test_guards.py         门禁自检：注入已知缺陷，证明每个门禁真的会红；注入前落锚点
-│       └── test_ros_results.py    把 colcon 的 gtest 结果汇总成覆盖清单（pytest 收集）
+│       └── test_ros_results.py    汇总 colcon 的 gtest 结果、检查必需用例（含稀疏点云回归）
 │
 ├── docs/
 │   └── probe-style.md             门禁风格探针（test_guards 注入缺陷用，无需求语义）
@@ -84,7 +84,7 @@
 │   │   ├── package.xml
 │   │   ├── cmake/diesel_localization_mapConfig.cmake.in
 │   │   ├── include/diesel/localization_map/
-│   │   │   ├── aligner.hpp            Aligner 配准抽象
+│   │   │   ├── aligner.hpp            Aligner 配准抽象、后端输入约束与选项
 │   │   │   ├── aligner_factory.hpp    按编译期开关构造配准后端
 │   │   │   ├── alignment_metrics.hpp  共享配准质量口径 + 体素近邻索引
 │   │   │   ├── grid_map.hpp           PGM 读取 + 2D 占据栅格查询
@@ -102,7 +102,7 @@
 │   │   │   ├── icp_aligner.cpp
 │   │   │   ├── observability.cpp
 │   │   │   ├── pcd_loader.cpp
-│   │   │   ├── pcl_gicp_aligner.cpp   仅 DIESEL_WITH_PCL=ON 时参与编译
+│   │   │   ├── pcl_gicp_aligner.cpp   GICP 输入防线、配准和目标图缓存（仅 ON 时编译）
 │   │   │   ├── point_cloud.cpp
 │   │   │   ├── prior_map.cpp
 │   │   │   └── residual_clusterer.cpp
@@ -111,7 +111,7 @@
 │   │       ├── test_icp.cpp
 │   │       ├── test_observability.cpp
 │   │       ├── test_pcd_loader.cpp
-│   │       ├── test_pcl_gicp.cpp      仅 DIESEL_WITH_PCL=ON 时注册
+│   │       ├── test_pcl_gicp.cpp      GICP 配准、稀疏及非有限点云、缓存与参数回归（仅 ON 时注册）
 │   │       ├── test_point_cloud.cpp
 │   │       ├── test_prior_map.cpp
 │   │       └── test_residual_clusterer.cpp
@@ -139,10 +139,10 @@
 │   │   │   ├── map_server_node.cpp
 │   │   │   └── map_server_node_main.cpp    map_server_node 可执行入口
 │   │   └── test/
-│   │       ├── localization_node_test_support.hpp  节点级测试夹具（临时地图/注入后端/话题驱动）
+│   │       ├── localization_node_test_support.hpp  节点级测试夹具（临时地图/后端选择与注入/话题驱动）
 │   │       ├── test_adapters.cpp
 │   │       ├── test_conversion.cpp
-│   │       ├── test_localization_node.cpp          在进程内构造主节点跑状态/配准/诊断
+│   │       ├── test_localization_node.cpp          在进程内验证状态/配准/诊断/稀疏帧与重定位
 │   │       └── test_localization_node_map_errors.cpp  地图不可用时一帧 TF 都不发
 │   │
 │   ├── diesel_localization_relocalization/  全局重定位骨架（接口就位、推理未实现，P2 预留，默认 OFF）
@@ -160,7 +160,7 @@
 │       │   ├── infantry.yaml
 │       │   └── heavy.yaml             装甲兵种预留：2027 3v3 阵容不使用（步兵×2+哨兵×1）
 │       └── launch/
-│           └── localization.launch.py   由 config_name 选择兵种参数
+│           └── localization.launch.py   选择兵种参数、启动地图服务与定位节点、监督定位进程重启
 ```
 
 ## 记录约束
