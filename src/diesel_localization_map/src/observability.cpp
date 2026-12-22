@@ -231,6 +231,20 @@ ObservabilityReport analyze_observability(const PointCloud& source,
     return report;
 }
 
+std::array<double, kDofCount> ObservabilityReport::unobservable_axis_fractions() const {
+    std::array<double, kDofCount> fractions{};
+    for (std::size_t axis = 0; axis < kDofCount; ++axis) {
+        for (std::size_t mode = 0; mode < kDofCount; ++mode) {
+            if (!observable[mode]) {
+                const double component = eigenvectors(axis, mode);
+                fractions[axis] += component * component;
+            }
+        }
+        fractions[axis] = std::clamp(fractions[axis], 0.0, 1.0);
+    }
+    return fractions;
+}
+
 Eigen::Matrix<double, kDofCount, 1>
 project_delta_to_observable(const Eigen::Matrix<double, kDofCount, 1>& delta,
                             const ObservabilityReport& report) {

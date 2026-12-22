@@ -3,6 +3,7 @@
 #include "diesel/localization/health.hpp"
 
 #include <gtest/gtest.h>
+#include <limits>
 
 namespace diesel::localization {
 namespace {
@@ -82,9 +83,11 @@ TEST(HealthMonitor, LostAfterNoValidRegistration) {
     monitor.update(make_sample(start), start, start);
     monitor.update(make_sample(start + kSecond / 10), start + kSecond / 10, start + kSecond / 10);
 
-    EXPECT_EQ(
-        monitor.update(make_sample(start + kSecond, false), start + kSecond, start + kSecond).state,
-        HealthState::kDegraded);
+    EXPECT_EQ(monitor
+                  .update(make_sample(start + kSecond / 5, false), start + kSecond / 5,
+                          start + kSecond / 5)
+                  .state,
+              HealthState::kDegraded);
     EXPECT_EQ(monitor
                   .update(make_sample(start + 2 * kSecond, false), start + 2 * kSecond,
                           start + 2 * kSecond)
@@ -102,13 +105,41 @@ TEST(HealthMonitor, LostAfterNoValidRegistration) {
     EXPECT_EQ(monitor.state(), HealthState::kInitializing);
 }
 
+TEST(HealthMonitor, RegistrationDeadlineUsesAcceptanceTimeAndKeepsMeasurementAge) {
+    HealthConfig config;
+    config.warmup_frames = 1;
+    HealthMonitor monitor(config);
+    const Timestamp stamp = kSecond;
+    const Timestamp accepted_at = stamp + 850'000'000;
+    ASSERT_EQ(monitor.update(make_sample(stamp), accepted_at, accepted_at).state, HealthState::kOk);
+    const Timestamp deadline = accepted_at + kSecond;
+    EXPECT_FALSE(monitor.registration_timed_out(deadline - 1));
+    EXPECT_TRUE(monitor.registration_timed_out(deadline));
+    const auto lost = monitor.update(make_sample(deadline, false), deadline, deadline);
+    EXPECT_EQ(lost.state, HealthState::kLost);
+    EXPECT_EQ(lost.reason, "no valid registration");
+    EXPECT_NEAR(lost.age_sec, 1.85, 1e-9);
+    EXPECT_DOUBLE_EQ(lost.confidence, 0.0);
+    EXPECT_EQ(monitor.update(make_sample(deadline + 1), deadline + 1, deadline + 1).state,
+              HealthState::kLost);
+}
+
+TEST(HealthMonitor, LateGoodResultCannotBypassEstablishedDeadline) {
+    HealthConfig config;
+    config.warmup_frames = 1;
+    HealthMonitor monitor(config);
+    ASSERT_EQ(monitor.update(make_sample(kSecond), kSecond, kSecond).state, HealthState::kOk);
+    const Timestamp deadline = 2 * kSecond;
+    EXPECT_EQ(monitor.update(make_sample(deadline), deadline, deadline).state, HealthState::kLost);
+}
+
 TEST(HealthMonitor, OdomTimeoutIsLost) {
     HealthMonitor monitor(test_config());
     // 两个周期过去、里程计停在更早的那一帧：这是「收到过但现在没有新帧」。
     const Timestamp now = 2 * kSecond;
     // 原来的断言是 reason == "odometry timeout"。那句话把「我算太慢、帧还在队列里」
     // 和「里程计真的没数据」写成同一句，现场照着它去查里程计驱动是查不到的（L1/Q1）。
-    const HealthStatus status = monitor.update(make_sample(now), now, kSecond);
+    const HealthStatus status = monitor.update(make_sample(now), now, kSecond, 0.0, {1.0, {}});
 
     EXPECT_EQ(status.state, HealthState::kLost);
     EXPECT_DOUBLE_EQ(status.confidence, 0.0);
@@ -130,9 +161,85 @@ TEST(HealthMonitor, SmallBacklogDoesNotChangeTheReason) {
     HealthMonitor monitor(test_config());
     const Timestamp now = kSecond;
     // 积压只有 50 ms：仍属正常抖动，不该被写成 backlog 故障。
-    const HealthStatus status = monitor.update(make_sample(now), now, now - 4 * kSecond / 5, 0.05);
+    const HealthStatus status =
+        monitor.update(make_sample(now), now, now - 4 * kSecond / 5, 0.05, {0.8, {}});
 
     EXPECT_EQ(status.reason, "odometry stale: 0.800s (no samples)");
+}
+
+TEST(HealthMonitor, OldMeasurementWithoutArrivalEvidenceDoesNotProveNoSamples) {
+    HealthMonitor monitor(test_config());
+    const Timestamp now = 3846000000LL;
+    const auto status = monitor.update(make_sample(now), now, kSecond, 0.002);
+    EXPECT_EQ(status.state, HealthState::kLost);
+    EXPECT_EQ(status.reason, "odometry stale: 2.846s (measurement stamp stale; arrival unknown)");
+}
+
+TEST(HealthMonitor, RecentCallbackAndOldMeasurementAreDistinct) {
+    HealthMonitor monitor(test_config());
+    const Timestamp now = 3846000000LL;
+    const auto status = monitor.update(make_sample(now), now, kSecond, 0.002, {0.01, 0.0});
+    EXPECT_EQ(status.state, HealthState::kLost);
+    EXPECT_EQ(status.reason, "odometry stale: 2.846s (measurement stamp stale; callback recent)");
+}
+
+TEST(HealthMonitor, ClockDiscontinuityDoesNotProveNoSamples) {
+    HealthMonitor monitor(test_config());
+    const Timestamp now = 4 * kSecond;
+    const auto status = monitor.update(make_sample(now), now, kSecond, 0.0, {0.01, 2.99});
+    EXPECT_EQ(status.state, HealthState::kLost);
+    EXPECT_EQ(status.reason, "odometry stale: node clock discontinuity or rate mismatch");
+}
+
+TEST(HealthMonitor, NoOdometryRequiresArrivalEvidence) {
+    HealthMonitor monitor(test_config());
+    const auto status = monitor.update(make_sample(kSecond), kSecond, 0, 0.0,
+                                       {std::numeric_limits<double>::infinity(), {}});
+    EXPECT_EQ(status.state, HealthState::kLost);
+    EXPECT_EQ(status.reason, "no odometry received");
+    monitor.reset();
+    const auto rejected = monitor.update(make_sample(kSecond), kSecond, 0, 0.0, {0.01, {}});
+    EXPECT_EQ(rejected.state, HealthState::kLost);
+    EXPECT_EQ(rejected.reason, "no valid odometry (callback observed)");
+}
+
+TEST(HealthMonitor, StaleOdomDiagnosisCanRefineWhileLostStaysLatched) {
+    HealthMonitor monitor(test_config());
+    const Timestamp now = 2 * kSecond;
+    const auto busy = monitor.update(make_sample(now), now, kSecond, 0.45, {0.05, 0.0});
+    ASSERT_EQ(busy.state, HealthState::kLost);
+    ASSERT_EQ(busy.reason, "odometry stale: 1.000s (processing backlog 0.450s)");
+    const auto stopped = monitor.update(make_sample(now), now + kSecond, kSecond, 0.0, {1.05, 0.0});
+    EXPECT_EQ(stopped.state, HealthState::kLost);
+    EXPECT_EQ(stopped.reason, "odometry stale: 2.000s (no samples)");
+    EXPECT_DOUBLE_EQ(stopped.confidence, 0.0);
+    EXPECT_DOUBLE_EQ(stopped.state_age_sec, 1.0);
+}
+
+TEST(HealthMonitor, MissingStartupPrerequisiteAndStaleOdomClearWarmupProgress) {
+    auto config = test_config();
+    config.warmup_frames = 3;
+    HealthMonitor monitor(config);
+    const auto waiting_clock = monitor.wait_for_startup("waiting for odometry", 0);
+    EXPECT_EQ(waiting_clock.state, HealthState::kInitializing);
+    const auto waiting = monitor.wait_for_startup("waiting for odometry", kSecond);
+    EXPECT_EQ(waiting.state, HealthState::kInitializing);
+    const auto lost = monitor.wait_for_startup("waiting for odometry", 2 * kSecond);
+    EXPECT_EQ(lost.state, HealthState::kLost);
+    EXPECT_EQ(lost.reason, "waiting for odometry");
+    for (int i = 0; i < 2; ++i) {
+        const auto t = 2 * kSecond + (i + 1) * kSecond / 10;
+        EXPECT_EQ(monitor.update(make_sample(t), t, t).state, HealthState::kLost);
+        EXPECT_EQ(monitor.consecutive_good_frames(), i + 1);
+    }
+    EXPECT_EQ(monitor.update(make_sample(3 * kSecond), 3 * kSecond, 2 * kSecond).state,
+              HealthState::kLost);
+    EXPECT_EQ(monitor.consecutive_good_frames(), 0);
+    for (int i = 0; i < 3; ++i) {
+        const auto t = 3 * kSecond + (i + 1) * kSecond / 10;
+        EXPECT_EQ(monitor.update(make_sample(t), t, t).state,
+                  i == 2 ? HealthState::kOk : HealthState::kLost);
+    }
 }
 
 TEST(HealthMonitor, EnterLostKeepsTheFirstReason) {
@@ -208,11 +315,10 @@ TEST(HealthMonitor, LargeTimestampInversionStillTimesOut) {
     HealthMonitor monitor(test_config());
     const Timestamp start = kSecond;
     // 反序 500 ms 超出容差，仍按时间基准异常处理。
-    // 时间戳反序超出容差时 odom_age 是 +inf，reason 必须说「根本没收到」而不是 stale：
-    // 队列表里那帧的时间戳在「未来」，用它算出的积压没有意义。
+    // 时间戳反序超出容差时 odom_age 是 +inf，但未来戳已经存在，不能宣称无到达。
     const HealthStatus status = monitor.update(make_sample(start), start, start + kSecond / 2);
     EXPECT_EQ(status.state, HealthState::kLost);
-    EXPECT_EQ(status.reason, "no odometry received");
+    EXPECT_EQ(status.reason, "odometry timestamp ahead of node clock");
 }
 
 TEST(PoseSourceSelection, FollowsPolicy) {

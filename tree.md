@@ -61,7 +61,7 @@
 │   │   ├── cmake/diesel_localization_coreConfig.cmake.in
 │   │   ├── include/diesel/localization/
 │   │   │   ├── geometry.hpp           SE(3)/yaw/坐标变换
-│   │   │   ├── health.hpp             健康状态机与位姿源仲裁
+│   │   │   ├── health.hpp             健康状态机、初始化进度、里程计时序证据与位姿源仲裁
 │   │   │   ├── manifest.hpp           地图 manifest 解析/校验
 │   │   │   ├── pose.hpp               Pose3D / RegistrationSample 等值类型
 │   │   │   ├── pose_ekf.hpp           融合层 6 维误差状态 EKF
@@ -76,7 +76,7 @@
 │   │       ├── test_geometry.cpp
 │   │       ├── test_health.cpp
 │   │       ├── test_manifest.cpp
-│   │       ├── test_pose_ekf.cpp
+│   │       ├── test_pose_ekf.cpp                   融合层常值预测、方向增益、D89 非零力臂参考噪声与后验
 │   │       └── test_sha256.cpp
 │   │
 │   ├── diesel_localization_map/         L3 地图与配准，无 ROS
@@ -129,21 +129,22 @@
 │   │   ├── include/diesel/localization_ros/
 │   │   │   ├── adapters.hpp           点云/里程计/外部位姿校验与转换
 │   │   │   ├── conversion.hpp         ROS ↔ core/map 类型转换
-│   │   │   ├── localization_node.hpp  主节点
+│   │   │   ├── localization_node.hpp  主节点、配置来源、独立输入 TF、配对缓存与校正诊断
 │   │   │   └── map_server_node.hpp    地图服务节点
 │   │   ├── src/
-│   │   │   ├── adapters.cpp
+│   │   │   ├── adapters.cpp                  ROS 输入头、点云布局/字节序与位姿校验转换
 │   │   │   ├── conversion.cpp
 │   │   │   ├── localization_node.cpp
 │   │   │   ├── localization_node_main.cpp  localization_node 可执行入口
-│   │   │   ├── map_server_node.cpp
+│   │   │   ├── map_server_node.cpp    地图服务节点，启动日志记录配置来源
 │   │   │   └── map_server_node_main.cpp    map_server_node 可执行入口
 │   │   └── test/
-│   │       ├── localization_node_test_support.hpp  节点级测试夹具（临时地图/注入后端/话题驱动）
-│   │       ├── test_adapters.cpp
+│   │       ├── localization_node_test_support.hpp  节点级测试夹具（临时地图/注入后端/话题驱动及时间戳记录）
+│   │       ├── test_adapters.cpp             输入适配、异常布局、行填充、字节序及姿态负对照
 │   │       ├── test_conversion.cpp
-│   │       ├── test_localization_node.cpp          在进程内构造主节点跑状态/配准/诊断
-│   │       └── test_localization_node_map_errors.cpp  地图不可用时一帧 TF 都不发
+│   │       ├── test_localization_node.cpp          在进程内验证主节点状态、配准及接纳、配对时序、位姿仲裁、切源 TF、超时归因、人工初值、重定位并发、初始化等待、TF 故障分路、受控时钟跳变、配准失锁截止、显式恢复服务到 TF 及无效输入拒绝/有效活性及车体系视场边界、消费帧点数/耗时统计及生产点数门槛、D89 可观性特征基与坐标轴发布、D90 真实回放时钟切段与恢复、D91 多发布者重发及乱序输入
+│   │       ├── test_localization_node_map_errors.cpp  地图不可用时一帧 TF 都不发
+│   │       └── test_localization_tf_graph.cpp      DDS 发布者、父帧冲突、隔离与 TF 查询时间窗（D92）
 │   │
 │   ├── diesel_localization_relocalization/  全局重定位骨架（接口就位、推理未实现，P2 预留，默认 OFF）
 │   │   ├── CMakeLists.txt
@@ -159,8 +160,9 @@
 │       │   ├── sentry.yaml
 │       │   ├── infantry.yaml
 │       │   └── heavy.yaml             装甲兵种预留：2027 3v3 阵容不使用（步兵×2+哨兵×1）
-│       └── launch/
-│           └── localization.launch.py   由 config_name 选择兵种参数
+│       ├── launch/
+│       │   └── localization.launch.py   选择兵种并向各节点注入参数、地图与配置来源散列
+│       └── test/test_localization_launch.py   验证参数命名空间、覆盖顺序、来源追溯、实际参数全量读回及来源只读保护
 ```
 
 ## 记录约束

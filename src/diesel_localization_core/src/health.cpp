@@ -43,19 +43,32 @@ double clamp01(double value) {
     return std::clamp(value, 0.0, 1.0);
 }
 
-/// 里程计失效有三种完全不同的成因，必须能被现场区分开（decision.md D30）：
-/// 从来没收到过 / 收到过但现在长时间没新帧 / 帧在队列里积压着没人处理。
-/// 第三种是「本节点算得太慢」，把它写成 odometry timeout 会把排查方向直接带偏。
-std::string odom_failure_reason(double odom_age_sec, double odom_backlog_sec, double timeout_sec) {
-    if (!std::isfinite(odom_age_sec)) {
+/// 量测年龄、回调到达与处理耗时是独立证据（D76）。
+std::string odom_failure_reason(Timestamp now_ns, Timestamp last_odom_ns, double odom_age_sec,
+                                double odom_backlog_sec, double timeout_sec,
+                                const OdometryTiming& timing) {
+    if (last_odom_ns > now_ns && !std::isfinite(odom_age_sec)) {
+        return "odometry timestamp ahead of node clock";
+    }
+    if (timing.clock_elapsed_delta_sec &&
+        std::abs(*timing.clock_elapsed_delta_sec) > to_seconds(kTimestampSkewToleranceNs)) {
+        return "odometry stale: node clock discontinuity or rate mismatch";
+    }
+    if (last_odom_ns <= 0 && timing.arrival_age_sec && std::isinf(*timing.arrival_age_sec)) {
         return "no odometry received";
     }
-    char text[128];
-    if (odom_backlog_sec > 0.5 * timeout_sec) {
+    char text[160];
+    if (last_odom_ns <= 0) {
+        std::snprintf(text, sizeof(text), "no valid odometry (%s)",
+                      timing.arrival_age_sec ? "callback observed" : "arrival unknown");
+    } else if (odom_backlog_sec > 0.5 * timeout_sec) {
         std::snprintf(text, sizeof(text), "odometry stale: %.3fs (processing backlog %.3fs)",
                       odom_age_sec, odom_backlog_sec);
-    } else {
+    } else if (timing.arrival_age_sec && *timing.arrival_age_sec > timeout_sec) {
         std::snprintf(text, sizeof(text), "odometry stale: %.3fs (no samples)", odom_age_sec);
+    } else {
+        std::snprintf(text, sizeof(text), "odometry stale: %.3fs (measurement stamp stale; %s)",
+                      odom_age_sec, timing.arrival_age_sec ? "callback recent" : "arrival unknown");
     }
     return text;
 }
@@ -90,6 +103,25 @@ const char* to_string(PoseSource source) {
 
 HealthMonitor::HealthMonitor(HealthConfig config) : config_(config) {}
 
+HealthStatus HealthMonitor::wait_for_startup(const std::string& reason, Timestamp now_ns) {
+    if (ever_ok_) {
+        return snapshot(now_ns);
+    }
+    if (start_ns_ == 0) {
+        start_ns_ = now_ns;
+        state_since_ns_ = now_ns;
+    }
+    good_frames_ = 0;
+    last_confidence_ = 0.0;
+    if (state_ == HealthState::kInitializing) {
+        reason_ = reason;
+        if (start_ns_ > 0 && age_seconds(now_ns, start_ns_) >= config_.lost_timeout_sec) {
+            transition(HealthState::kLost, reason, now_ns);
+        }
+    }
+    return snapshot(now_ns);
+}
+
 HealthStatus HealthMonitor::enter_lost(const std::string& reason, Timestamp now_ns) {
     if (start_ns_ == 0) {
         start_ns_ = now_ns;
@@ -97,6 +129,9 @@ HealthStatus HealthMonitor::enter_lost(const std::string& reason, Timestamp now_
     }
     if (state_ != HealthState::kLost) {
         transition(HealthState::kLost, reason, now_ns);
+    }
+    if (!ever_ok_) {
+        good_frames_ = 0;
     }
     last_confidence_ = 0.0;
     return snapshot(now_ns);
@@ -107,6 +142,7 @@ void HealthMonitor::reset() {
     state_since_ns_ = 0;
     start_ns_ = 0;
     last_valid_ns_ = 0;
+    last_valid_acceptance_ns_ = 0;
     first_bad_ns_ = 0;
     good_frames_ = 0;
     ever_ok_ = false;
@@ -190,8 +226,21 @@ SampleQuality evaluate_quality(const RegistrationSample& sample, const HealthCon
 
 } // namespace
 
+bool HealthMonitor::odometry_stale(Timestamp now_ns, Timestamp last_odom_ns) const {
+    const double age = age_seconds(now_ns, last_odom_ns);
+    return !std::isfinite(age) || age > config_.odom_timeout_sec;
+}
+
+bool HealthMonitor::registration_timed_out(Timestamp now_ns) const {
+    // 量测戳继续用于 age_sec（以及节点校正 TF）；失锁时限从实际接纳起算（D82）。
+    return ever_ok_ && state_ != HealthState::kLost && last_valid_acceptance_ns_ > 0 &&
+           now_ns >= last_valid_acceptance_ns_ &&
+           age_seconds(now_ns, last_valid_acceptance_ns_) >= config_.lost_timeout_sec;
+}
+
 HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp now_ns,
-                                   Timestamp last_odom_ns, double odom_backlog_sec) {
+                                   Timestamp last_odom_ns, double odom_backlog_sec,
+                                   const OdometryTiming& timing, const char* invalid_reason) {
     if (start_ns_ == 0) {
         start_ns_ = now_ns;
         state_since_ns_ = now_ns;
@@ -199,14 +248,26 @@ HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp n
 
     // 里程计断流是最高优先级失效：没有 odom 就没有 map->odom 的合成基础。
     const double odom_age = age_seconds(now_ns, last_odom_ns);
-    if (!std::isfinite(odom_age) || odom_age > config_.odom_timeout_sec) {
+    if (odometry_stale(now_ns, last_odom_ns)) {
+        const auto reason = odom_failure_reason(now_ns, last_odom_ns, odom_age, odom_backlog_sec,
+                                                config_.odom_timeout_sec, timing);
         if (state_ != HealthState::kLost) {
-            transition(HealthState::kLost,
-                       odom_failure_reason(odom_age, odom_backlog_sec, config_.odom_timeout_sec),
-                       now_ns);
+            transition(HealthState::kLost, reason, now_ns);
+        } else if (reason_.rfind("odometry stale:", 0) == 0) {
+            // 只更新已失效里程计的诊断；LOST 粘滞和其他首发故障原因保持。
+            reason_ = reason;
+        }
+        if (!ever_ok_) {
+            // 启动期失去里程计时，之前的合格帧不能跨故障继续累计（F1）。
+            good_frames_ = 0;
         }
         last_confidence_ = 0.0;
         return snapshot(now_ns);
+    }
+
+    // 雷达结果即使先于状态定时器回调，也不能跨已届满的无有效配准时限提交。
+    if (sample.has_registration_quality && registration_timed_out(now_ns)) {
+        return enter_lost("no valid registration", now_ns);
     }
 
     // LOST 分两档（decision.md D57）：
@@ -225,6 +286,7 @@ HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp n
 
         if (valid && quality.good) {
             last_valid_ns_ = std::max(last_valid_ns_, sample.stamp_ns);
+            last_valid_acceptance_ns_ = now_ns;
             ++good_frames_;
 
             if (good_frames_ >= config_.warmup_frames) {
@@ -241,6 +303,7 @@ HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp n
     const bool valid = sample.valid && sample.stamp_ns > 0;
     if (valid) {
         last_valid_ns_ = std::max(last_valid_ns_, sample.stamp_ns);
+        last_valid_acceptance_ns_ = now_ns;
         const SampleQuality quality = evaluate_quality(sample, config_);
         const bool good = quality.good;
 
@@ -260,6 +323,10 @@ HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp n
             } else if (first_bad_ns_ != 0 &&
                        age_seconds(now_ns, first_bad_ns_) >= config_.lost_timeout_sec) {
                 transition(HealthState::kLost, "initialization timeout", now_ns);
+            } else {
+                reason_ = good ? "warming up: " + std::to_string(good_frames_) + "/" +
+                                     std::to_string(config_.warmup_frames)
+                               : "waiting for qualifying registration";
             }
         } else if (state_ == HealthState::kOk) {
             if (!good) {
@@ -293,12 +360,13 @@ HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp n
             if (age_seconds(now_ns, start_ns_) >= config_.lost_timeout_sec) {
                 transition(HealthState::kLost, "no valid registration during initialization",
                            now_ns);
+            } else {
+                reason_ = "waiting for valid registration";
             }
         } else if (state_ == HealthState::kOk) {
-            transition(HealthState::kDegraded, "registration rejected", now_ns);
-        } else if (state_ == HealthState::kDegraded &&
-                   age_seconds(now_ns, last_valid_ns_) >= config_.lost_timeout_sec) {
-            transition(HealthState::kLost, "no valid registration", now_ns);
+            transition(HealthState::kDegraded, invalid_reason, now_ns);
+        } else if (state_ == HealthState::kDegraded) {
+            reason_ = invalid_reason;
         }
     }
 

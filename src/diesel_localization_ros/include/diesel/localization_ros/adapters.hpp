@@ -22,19 +22,19 @@ namespace diesel::localization_ros {
 
 bool to_timestamp_ns(const builtin_interfaces::msg::Time& stamp, std::int64_t* stamp_ns);
 
-/// 校验 x/y/z 字段存在且为 32 位浮点，宽高乘积非零。
+/// 校验 XYZ 单值 FLOAT32 字段、字段偏移、宽高、步长与数据长度。
 bool validate_point_cloud(const sensor_msgs::msg::PointCloud2& cloud, std::string* error);
 
-/// 转换点云；非法点（NaN/Inf）被跳过。失败时 error 非空。
+/// 按行步长与字节序转换点云；跳过 NaN/Inf，全部无效或布局错误时 error 非空。
 diesel::localization_map::PointCloud to_point_cloud(const sensor_msgs::msg::PointCloud2& cloud,
                                                     std::string* error);
 
-/// 位姿必须全部有限，四元数模长不能接近 0。
+/// 位姿必须全部有限，四元数模长有限且不能接近 0。
 bool to_isometry(const geometry_msgs::msg::Pose& pose, Eigen::Isometry3d* transform);
 
 bool validate_odometry(const nav_msgs::msg::Odometry& odometry, std::string* error);
 
-/// Header 的 frame_id 非空且 stamp 非零。
+/// Header 的 frame_id 非空，stamp 非零且秒/纳秒合法。
 bool validate_header(const std_msgs::msg::Header& header, const char* expected_frame,
                      std::string* error);
 

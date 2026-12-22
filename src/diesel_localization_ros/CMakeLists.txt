@@ -10,12 +10,14 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 find_package(ament_cmake REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rcl_interfaces REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(builtin_interfaces REQUIRED)
 find_package(tf2_ros REQUIRED)
+find_package(tf2_msgs REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(Eigen3 REQUIRED NO_MODULE)
 find_package(diesel_localization_core REQUIRED)
@@ -49,6 +51,7 @@ foreach(_dep diesel_localization_core diesel_localization_map)
 endforeach()
 ament_target_dependencies(${PROJECT_NAME}_lib
     rclcpp
+    rcl_interfaces
     geometry_msgs
     nav_msgs
     sensor_msgs
@@ -56,6 +59,7 @@ ament_target_dependencies(${PROJECT_NAME}_lib
     builtin_interfaces
     Eigen3
     tf2_ros
+    tf2_msgs
     diesel_localization_core
     diesel_localization_map
 )
@@ -89,6 +93,7 @@ install(
 
 if(BUILD_TESTING)
     find_package(ament_cmake_gtest REQUIRED)
+    find_package(rosgraph_msgs REQUIRED)
 
     function(diesel_add_test name source)
         ament_add_gtest(${name} ${source})
@@ -105,6 +110,7 @@ if(BUILD_TESTING)
         TIMEOUT 180
     )
     target_link_libraries(test_localization_node ${PROJECT_NAME}_lib)
+    ament_target_dependencies(test_localization_node rosgraph_msgs)
     # 生产参数夹具（D63，评审意见 3）：用例必须从 sentry.yaml 实物读生产值，不能再手抄。
     # 路径在配置期由 CMake 解析成绝对路径注入，不依赖运行时 cwd，也不走 ament 资源路径
     # ——sentry.yaml 的权威出处是 bringup 包，而 ament 前缀只含「已安装」的那一份，
@@ -120,11 +126,19 @@ if(BUILD_TESTING)
         TIMEOUT 120
     )
     target_link_libraries(test_localization_node_map_errors ${PROJECT_NAME}_lib)
+
+    ament_add_gtest(
+        test_localization_tf_graph test/test_localization_tf_graph.cpp
+        SKIP_LINKING_MAIN_LIBRARIES
+        TIMEOUT 60
+    )
+    target_link_libraries(test_localization_tf_graph ${PROJECT_NAME}_lib)
+    ament_target_dependencies(test_localization_tf_graph rosgraph_msgs)
 endif()
 
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 ament_export_dependencies(
-    rclcpp geometry_msgs nav_msgs sensor_msgs std_msgs builtin_interfaces tf2_ros
+    rclcpp rcl_interfaces geometry_msgs nav_msgs sensor_msgs std_msgs builtin_interfaces tf2_ros tf2_msgs
     diesel_localization_core diesel_localization_map
 )
 ament_package()

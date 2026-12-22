@@ -5,8 +5,11 @@
 
 #include "diesel/localization/pose_ekf.hpp"
 
+#include <Eigen/Cholesky>
+#include <Eigen/Eigenvalues>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -218,4 +221,148 @@ TEST(PoseEkf, RotationResidualTakesShortWayAround) {
 }
 
 } // namespace
+TEST(PoseEkf, D3ObliqueBasisKeepsWeakModeGainCappedAndCovarianceValid) {
+    PoseEkf ekf(enabled_config());
+    Eigen::Isometry3d initial = Eigen::Isometry3d::Identity();
+    initial.translation() = Eigen::Vector3d(3.0, -2.0, 0.5);
+    ekf.reset(initial);
+    Eigen::Matrix<double, kPoseDofCount, kPoseDofCount> basis =
+        Eigen::Matrix<double, kPoseDofCount, kPoseDofCount>::Identity();
+    const Eigen::Vector3d tangent(1.0 / std::sqrt(2.0), -1.0 / std::sqrt(2.0), 0.0);
+    const Eigen::Vector3d normal(1.0 / std::sqrt(2.0), 1.0 / std::sqrt(2.0), 0.0);
+    basis.col(0).head<3>() = tangent;
+    basis.col(1).head<3>() = normal;
+    const std::array<bool, kPoseDofCount> observable{false, true, true, true, true, true};
+    ekf.predict(100.0);
+    Eigen::Isometry3d measurement = initial;
+    measurement.translation() += tangent + 0.4 * normal;
+    const Eigen::Vector3d lever = initial.translation();
+    const Eigen::Isometry3d output = ekf.update_in_basis(measurement, basis, observable, lever);
+    // Express the actual correction in the same lever coordinates used by the filter.
+    const Eigen::Isometry3d delta = output * initial.inverse();
+    const Eigen::AngleAxisd rotation(delta.linear());
+    const Eigen::Vector3d at_lever =
+        delta.translation() + (rotation.angle() * rotation.axis()).cross(lever);
+    EXPECT_GE(at_lever.dot(tangent), 0.0);
+    EXPECT_LE(at_lever.dot(tangent), kMaxUnobservableGain + 1e-10);
+    EXPECT_GT(at_lever.dot(normal), 0.2);
+    EXPECT_TRUE(ekf.covariance().allFinite());
+    EXPECT_TRUE(ekf.covariance().isApprox(ekf.covariance().transpose(), 1e-12));
+    ekf.predict(100000.0);
+    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, kPoseDofCount, kPoseDofCount>> solver(
+        ekf.covariance());
+    ASSERT_EQ(solver.info(), Eigen::Success);
+    EXPECT_GE(solver.eigenvalues().minCoeff(), -1e-12);
+    EXPECT_LE((ekf.covariance().topLeftCorner<3, 3>().diagonal().maxCoeff()),
+              kMaxVarianceTranslationM2);
+    EXPECT_LE((ekf.covariance().bottomRightCorner<3, 3>().diagonal().maxCoeff()),
+              kMaxVarianceRotationRad2);
+    std::printf("D3_EKF tangent=%.6f normal=%.6f min_eigen=%.6f\n", at_lever.dot(tangent),
+                at_lever.dot(normal), solver.eigenvalues().minCoeff());
+}
+
+TEST(PoseEkf, D3LeverNoiseMatchesReferenceCorrectionAndPosterior) {
+    using Matrix6 = Eigen::Matrix<double, kPoseDofCount, kPoseDofCount>;
+    using Vector6 = Eigen::Matrix<double, kPoseDofCount, 1>;
+    const auto config = enabled_config();
+    const Eigen::Vector3d tangent(1.0 / std::sqrt(2.0), -1.0 / std::sqrt(2.0), 0.0);
+    const Eigen::Vector3d normal(1.0 / std::sqrt(2.0), 1.0 / std::sqrt(2.0), 0.0);
+
+    // Same translation-only observation at zero and nonzero lever, then a
+    // second nonzero-lever observation with both translation and rotation noise.
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        SCOPED_TRACE(scenario);
+        Eigen::Isometry3d initial = Eigen::Isometry3d::Identity();
+        if (scenario != 0) {
+            initial.translation() = Eigen::Vector3d(3.0, -2.0, 0.5);
+        }
+        const Eigen::Vector3d lever = initial.translation();
+        Matrix6 basis = Matrix6::Identity();
+        basis.col(0).head<3>() = tangent;
+        basis.col(1).head<3>() = normal;
+        std::array<bool, kPoseDofCount> observable{false, true, true, true, true, true};
+        Vector6 residual = Vector6::Zero();
+        residual.head<3>() = tangent + 0.4 * normal;
+        if (scenario == 2) {
+            basis.bottomRightCorner<3, 3>() = basis.topLeftCorner<3, 3>();
+            observable[4] = false;
+            residual.tail<3>() = Eigen::Vector3d(0.03, -0.02, 0.015);
+        }
+        const Eigen::Vector3d omega = residual.tail<3>();
+        Eigen::Isometry3d measurement_delta = Eigen::Isometry3d::Identity();
+        measurement_delta.translation() = residual.head<3>();
+        if (omega.norm() > 0.0) {
+            measurement_delta.linear() =
+                Eigen::AngleAxisd(omega.norm(), omega.normalized()).toRotationMatrix();
+        }
+        const Eigen::Isometry3d measurement = measurement_delta * initial;
+        PoseEkf ekf(config);
+        ekf.reset(initial);
+        ekf.predict(100.0);
+        const Matrix6 prior_world = ekf.covariance();
+
+        // Reference: independently transport each world-coordinate unit error
+        // to the lever (translation += rotation x lever) and then the modal basis.
+        // Sum the six independent world noise contributions, scaling weak modes
+        // after transport. This also captures translation/rotation cross terms.
+        Matrix6 world_to_feature;
+        Matrix6 noise_feature = Matrix6::Zero();
+        Vector6 scales = Vector6::Ones();
+        for (int mode = 0; mode < kPoseDofCount; ++mode) {
+            if (!observable[mode]) {
+                scales[mode] = config.unobservable_noise_scale;
+            }
+        }
+        for (int axis = 0; axis < kPoseDofCount; ++axis) {
+            Vector6 unit = Vector6::Unit(axis);
+            unit.head<3>() += unit.tail<3>().cross(lever);
+            world_to_feature.col(axis) = basis.transpose() * unit;
+            const Vector6 noise_direction = scales.cwiseProduct(world_to_feature.col(axis));
+            const double sigma = axis < 3 ? config.measurement_noise_translation_m
+                                          : config.measurement_noise_rotation_rad;
+            noise_feature += (sigma * sigma) * noise_direction * noise_direction.transpose();
+        }
+        const double noise_cross = noise_feature.topRightCorner<3, 3>().cwiseAbs().maxCoeff();
+        if (scenario == 0) {
+            EXPECT_DOUBLE_EQ(noise_cross, 0.0);
+        } else {
+            EXPECT_GT(noise_cross, 1e-6);
+        }
+        const Matrix6 prior_feature = world_to_feature * prior_world * world_to_feature.transpose();
+        const Matrix6 innovation = prior_feature + noise_feature;
+        Matrix6 gain = innovation.ldlt().solve(prior_feature.transpose()).transpose();
+        for (int mode = 0; mode < kPoseDofCount; ++mode) {
+            if (!observable[mode]) {
+                const double weak_gain = std::clamp(gain(mode, mode), 0.0, kMaxUnobservableGain);
+                gain.row(mode).setZero();
+                gain(mode, mode) = weak_gain;
+            }
+        }
+        const Matrix6 feature_to_world = world_to_feature.inverse();
+        const Vector6 expected = feature_to_world * gain * world_to_feature * residual;
+        // Joseph update in the modal basis, then return the posterior to the
+        // original world error coordinates. The production path updates there.
+        const Matrix6 remaining = Matrix6::Identity() - gain;
+        const Matrix6 posterior_feature = remaining * prior_feature * remaining.transpose() +
+                                          gain * noise_feature * gain.transpose();
+        const Matrix6 expected_posterior =
+            feature_to_world * posterior_feature * feature_to_world.transpose();
+
+        const Eigen::Isometry3d delta =
+            ekf.update_in_basis(measurement, basis, observable, lever) * initial.inverse();
+        const Eigen::AngleAxisd rotation(delta.linear());
+        Vector6 actual;
+        actual.head<3>() = delta.translation();
+        actual.tail<3>() = rotation.angle() * rotation.axis();
+        const double correction_error = (actual - expected).cwiseAbs().maxCoeff();
+        const double posterior_error =
+            (ekf.covariance() - expected_posterior).cwiseAbs().maxCoeff();
+        std::printf("D3_LEVER_NOISE scenario=%d noise_cross=%.12g strong_gain=%.12f "
+                    "correction_error=%.12g posterior_error=%.12g\n",
+                    scenario, noise_cross, gain(1, 1), correction_error, posterior_error);
+        EXPECT_LT(correction_error, 1e-10);
+        EXPECT_LT(posterior_error, 1e-10);
+    }
+}
+
 } // namespace diesel::localization

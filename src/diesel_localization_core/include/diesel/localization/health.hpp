@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace diesel::localization {
@@ -29,7 +30,7 @@ struct HealthConfig {
     double ok_inlier_ratio{0.55};
     /// DEGRADED 的内点率下限。
     double degraded_inlier_ratio{0.35};
-    /// 无有效配准超过该时长进入 LOST。
+    /// 自最近有效配准接纳时刻起无新接纳达到该时长进入 LOST（D82）。
     double lost_timeout_sec{1.0};
     /// 里程计断流超过该时长直接进入 LOST。
     double odom_timeout_sec{0.5};
@@ -63,18 +64,35 @@ struct HealthStatus {
     std::string reason;
 };
 
-/// 有状态健康监视器。非线程安全，由节点在单线程内调用。
+/// 由里程计接收端独立提供的时序证据（秒，D76）。缺值表示未观测到该项证据。
+struct OdometryTiming {
+    /// 单调时钟上的最近一次回调到达年龄；+inf 表示已观测但从未进入回调。
+    std::optional<double> arrival_age_sec;
+    /// 自最近有效处理以来，节点时钟经过时长减单调时钟经过时长。
+    std::optional<double> clock_elapsed_delta_sec;
+};
+
+/// 有状态健康监视器。非线程安全，由节点在互斥区内调用。
 class HealthMonitor {
   public:
     explicit HealthMonitor(HealthConfig config = {});
 
     /// 输入最近一帧配准结果、当前时间与最近一次里程计时间。
-    /// `last_odom_ns == 0` 表示尚未收到里程计。
-    /// `odom_backlog_sec` 是最近一个窗口内「里程计帧在队列里等了多久」的最大值：
-    /// 它把「根本没有里程计」和「里程计来了但 executor 忙着配准、没人处理」区分开，
-    /// 否则两种完全不同的故障会共用同一句 reason（decision.md D30）。
+    /// `last_odom_ns == 0` 表示尚无有效里程计量测。消息戳只用于量测新鲜度判定。
+    /// `odom_backlog_sec` 是近期独立观察到的处理延迟，不能传入消息年龄或历史峰值。
+    /// 缺少回调到达证据时只报告量测过期，不推断未收到样本（D76）。
     HealthStatus update(const RegistrationSample& sample, Timestamp now_ns, Timestamp last_odom_ns,
-                        double odom_backlog_sec = 0.0);
+                        double odom_backlog_sec = 0.0, const OdometryTiming& timing = {},
+                        const char* invalid_reason = "registration rejected");
+
+    /// 用与 update 相同的量测年龄判据检查里程计，包括超容差的未来戳。
+    bool odometry_stale(Timestamp now_ns, Timestamp last_odom_ns) const;
+
+    /// 已建立健康的雷达路径无有效量测接纳时限；外部量测过期另按 D69。
+    bool registration_timed_out(Timestamp now_ns) const;
+
+    /// 启动期缺少量测前提时记录具体等待原因，沿用 lost_timeout_sec 及启动期恢复规则。
+    HealthStatus wait_for_startup(const std::string& reason, Timestamp now_ns);
 
     /// 显式进入 LOST，幂等。用于没有配准帧可喂的失效（地图没加载成功、TF 查不到等）：
     /// 这类故障在 update() 里永远进不来，健康状态会永久停在 INITIALIZING。
@@ -90,6 +108,8 @@ class HealthMonitor {
     HealthState state() const { return state_; }
     /// 是否成功进入过 OK。`false` 表示这个监视器还处在「启动期」。
     bool ever_ok() const { return ever_ok_; }
+    /// 健康状态机实际累计的连续合格帧数；诊断只读，在节点锁下读取。
+    int consecutive_good_frames() const { return good_frames_; }
 
   private:
     void transition(HealthState next, const std::string& reason, Timestamp now_ns);
@@ -101,6 +121,7 @@ class HealthMonitor {
     Timestamp state_since_ns_{0};
     Timestamp start_ns_{0};
     Timestamp last_valid_ns_{0};
+    Timestamp last_valid_acceptance_ns_{0};
     Timestamp first_bad_ns_{0};
     int good_frames_{0};
     /// 是否曾经进入过 OK。它把两种 LOST 分开（decision.md D57）：

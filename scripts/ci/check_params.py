@@ -43,16 +43,16 @@ NODE_SOURCES = {
 
 # 由 launch 注入、允许不出现在兵种配置里的参数。
 # 来源：README「关键参数」段末注 + src/diesel_localization_bringup/launch/localization.launch.py。
-LAUNCH_INJECTED = frozenset({"map_manifest", "verify_map_hashes"})
+LAUNCH_INJECTED = frozenset({"map_manifest", "verify_map_hashes", "config_source"})
 
 # 位姿自由度总数，与 `src/diesel_localization_core/include/diesel/localization_map/observability.hpp`
 # 的 `kDofCount` 相同。本脚本只看 yaml，不解析 C++，所以这里按事实重述一次；
 # 两边漂移的后果是「判据悄悄失效」，因此改动时两处必须一起改（decision.md D58）。
 K_DOF_COUNT = 6
 
-# declare_parameter<T>("name", default)
+# declare_parameter<T>("name", default[, descriptor])：命名描述符是可选元数据，默认值仍逐项核对。
 DECLARE_RE = re.compile(
-    r'declare_parameter<([^>]+)>\(\s*"([^"]+)"\s*,\s*(.+?)\s*\)\s*;'
+    r'declare_parameter<([^>]+)>\(\s*"([^"]+)"\s*,\s*(.+?)(?:\s*,\s*[A-Za-z_]\w*)?\s*\)\s*;'
 )
 # constexpr double kDefaultStateRateHz = 50.0;
 CONSTEXPR_RE = re.compile(
