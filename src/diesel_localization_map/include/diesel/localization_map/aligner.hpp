@@ -50,6 +50,9 @@ class Aligner {
   public:
     virtual ~Aligner() = default;
 
+    /// 输入两侧必须满足的算法最小点数；0 表示后端无额外点数前置条件。
+    virtual std::size_t minimum_input_points() const { return 0; }
+
     virtual AlignResult align(const PointCloud& source, const PointCloud& target,
                               const Eigen::Isometry3d& initial_guess) = 0;
 };

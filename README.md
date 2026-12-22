@@ -72,6 +72,9 @@ MID360 点云 ──► point_lio（仅里程计）──► T_odom_lidar
   任一侧点数低于协方差近邻数、点云含非有限值或近邻数非法，必须拒绝本次配准并返回初值、
   零迭代、零内点率及明确的诊断；后续有效点云仍可配准。近邻数可由后端选项配置，
   本项目要求至少三个点才可能定义局部平面。
+  定位节点应在调用后端前跳过点数不足的帧并节流告警，把无效样本交给既有健康状态机；
+  跳帧不刷新有效位姿与 TF 戳，不消耗待用人工重定位初值。连续无有效配准按健康契约进入 `LOST`。
+  空点云及裁切后为空的点云继续按原有空帧丢弃和断流判据处理。
 - **融合**：`diesel_localization_ros` 由 `T_map_lidar` 与 `T_odom_lidar` 合成
   `map → odom`，以 20 Hz 发布；`LocalizationState` 以 50 Hz 发布。
 - **位姿滤波**：融合层对 `map → odom` 做 EKF（`decision.md` D24）。配准是 5 Hz 的离散量测，
@@ -210,6 +213,7 @@ include 本仓 launch 时用 `PushRosNamespace` 注入**，本仓的 `localizati
 | `recover_frames` | `3` | `DEGRADED → OK` 所需连续好帧数 |
 | `align_max_iterations` | `10` | 配准后端（默认 PCL GICP）最大迭代次数 |
 | `align_max_correspondence_m` | `0.5` | 配准后端最大对应点距离（m） |
+| `gicp_k_correspondences` | `20` | GICP 协方差近邻数（启动时配置，整数范围 3..INT_MAX）。源点云最终裁切、降采样后的点数与降采样后的目标地图点数都不得低于该值；超出范围则节点保持 `LOST`。内置 ICP 不使用该选项 |
 | `fov_horizontal_deg` | `360.0` | 水平视场开口角（度）。`360` 表示不裁切；小于 `360` 时按 `base_frame` 前向为 0° 裁切点云后再配准（见 `decision.md` D23） |
 | `fov_vertical_deg` | `180.0` | 垂直视场开口角（度）。`180` 表示不裁切 |
 | `fov_center_yaw_deg` | `0.0` | 视场中心相对 `base_frame` 前向的偏航（度），用于把裁切窗口转向感兴趣方向 |

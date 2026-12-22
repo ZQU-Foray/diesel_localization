@@ -29,6 +29,7 @@ class PclGicpAligner final : public Aligner {
     PclGicpAligner(const PclGicpAligner&) = delete;
     PclGicpAligner& operator=(const PclGicpAligner&) = delete;
 
+    std::size_t minimum_input_points() const override;
     AlignResult align(const PointCloud& source, const PointCloud& target,
                       const Eigen::Isometry3d& initial_guess) override;
 

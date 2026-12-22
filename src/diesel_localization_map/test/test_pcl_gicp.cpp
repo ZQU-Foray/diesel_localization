@@ -176,8 +176,8 @@ TEST(PclGicpAlignerTest, RejectsSparseSourceAndTargetBeforeAlign) {
     guess.translation() = Eigen::Vector3d(0.01, 0.02, 0.03);
     PclGicpAligner aligner(make_options());
 
-    for (const auto& result : {aligner.align(sparse, sufficient, guess),
-                               aligner.align(sufficient, sparse, guess)}) {
+    for (const auto& result :
+         {aligner.align(sparse, sufficient, guess), aligner.align(sufficient, sparse, guess)}) {
         EXPECT_FALSE(result.converged);
         EXPECT_EQ(result.iterations, 0);
         EXPECT_DOUBLE_EQ(result.inlier_ratio, 0.0);
@@ -201,11 +201,13 @@ TEST(PclGicpAlignerTest, KChangesTakeEffectAndRebuildTargetCovariances) {
     const PointCloud source = make_random_cloud(19, 1.0);
     AlignOptions options = make_options();
     PclGicpAligner aligner(options);
+    EXPECT_EQ(aligner.minimum_input_points(), 20U);
     ASSERT_GT(aligner.align(target, target, guess).iterations, 0);
     EXPECT_EQ(aligner.align(source, target, guess).iterations, 0);
 
     options.gicp_k_correspondences = 10;
     aligner.set_options(options);
+    EXPECT_EQ(aligner.minimum_input_points(), 10U);
     const auto changed = aligner.align(source, target, guess);
     PclGicpAligner fresh(options);
     const auto expected = fresh.align(source, target, guess);

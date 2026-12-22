@@ -166,8 +166,11 @@ class AlignCallLog {
 
 class FixedDelayAligner : public Aligner {
   public:
-    FixedDelayAligner(std::chrono::microseconds delay, std::shared_ptr<AlignCallLog> log)
-        : delay_(delay), log_(std::move(log)) {}
+    FixedDelayAligner(std::chrono::microseconds delay, std::shared_ptr<AlignCallLog> log,
+                      std::size_t minimum_points = 0)
+        : delay_(delay), log_(std::move(log)), minimum_points_(minimum_points) {}
+
+    std::size_t minimum_input_points() const override { return minimum_points_; }
 
     AlignResult align(const PointCloud& source, const PointCloud& /*target*/,
                       const Eigen::Isometry3d& initial_guess) override {
@@ -188,6 +191,7 @@ class FixedDelayAligner : public Aligner {
   private:
     std::chrono::microseconds delay_;
     std::shared_ptr<AlignCallLog> log_;
+    std::size_t minimum_points_;
 };
 
 /// 用 CPU 把配准时长「烧」出来，而不是 `sleep`。
@@ -242,7 +246,7 @@ struct StateRecord {
 
 inline sensor_msgs::msg::PointCloud2 make_cloud_msg(const std::string& frame,
                                                     const builtin_interfaces::msg::Time& stamp,
-                                                    std::size_t count) {
+                                                    std::size_t count, float spacing = 0.5F) {
     sensor_msgs::msg::PointCloud2 message;
     message.header.frame_id = frame;
     message.header.stamp = stamp;
@@ -264,7 +268,7 @@ inline sensor_msgs::msg::PointCloud2 make_cloud_msg(const std::string& frame,
     message.data.resize(message.row_step);
     auto* values = reinterpret_cast<float*>(message.data.data());
     for (std::size_t index = 0; index < count; ++index) {
-        values[3 * index] = 0.5F * static_cast<float>(index);
+        values[3 * index] = spacing * static_cast<float>(index);
         values[3 * index + 1] = 0.0F;
         values[3 * index + 2] = 0.0F;
     }
@@ -306,16 +310,20 @@ class NodeHarness {
     /// 传 0 用 rclcpp 默认（按硬件并发数）。
     /// `busy_align` 为真时用忙等的 `BusyAligner`（占住 CPU），否则用 `FixedDelayAligner`。
     NodeHarness(std::vector<rclcpp::Parameter> overrides, std::chrono::microseconds align_delay,
-                std::size_t threads = 0, bool busy_align = false) {
+                std::size_t threads = 0, bool busy_align = false, std::size_t minimum_points = 0,
+                bool use_default_backend = false) {
         auto options = rclcpp::NodeOptions();
         options.parameter_overrides(overrides);
         align_log_ = std::make_shared<AlignCallLog>();
-        if (busy_align) {
+        if (use_default_backend) {
+            node_ = std::make_unique<LocalizationNode>(options);
+        } else if (busy_align) {
             node_ = std::make_unique<LocalizationNode>(
                 options, std::make_unique<BusyAligner>(align_delay, align_log_));
         } else {
             node_ = std::make_unique<LocalizationNode>(
-                options, std::make_unique<FixedDelayAligner>(align_delay, align_log_));
+                options,
+                std::make_unique<FixedDelayAligner>(align_delay, align_log_, minimum_points));
         }
         spy_ = std::make_shared<rclcpp::Node>("diesel_localization_test_spy");
         state_sub_ = spy_->create_subscription<diesel_localization_ros::msg::LocalizationState>(
@@ -376,13 +384,13 @@ class NodeHarness {
     /// `stamp_offset_ns` 只改 header 时间戳（模拟传感器时钟与节点时钟的偏差），
     /// 收到时刻仍然是节点时钟——审计附带 (a) 要区分的正是这两个时钟域。
     void publish_cloud(std::size_t count, const std::string& frame = "base_footprint",
-                       std::int64_t stamp_offset_ns = 0) {
+                       std::int64_t stamp_offset_ns = 0, float spacing = 0.5F) {
         auto stamp = spy_->now();
         if (stamp_offset_ns != 0) {
             stamp = rclcpp::Time(stamp.nanoseconds() + stamp_offset_ns);
         }
         last_cloud_stamp_ns_ = stamp.nanoseconds();
-        const auto message = make_cloud_msg(frame, stamp, count);
+        const auto message = make_cloud_msg(frame, stamp, count, spacing);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (!cloud_pub_) {
             cloud_pub_ = spy_->create_publisher<sensor_msgs::msg::PointCloud2>(

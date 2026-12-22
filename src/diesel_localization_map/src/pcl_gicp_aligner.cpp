@@ -83,6 +83,11 @@ void PclGicpAligner::set_options(const AlignOptions& options) {
     options_ = options;
 }
 
+std::size_t PclGicpAligner::minimum_input_points() const {
+    const int k = options_.gicp_k_correspondences;
+    return k >= AlignOptions::kMinGicpCorrespondences ? static_cast<std::size_t>(k) : 0;
+}
+
 AlignResult PclGicpAligner::align(const PointCloud& source, const PointCloud& target,
                                   const Eigen::Isometry3d& initial_guess) {
     AlignResult result;
@@ -92,14 +97,15 @@ AlignResult PclGicpAligner::align(const PointCloud& source, const PointCloud& ta
     // 直接调用本后端的点云也必须有限；上游 ROS/PCD 路径正常情况下已经过滤。
     const int k = options_.gicp_k_correspondences;
     const auto counts = [&]() {
-        return " (source=" + std::to_string(source.size()) + " target=" +
-               std::to_string(target.size()) + " k=" + std::to_string(k) + ")";
+        return " (source=" + std::to_string(source.size()) +
+               " target=" + std::to_string(target.size()) + " k=" + std::to_string(k) + ")";
     };
     if (k < AlignOptions::kMinGicpCorrespondences) {
         result.error = "GICP invalid correspondence randomness" + counts();
         return result;
     }
-    if (source.size() < static_cast<std::size_t>(k) || target.size() < static_cast<std::size_t>(k)) {
+    if (source.size() < static_cast<std::size_t>(k) ||
+        target.size() < static_cast<std::size_t>(k)) {
         result.error = "GICP insufficient points" + counts();
         return result;
     }
@@ -131,11 +137,10 @@ AlignResult PclGicpAligner::align(const PointCloud& source, const PointCloud& ta
     // 只比地址会把「同一个对象被整体
     // 换内容」当成没换图，于是对着旧靶标优化、拿新靶标算质量（审计 L14）。
     const std::array<float, 4> fingerprint = target_fingerprint(target);
-    const bool target_unchanged = impl_->cached_target_pcl != nullptr &&
-                                  impl_->cached_target == &target &&
-                                  impl_->cached_target_size == target.points.size() &&
-                                  impl_->cached_target_fingerprint == fingerprint &&
-                                  impl_->cached_target_k == k;
+    const bool target_unchanged =
+        impl_->cached_target_pcl != nullptr && impl_->cached_target == &target &&
+        impl_->cached_target_size == target.points.size() &&
+        impl_->cached_target_fingerprint == fingerprint && impl_->cached_target_k == k;
     if (!target_unchanged) {
         impl_->cached_target_pcl = to_pcl(target);
         gicp.setInputTarget(impl_->cached_target_pcl);

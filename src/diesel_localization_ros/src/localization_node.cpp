@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <utility>
 
 namespace diesel::localization_ros {
@@ -105,6 +106,13 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
     align_options.max_iterations = declare_parameter<int>("align_max_iterations", 10);
     align_options.max_correspondence_distance_m =
         declare_parameter<double>("align_max_correspondence_m", 0.5);
+    const auto gicp_k = declare_parameter<std::int64_t>("gicp_k_correspondences", 20);
+    const bool gicp_k_valid =
+        gicp_k >= diesel::localization_map::AlignOptions::kMinGicpCorrespondences &&
+        gicp_k <= std::numeric_limits<int>::max();
+    if (gicp_k_valid) {
+        align_options.gicp_k_correspondences = static_cast<int>(gicp_k);
+    }
     max_correspondence_distance_m_ = align_options.max_correspondence_distance_m;
 
     // 视场裁切与可观测性（decision.md D23）。默认值必须让改造前后行为等价：
@@ -132,7 +140,8 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
     // 后端由编译期开关决定（decision.md D21）。启动时把实际后端打出来，
     // 免得出现「文档说 GICP、实际跑 ICP」这种只能在事后靠精度异常才发现的情况。
     // 注入后端只用于离线回放与节点级测试，日志必须明说，否则现场会误判成默认后端。
-    if (aligner) {
+    const bool injected_aligner = static_cast<bool>(aligner);
+    if (injected_aligner) {
         aligner_ = std::move(aligner);
         RCLCPP_INFO(get_logger(), "配准后端: 注入（测试）");
     } else {
@@ -221,7 +230,15 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
 
     tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
-    load_map();
+    if (gicp_k_valid || injected_aligner || aligner_->minimum_input_points() == 0) {
+        load_map();
+    } else {
+        // 启动参数错误时继续发布无效状态，避免 launch 因固定配置错误反复重启。
+        const std::string error =
+            "gicp_k_correspondences out of range [3, INT_MAX]: " + std::to_string(gicp_k);
+        RCLCPP_ERROR(get_logger(), "%s", error.c_str());
+        mark_map_unavailable(error);
+    }
 
     state_timer_ =
         create_wall_timer(std::chrono::duration<double>(1.0 / std::max(1.0, state_rate)),
@@ -590,6 +607,21 @@ void LocalizationNode::on_align_timer() {
         // 之后才清 `has_cloud_`，于是配准期间到达的新帧被当成「已消费」丢掉；TF 需要的
         // 「这帧点云的时刻」也在这里唯一地确定下来，后面不再受 `now()` 影响。
         has_cloud_ = false;
+        const std::size_t minimum_points = aligner_->minimum_input_points();
+        if (cloud.size() < minimum_points || map_.cloud.size() < minimum_points) {
+            // #18：无效帧进入既有健康状态机，保留待用重定位初值和上次有效 TF 戳。
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                                 "配准点数不足，跳过本帧 (source=%zu target=%zu k=%zu)",
+                                 cloud.size(), map_.cloud.size(), minimum_points);
+            diesel::localization::RegistrationSample sample;
+            sample.stamp_ns = stamp_ns;
+            sample.valid = false;
+            sample.source_points = cloud.size();
+            last_sample_ = sample;
+            health_status_ =
+                health_.update(sample, now().nanoseconds(), odom_ns, max_odom_lag_sec_);
+            return;
+        }
         last_align_stamp_ns_ = stamp_ns;
         odom_to_base_at_cloud = odom_to_base_;
         map_to_odom_origin = map_to_odom_.translation();
