@@ -592,6 +592,13 @@ Rejected:
 状态：已执行（2026-10-28）。`param-contract` 同时补上了 D16 记下的那笔「失去参数一致性
 门禁」的欠账，且不再依赖被删除的 Python 工具包。
 
+### 定位专属门禁的 CI 接入
+
+组织仓 [ZQU-Foray/.github#26](https://github.com/ZQU-Foray/.github/pull/26) 移除了单仓工作流。
+按 [本仓 Issue #25](https://github.com/ZQU-Foray/diesel_localization/issues/25) 将布局规则和既有检查脚本
+接回本仓 CI，公共 lint 和 ROS 2 运行环境继续复用。按 D21 保留独立的无 PCL 全量构建与测试，
+用公共 ROS 2 工作流的构建命令输入关闭 PCL。保留门禁自检和零测试结果失败的判定。
+
 ---
 
 ## D19 一次性分析报告不入库，门禁自检改用专门的探针文件
