@@ -42,6 +42,9 @@ ros2 bag play <recorded_bag> --clock
 
 - 需要已知初值时，向 `/localization/relocalize` 注入 `map → base_frame`，观察状态机是否
   回到 `INITIALIZING` 并收敛到 `OK`。
+- 本仓 `localization.launch.py` 在定位进程异常退出后延时 2 s 重新启动它。进程退出期间
+  无定位状态发布，下游必须检查新鲜度；新进程重新从无效定位状态初始化，收到足够有效配准后才恢复
+  `OK` 与有效 TF。通过其他 launch 或直接执行节点的装配需自行负责进程重启。
 - 建图与地图验证在**本仓之外**完成；本仓只消费符合 `manifest.yaml` 契约的地图（见「地图」）。
 - CI 只断言「可构建 + 可执行文件安装位置 + launch 参数可解析 + `colcon test` 通过」，
   **不对定位精度作断言**——精度验收在两处：实车录制包，与下游仿真仓 `diesel_simulation`

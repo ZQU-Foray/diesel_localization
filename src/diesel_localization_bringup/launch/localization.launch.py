@@ -61,6 +61,9 @@ def generate_launch_description():
                 name="diesel_localization",
                 output="screen",
                 parameters=common_params,
+                # Issue #18：异常退出时由本 launch 重新拉起定位节点。
+                respawn=True,
+                respawn_delay=2.0,
             ),
         ]
     )

@@ -420,7 +420,7 @@
 - [ ] **Issue #18 GICP 稀疏点云故障**：
   - [x] 后端输入防线与近邻数选项（D93），回归用例已补充，待独立运行验证。
   - [x] 节点参数、跳帧健康状态及重定位/TF 行为（D94），回归用例已补充，待独立运行验证。
-  - [ ] 本仓 launch 进程重启及重启取证。
+  - [x] 本仓 launch 进程重启（D95），待独立执行重启取证。
 
 - [ ] **P2 可选**：ONNX Runtime CPU 全局重定位（默认 OFF）
   （`diesel_localization_relocalization` 目前是**骨架**：`PlaceLocalizer::estimate()`
