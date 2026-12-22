@@ -151,11 +151,13 @@ const Eigen::Isometry3d& PoseEkf::update(const Eigen::Isometry3d& measurement,
     return apply_update(residual, gain, noise);
 }
 
-const Eigen::Isometry3d& PoseEkf::update_in_basis(
-    const Eigen::Isometry3d& measurement,
-    const Eigen::Matrix<double, kPoseDofCount, kPoseDofCount>& directions,
-    const std::array<bool, kPoseDofCount>& observable, const Eigen::Vector3d& lever_origin) {
-    if (!config_.enabled || std::all_of(observable.begin(), observable.end(), [](bool v) { return v; })) {
+const Eigen::Isometry3d&
+PoseEkf::update_in_basis(const Eigen::Isometry3d& measurement,
+                         const Eigen::Matrix<double, kPoseDofCount, kPoseDofCount>& directions,
+                         const std::array<bool, kPoseDofCount>& observable,
+                         const Eigen::Vector3d& lever_origin) {
+    if (!config_.enabled ||
+        std::all_of(observable.begin(), observable.end(), [](bool v) { return v; })) {
         return update(measurement);
     }
     if (!is_finite(measurement) || !is_finite(estimate_) || !directions.allFinite() ||
@@ -168,9 +170,8 @@ const Eigen::Isometry3d& PoseEkf::update_in_basis(
     // 左乘增量的平移按世界原点表达；特征基的旋转绕 lever_origin。
     // 与配准投影的 τ = t + ω × lever、t = τ − ω × lever 完全同口径。
     Eigen::Matrix3d cross;
-    cross << 0.0, -lever_origin.z(), lever_origin.y(),
-             lever_origin.z(), 0.0, -lever_origin.x(),
-             -lever_origin.y(), lever_origin.x(), 0.0;
+    cross << 0.0, -lever_origin.z(), lever_origin.y(), lever_origin.z(), 0.0, -lever_origin.x(),
+        -lever_origin.y(), lever_origin.x(), 0.0;
     Matrix6 to_lever = Matrix6::Identity();
     to_lever.topRightCorner<3, 3>() = -cross;
     Matrix6 from_lever = Matrix6::Identity();
@@ -202,15 +203,14 @@ const Eigen::Isometry3d& PoseEkf::update_in_basis(
             gain(mode, mode) = diagonal;
         }
     }
-    return apply_update(to_delta(measurement * estimate_.inverse()),
-                        from_basis * gain * to_basis,
+    return apply_update(to_delta(measurement * estimate_.inverse()), from_basis * gain * to_basis,
                         from_basis * noise * from_basis.transpose());
 }
 
-const Eigen::Isometry3d& PoseEkf::apply_update(
-    const Eigen::Matrix<double, kPoseDofCount, 1>& residual,
-    const Eigen::Matrix<double, kPoseDofCount, kPoseDofCount>& gain,
-    const Eigen::Matrix<double, kPoseDofCount, kPoseDofCount>& noise) {
+const Eigen::Isometry3d&
+PoseEkf::apply_update(const Eigen::Matrix<double, kPoseDofCount, 1>& residual,
+                      const Eigen::Matrix<double, kPoseDofCount, kPoseDofCount>& gain,
+                      const Eigen::Matrix<double, kPoseDofCount, kPoseDofCount>& noise) {
     estimate_ = from_delta(gain * residual) * estimate_;
     // Joseph 形式而不是 (I - K) P：前者对任意增益都保持对称半正定，后者只在增益恰好最优时
     // 等价——而 D46 的 1 % 上限本身就是「非最优增益」。之后再做一次对称化，消掉矩阵相乘

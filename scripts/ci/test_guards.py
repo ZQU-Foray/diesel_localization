@@ -209,7 +209,9 @@ def test_params_catches_default_drift_with_descriptor() -> None:
     # A2 的只读参数带描述符；增加描述符不能造成默认值比较失效。
     with _mutated(
         PARAM_PROBE,
-        lambda b: b.replace(b'| `config_source` | `""` |', b'| `config_source` | `"forged"` |', 1),
+        lambda b: b.replace(
+            b'| `config_source` | `""` |', b'| `config_source` | `"forged"` |', 1
+        ),
     ):
         assert _run("check_params.py") == 1
 
@@ -225,7 +227,9 @@ def test_test_config_catches_new_production_switch() -> None:
     # 量测噪声仍未按生产参数名专项覆盖，改为非默认值必须被同一条棘轮拦住。
     with _mutated(
         CONFIG_PROBE,
-        lambda b: b.replace(b"filter_measurement_noise_m: 0.05", b"filter_measurement_noise_m: 0.06", 1),
+        lambda b: b.replace(
+            b"filter_measurement_noise_m: 0.05", b"filter_measurement_noise_m: 0.06", 1
+        ),
     ):
         assert _run("check_test_config.py") == 1
 

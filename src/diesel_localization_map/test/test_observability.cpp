@@ -431,8 +431,8 @@ TEST(Observability, D3RotatedWallWeakFractionsFollowPhysicalAxes) {
     }
     const NormalCache normals(wall, 0.3, 6);
     const PointCloudIndex index(wall, 0.5);
-    const auto report = analyze_observability(wall, Eigen::Isometry3d::Identity(), index, normals,
-                                               0.5, kThreshold);
+    const auto report =
+        analyze_observability(wall, Eigen::Isometry3d::Identity(), index, normals, 0.5, kThreshold);
     ASSERT_EQ(report.unobservable_count, 3);
     ASSERT_GT(report.inlier_count, 1000U);
     const auto fraction = report.unobservable_axis_fractions();
@@ -484,17 +484,19 @@ TEST(Observability, D3LongCorridorRejectsFalseCorrectionWithoutLosingTravel) {
         registered.translation().x() += 0.2; // Deliberately false tangential correction.
         const Eigen::Isometry3d guess = correction * odometry;
         const Eigen::Vector3d lever = correction.translation();
-        const auto report = analyze_observability(patch, registered, index, normals,
-                                                   0.5, kThreshold, &lever);
+        const auto report =
+            analyze_observability(patch, registered, index, normals, 0.5, kThreshold, &lever);
         ASSERT_GT(report.inlier_count, 100U);
         const auto fraction = report.unobservable_axis_fractions();
         ASSERT_GT(fraction[0], 0.99) << "frame " << frame;
-        const Eigen::Isometry3d projected = project_registration_correction(guess, registered, report, lever);
+        const Eigen::Isometry3d projected =
+            project_registration_correction(guess, registered, report, lever);
         EXPECT_NEAR(projected.translation().x(), x, 0.005) << "frame " << frame;
         correction = projected * odometry.inverse();
         if (frame == 24) {
-            std::printf("D3_CORRIDOR truth_travel=%.3f actual_travel=%.6f weak_x=%.6f inliers=%zu\n",
-                        kTravel, projected.translation().x() - kStart, fraction[0], report.inlier_count);
+            std::printf(
+                "D3_CORRIDOR truth_travel=%.3f actual_travel=%.6f weak_x=%.6f inliers=%zu\n",
+                kTravel, projected.translation().x() - kStart, fraction[0], report.inlier_count);
             EXPECT_NEAR(projected.translation().x() - kStart, kTravel, 0.005);
         }
     }

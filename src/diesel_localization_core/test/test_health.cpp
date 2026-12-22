@@ -83,10 +83,11 @@ TEST(HealthMonitor, LostAfterNoValidRegistration) {
     monitor.update(make_sample(start), start, start);
     monitor.update(make_sample(start + kSecond / 10), start + kSecond / 10, start + kSecond / 10);
 
-    EXPECT_EQ(
-        monitor.update(make_sample(start + kSecond / 5, false), start + kSecond / 5,
-                       start + kSecond / 5).state,
-        HealthState::kDegraded);
+    EXPECT_EQ(monitor
+                  .update(make_sample(start + kSecond / 5, false), start + kSecond / 5,
+                          start + kSecond / 5)
+                  .state,
+              HealthState::kDegraded);
     EXPECT_EQ(monitor
                   .update(make_sample(start + 2 * kSecond, false), start + 2 * kSecond,
                           start + 2 * kSecond)
@@ -110,8 +111,7 @@ TEST(HealthMonitor, RegistrationDeadlineUsesAcceptanceTimeAndKeepsMeasurementAge
     HealthMonitor monitor(config);
     const Timestamp stamp = kSecond;
     const Timestamp accepted_at = stamp + 850'000'000;
-    ASSERT_EQ(monitor.update(make_sample(stamp), accepted_at, accepted_at).state,
-              HealthState::kOk);
+    ASSERT_EQ(monitor.update(make_sample(stamp), accepted_at, accepted_at).state, HealthState::kOk);
     const Timestamp deadline = accepted_at + kSecond;
     EXPECT_FALSE(monitor.registration_timed_out(deadline - 1));
     EXPECT_TRUE(monitor.registration_timed_out(deadline));
@@ -209,8 +209,7 @@ TEST(HealthMonitor, StaleOdomDiagnosisCanRefineWhileLostStaysLatched) {
     const auto busy = monitor.update(make_sample(now), now, kSecond, 0.45, {0.05, 0.0});
     ASSERT_EQ(busy.state, HealthState::kLost);
     ASSERT_EQ(busy.reason, "odometry stale: 1.000s (processing backlog 0.450s)");
-    const auto stopped = monitor.update(make_sample(now), now + kSecond, kSecond, 0.0,
-                                        {1.05, 0.0});
+    const auto stopped = monitor.update(make_sample(now), now + kSecond, kSecond, 0.0, {1.05, 0.0});
     EXPECT_EQ(stopped.state, HealthState::kLost);
     EXPECT_EQ(stopped.reason, "odometry stale: 2.000s (no samples)");
     EXPECT_DOUBLE_EQ(stopped.confidence, 0.0);

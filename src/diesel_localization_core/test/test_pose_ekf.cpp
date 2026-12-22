@@ -241,8 +241,8 @@ TEST(PoseEkf, D3ObliqueBasisKeepsWeakModeGainCappedAndCovarianceValid) {
     // Express the actual correction in the same lever coordinates used by the filter.
     const Eigen::Isometry3d delta = output * initial.inverse();
     const Eigen::AngleAxisd rotation(delta.linear());
-    const Eigen::Vector3d at_lever = delta.translation() +
-                                     (rotation.angle() * rotation.axis()).cross(lever);
+    const Eigen::Vector3d at_lever =
+        delta.translation() + (rotation.angle() * rotation.axis()).cross(lever);
     EXPECT_GE(at_lever.dot(tangent), 0.0);
     EXPECT_LE(at_lever.dot(tangent), kMaxUnobservableGain + 1e-10);
     EXPECT_GT(at_lever.dot(normal), 0.2);
@@ -253,8 +253,10 @@ TEST(PoseEkf, D3ObliqueBasisKeepsWeakModeGainCappedAndCovarianceValid) {
         ekf.covariance());
     ASSERT_EQ(solver.info(), Eigen::Success);
     EXPECT_GE(solver.eigenvalues().minCoeff(), -1e-12);
-    EXPECT_LE((ekf.covariance().topLeftCorner<3, 3>().diagonal().maxCoeff()), kMaxVarianceTranslationM2);
-    EXPECT_LE((ekf.covariance().bottomRightCorner<3, 3>().diagonal().maxCoeff()), kMaxVarianceRotationRad2);
+    EXPECT_LE((ekf.covariance().topLeftCorner<3, 3>().diagonal().maxCoeff()),
+              kMaxVarianceTranslationM2);
+    EXPECT_LE((ekf.covariance().bottomRightCorner<3, 3>().diagonal().maxCoeff()),
+              kMaxVarianceRotationRad2);
     std::printf("D3_EKF tangent=%.6f normal=%.6f min_eigen=%.6f\n", at_lever.dot(tangent),
                 at_lever.dot(normal), solver.eigenvalues().minCoeff());
 }
@@ -290,7 +292,8 @@ TEST(PoseEkf, D3LeverNoiseMatchesReferenceCorrectionAndPosterior) {
         Eigen::Isometry3d measurement_delta = Eigen::Isometry3d::Identity();
         measurement_delta.translation() = residual.head<3>();
         if (omega.norm() > 0.0) {
-            measurement_delta.linear() = Eigen::AngleAxisd(omega.norm(), omega.normalized()).toRotationMatrix();
+            measurement_delta.linear() =
+                Eigen::AngleAxisd(omega.norm(), omega.normalized()).toRotationMatrix();
         }
         const Eigen::Isometry3d measurement = measurement_delta * initial;
         PoseEkf ekf(config);
@@ -342,15 +345,18 @@ TEST(PoseEkf, D3LeverNoiseMatchesReferenceCorrectionAndPosterior) {
         const Matrix6 remaining = Matrix6::Identity() - gain;
         const Matrix6 posterior_feature = remaining * prior_feature * remaining.transpose() +
                                           gain * noise_feature * gain.transpose();
-        const Matrix6 expected_posterior = feature_to_world * posterior_feature * feature_to_world.transpose();
+        const Matrix6 expected_posterior =
+            feature_to_world * posterior_feature * feature_to_world.transpose();
 
-        const Eigen::Isometry3d delta = ekf.update_in_basis(measurement, basis, observable, lever) * initial.inverse();
+        const Eigen::Isometry3d delta =
+            ekf.update_in_basis(measurement, basis, observable, lever) * initial.inverse();
         const Eigen::AngleAxisd rotation(delta.linear());
         Vector6 actual;
         actual.head<3>() = delta.translation();
         actual.tail<3>() = rotation.angle() * rotation.axis();
         const double correction_error = (actual - expected).cwiseAbs().maxCoeff();
-        const double posterior_error = (ekf.covariance() - expected_posterior).cwiseAbs().maxCoeff();
+        const double posterior_error =
+            (ekf.covariance() - expected_posterior).cwiseAbs().maxCoeff();
         std::printf("D3_LEVER_NOISE scenario=%d noise_cross=%.12g strong_gain=%.12f "
                     "correction_error=%.12g posterior_error=%.12g\n",
                     scenario, noise_cross, gain(1, 1), correction_error, posterior_error);

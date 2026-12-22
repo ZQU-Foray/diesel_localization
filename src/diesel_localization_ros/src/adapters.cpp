@@ -11,8 +11,8 @@
 namespace diesel::localization_ros {
 namespace {
 
-bool cloud_layout(const sensor_msgs::msg::PointCloud2& cloud,
-                  std::array<std::uint32_t, 3>* offsets, std::string* error) {
+bool cloud_layout(const sensor_msgs::msg::PointCloud2& cloud, std::array<std::uint32_t, 3>* offsets,
+                  std::string* error) {
     error->clear();
     if (cloud.width == 0U || cloud.height == 0U) {
         *error = "点云宽或高为 0";

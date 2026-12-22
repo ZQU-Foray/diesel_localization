@@ -222,7 +222,6 @@ TEST(ConversionTest, StateMessageCarriesTheCovariance) {
     EXPECT_NEAR(message.pose.covariance[diag_offset(5)], sigma * sigma, 1e-12);
 }
 
-
 TEST(ConversionTest, D3MixedWeakModesInflateCoordinateMarginals) {
     PoseUncertainty input = good_frame();
     // A 45 degree weak mode contributes half of its variance to x and y.

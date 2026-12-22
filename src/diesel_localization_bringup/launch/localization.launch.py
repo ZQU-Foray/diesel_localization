@@ -21,7 +21,7 @@ def _node_parameters(config, path, node_name):
     node = config.get(node_name)
     params = node.get("ros__parameters") if isinstance(node, dict) else None
     if not isinstance(params, dict):
-        raise RuntimeError(f"{path}: {node_name}.ros__parameters 必须是参数映射")
+        raise TypeError(f"{path}: {node_name}.ros__parameters 必须是参数映射")
     return params
 
 
@@ -42,7 +42,7 @@ def _launch_nodes(context):
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise RuntimeError(f"{path}: 无法读取兵种参数文件: {exc}") from exc
     if not isinstance(config, dict):
-        raise RuntimeError(f"{path}: 兵种参数文件顶层必须是节点映射")
+        raise TypeError(f"{path}: 兵种参数文件顶层必须是节点映射")
 
     map_manifest = LaunchConfiguration("map_manifest")
     overrides = {

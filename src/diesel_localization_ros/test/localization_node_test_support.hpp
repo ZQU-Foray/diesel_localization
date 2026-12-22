@@ -336,7 +336,8 @@ class NodeHarness {
                 std::lock_guard<std::mutex> lock(record_mutex_);
                 StateRecord record;
                 record.received_steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                                                std::chrono::steady_clock::now().time_since_epoch())
+                                                .count();
                 record.state = message->state;
                 record.source = message->source;
                 record.pose_valid = message->pose_valid;

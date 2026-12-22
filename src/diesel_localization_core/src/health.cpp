@@ -54,8 +54,7 @@ std::string odom_failure_reason(Timestamp now_ns, Timestamp last_odom_ns, double
         std::abs(*timing.clock_elapsed_delta_sec) > to_seconds(kTimestampSkewToleranceNs)) {
         return "odometry stale: node clock discontinuity or rate mismatch";
     }
-    if (last_odom_ns <= 0 && timing.arrival_age_sec &&
-        std::isinf(*timing.arrival_age_sec)) {
+    if (last_odom_ns <= 0 && timing.arrival_age_sec && std::isinf(*timing.arrival_age_sec)) {
         return "no odometry received";
     }
     char text[160];
@@ -326,7 +325,7 @@ HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp n
                 transition(HealthState::kLost, "initialization timeout", now_ns);
             } else {
                 reason_ = good ? "warming up: " + std::to_string(good_frames_) + "/" +
-                                      std::to_string(config_.warmup_frames)
+                                     std::to_string(config_.warmup_frames)
                                : "waiting for qualifying registration";
             }
         } else if (state_ == HealthState::kOk) {

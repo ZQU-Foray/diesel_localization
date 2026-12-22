@@ -59,10 +59,10 @@ std::array<double, kPoseDofCount * kPoseDofCount> pose_covariance(const PoseUnce
         double variance = sigma * sigma;
         // 协方差要求 map 坐标轴对角项。将特征方向的不确定性投影回坐标轴，
         // 混合方向按投影平方权重膨胀；完全不可观轴仍按 scale² 放大（D89）。
-        const double fraction = input.observable[dof]
-                                    ? std::clamp(finite_or(input.unobservable_fraction[dof], 1.0),
-                                                 0.0, 1.0)
-                                    : 1.0;
+        const double fraction =
+            input.observable[dof]
+                ? std::clamp(finite_or(input.unobservable_fraction[dof], 1.0), 0.0, 1.0)
+                : 1.0;
         variance *= 1.0 + fraction * (scale_squared - 1.0);
         covariance[dof * kPoseDofCount + dof] = variance;
     }

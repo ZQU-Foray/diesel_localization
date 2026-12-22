@@ -27,9 +27,9 @@
 #include <rclcpp/executors/single_threaded_executor.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <tf2_msgs/msg/tf_message.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_broadcaster.h>
-#include <tf2_msgs/msg/tf_message.hpp>
 
 #include <array>
 #include <atomic>
@@ -60,7 +60,7 @@ class LocalizationNode : public rclcpp::Node {
         diesel::localization::RegistrationSample sample;
         /// 特征方向掩码与 map 坐标轴投影占比分别保存，不能混用索引（D89）。
         std::array<bool, diesel::localization_map::kDofCount> observable{true, true, true,
-                                                                      true, true, true};
+                                                                         true, true, true};
         std::array<double, diesel::localization_map::kDofCount> unobservable_fraction{};
     };
 

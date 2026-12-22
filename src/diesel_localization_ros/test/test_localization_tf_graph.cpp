@@ -26,8 +26,9 @@ using State = diesel_localization_ros::msg::LocalizationState;
 using PublisherId = std::array<std::uint8_t, RMW_GID_STORAGE_SIZE>;
 
 builtin_interfaces::msg::Time stamp(int ms) {
-    return rclcpp::Time(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::milliseconds(ms)).count(), RCL_ROS_TIME);
+    return rclcpp::Time(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::milliseconds(ms)).count(),
+        RCL_ROS_TIME);
 }
 
 tf2::TimePoint query_time(int ms) {
@@ -38,10 +39,16 @@ tf2::TimePoint query_time(int ms) {
 class TfObserver {
   public:
     TfObserver(rclcpp::Node& node, const std::string& topic) : node_(node), topic_(topic) {
-        dynamic_ = node.create_subscription<TfMessage>(topic, tf2_ros::DynamicListenerQoS(),
-            [this](const TfMessage& message, const rclcpp::MessageInfo& info) { record(message, info, false); });
-        fixed_ = node.create_subscription<TfMessage>(topic + "_static", tf2_ros::StaticListenerQoS(),
-            [this](const TfMessage& message, const rclcpp::MessageInfo& info) { record(message, info, true); });
+        dynamic_ = node.create_subscription<TfMessage>(
+            topic, tf2_ros::DynamicListenerQoS(),
+            [this](const TfMessage& message, const rclcpp::MessageInfo& info) {
+                record(message, info, false);
+            });
+        fixed_ = node.create_subscription<TfMessage>(
+            topic + "_static", tf2_ros::StaticListenerQoS(),
+            [this](const TfMessage& message, const rclcpp::MessageInfo& info) {
+                record(message, info, true);
+            });
     }
 
     std::set<std::string> owners(const std::string& parent, const std::string& child) const {
@@ -100,28 +107,38 @@ class E5TfGraph : public ::testing::Test {
         std::shared_ptr<LocalizationNode> node;
     };
 
-    E5TfGraph() {
-        executor_.add_node(driver_);
-    }
+    E5TfGraph() { executor_.add_node(driver_); }
 
     void start(Robot& robot, const std::string& ns, const std::string& tf_topic) {
         rclcpp::NodeOptions options;
-        std::vector<std::string> arguments{"--ros-args", "-r", "__ns:=" + ns,
-            "-r", "/aft_mapped_to_init:=" + ns + "/wheel", "-r", "/localization/external_pose:=" + ns + "/external"};
+        std::vector<std::string> arguments{"--ros-args",
+                                           "-r",
+                                           "__ns:=" + ns,
+                                           "-r",
+                                           "/aft_mapped_to_init:=" + ns + "/wheel",
+                                           "-r",
+                                           "/localization/external_pose:=" + ns + "/external"};
         if (tf_topic != "/tf") {
-            arguments.insert(arguments.end(), {"-r", "/tf:=" + tf_topic, "-r", "/tf_static:=" + tf_topic + "_static"});
+            arguments.insert(arguments.end(), {"-r", "/tf:=" + tf_topic, "-r",
+                                               "/tf_static:=" + tf_topic + "_static"});
         }
-        options.arguments(arguments).parameter_overrides({rclcpp::Parameter("map_manifest", map_.manifest_path()),
-            rclcpp::Parameter("use_sim_time", true), rclcpp::Parameter("pose_source", "auto")});
+        options.arguments(arguments).parameter_overrides(
+            {rclcpp::Parameter("map_manifest", map_.manifest_path()),
+             rclcpp::Parameter("use_sim_time", true), rclcpp::Parameter("pose_source", "auto")});
         robot.node = std::make_shared<LocalizationNode>(options);
         executor_.add_node(robot.node);
-        robot.odom = driver_->create_publisher<nav_msgs::msg::Odometry>(ns + "/wheel", rclcpp::SensorDataQoS());
-        robot.external = driver_->create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(ns + "/external", 20);
-        robot.state = driver_->create_subscription<State>(ns + "/localization/state",
-            rclcpp::QoS(10).reliable().transient_local(), [&robot](const State& state) { robot.observed = state; });
-        ASSERT_TRUE(wait([&] { return robot.odom->get_subscription_count() == 1 &&
-                                      robot.external->get_subscription_count() == 1 &&
-                                      robot.state->get_publisher_count() == 1; }));
+        robot.odom = driver_->create_publisher<nav_msgs::msg::Odometry>(ns + "/wheel",
+                                                                        rclcpp::SensorDataQoS());
+        robot.external = driver_->create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(
+            ns + "/external", 20);
+        robot.state = driver_->create_subscription<State>(
+            ns + "/localization/state", rclcpp::QoS(10).reliable().transient_local(),
+            [&robot](const State& state) { robot.observed = state; });
+        ASSERT_TRUE(wait([&] {
+            return robot.odom->get_subscription_count() == 1 &&
+                   robot.external->get_subscription_count() == 1 &&
+                   robot.state->get_publisher_count() == 1;
+        }));
     }
 
     void tick(int ms, const std::vector<Robot*>& robots) {
@@ -130,7 +147,8 @@ class E5TfGraph : public ::testing::Test {
         ASSERT_TRUE(wait([&] {
             clock_->publish(message);
             return std::all_of(robots.begin(), robots.end(), [&](const Robot* robot) {
-                return robot->node->now().nanoseconds() == rclcpp::Time(message.clock).nanoseconds();
+                return robot->node->now().nanoseconds() ==
+                       rclcpp::Time(message.clock).nanoseconds();
             });
         }));
     }
@@ -138,9 +156,12 @@ class E5TfGraph : public ::testing::Test {
     void send(Robot& robot, int ms, double map_x) {
         const auto accepted_stamp = rclcpp::Time(stamp(ms)).nanoseconds();
         robot.odom->publish(make_odom_msg("base_footprint", stamp(ms), 1.0, 0.0));
-        ASSERT_TRUE(wait([&] { return robot.node->diagnostics().last_odom_measurement_ns == accepted_stamp; }));
+        ASSERT_TRUE(wait(
+            [&] { return robot.node->diagnostics().last_odom_measurement_ns == accepted_stamp; }));
         robot.external->publish(make_external_pose_msg("map", stamp(ms), map_x, 0.0));
-        ASSERT_TRUE(wait([&] { return robot.node->diagnostics().accepted_correction.sample.stamp_ns == accepted_stamp; }));
+        ASSERT_TRUE(wait([&] {
+            return robot.node->diagnostics().accepted_correction.sample.stamp_ns == accepted_stamp;
+        }));
     }
 
     void warm(Robot& robot, int start_ms, double map_x, const std::vector<Robot*>& robots) {
@@ -149,7 +170,10 @@ class E5TfGraph : public ::testing::Test {
             ASSERT_NO_FATAL_FAILURE(tick(ms, robots));
             ASSERT_NO_FATAL_FAILURE(send(robot, ms, map_x));
         }
-        ASSERT_TRUE(wait([&] { return robot.observed.pose_valid && robot.observed.source == State::SOURCE_EXTERNAL_ODOM; }));
+        ASSERT_TRUE(wait([&] {
+            return robot.observed.pose_valid &&
+                   robot.observed.source == State::SOURCE_EXTERNAL_ODOM;
+        }));
     }
 
     static void publish(const rclcpp::Publisher<TfMessage>::SharedPtr& publisher,
@@ -195,17 +219,20 @@ TEST_F(E5TfGraph, NamespacesAloneLeaveTwoWritersAndCanExposeTwoParents) {
     EXPECT_EQ(observer.writer_count("map", "odom"), 1U);
     EXPECT_EQ(observer.parents("odom"), std::set<std::string>{"map"});
     ASSERT_NO_FATAL_FAILURE(warm(b, 10150, 8.0, {&a, &b}));
-    const std::set<std::string> both{"/e5_shared/alpha/diesel_localization", "/e5_shared/beta/diesel_localization"};
+    const std::set<std::string> both{"/e5_shared/alpha/diesel_localization",
+                                     "/e5_shared/beta/diesel_localization"};
     ASSERT_TRUE(wait([&] { return observer.owners("map", "odom") == both; }));
     EXPECT_EQ(observer.writer_count("map", "odom"), 2U);
     EXPECT_EQ(observer.parents("odom"), std::set<std::string>{"map"});
 
-    const auto conflicting = driver_->create_publisher<TfMessage>("/tf", tf2_ros::DynamicBroadcasterQoS());
+    const auto conflicting =
+        driver_->create_publisher<TfMessage>("/tf", tf2_ros::DynamicBroadcasterQoS());
     ASSERT_TRUE(wait([&] { return conflicting->get_subscription_count() > 0; }));
     publish(conflicting, "alternate_map", "odom", 10250, 99.0);
     const std::set<std::string> two_parents{"alternate_map", "map"};
     ASSERT_TRUE(wait([&] { return observer.parents("odom") == two_parents; }));
-    EXPECT_EQ(observer.owners("alternate_map", "odom"), std::set<std::string>{"/e5_graph_observer"});
+    EXPECT_EQ(observer.owners("alternate_map", "odom"),
+              std::set<std::string>{"/e5_graph_observer"});
     std::printf("E5_SHARED map_odom_writers=2 parents_for_odom=2\n");
 }
 
@@ -228,20 +255,31 @@ TEST_F(E5TfGraph, RemappedTfBusesIsolateIdenticalFramesAndExposeMissingLinks) {
     }
     const std::set<std::string> owner_a{"/e5_isolated/alpha/diesel_localization"};
     const std::set<std::string> owner_b{"/e5_isolated/beta/diesel_localization"};
-    ASSERT_TRUE(wait([&] { return alpha.owners("map", "odom") == owner_a && beta.owners("map", "odom") == owner_b; }));
+    ASSERT_TRUE(wait([&] {
+        return alpha.owners("map", "odom") == owner_a && beta.owners("map", "odom") == owner_b;
+    }));
     EXPECT_EQ(alpha.writer_count("map", "odom"), 1U);
     EXPECT_EQ(beta.writer_count("map", "odom"), 1U);
     EXPECT_TRUE(global.parents("odom").empty());
     EXPECT_EQ(alpha.parents("odom"), std::set<std::string>{"map"});
     EXPECT_EQ(beta.parents("odom"), std::set<std::string>{"map"});
-    EXPECT_DOUBLE_EQ(alpha.buffer.lookupTransform("map", "odom", tf2::TimePointZero).transform.translation.x, 4.0);
-    EXPECT_DOUBLE_EQ(beta.buffer.lookupTransform("map", "odom", tf2::TimePointZero).transform.translation.x, 7.0);
+    EXPECT_DOUBLE_EQ(
+        alpha.buffer.lookupTransform("map", "odom", tf2::TimePointZero).transform.translation.x,
+        4.0);
+    EXPECT_DOUBLE_EQ(
+        beta.buffer.lookupTransform("map", "odom", tf2::TimePointZero).transform.translation.x,
+        7.0);
 
-    auto dynamic_a = driver_->create_publisher<TfMessage>(topic_a, tf2_ros::DynamicBroadcasterQoS());
-    auto static_a = driver_->create_publisher<TfMessage>(topic_a + "_static", tf2_ros::StaticBroadcasterQoS());
-    ASSERT_TRUE(wait([&] { return dynamic_a->get_subscription_count() >= 2 && static_a->get_subscription_count() >= 2; }));
+    auto dynamic_a =
+        driver_->create_publisher<TfMessage>(topic_a, tf2_ros::DynamicBroadcasterQoS());
+    auto static_a =
+        driver_->create_publisher<TfMessage>(topic_a + "_static", tf2_ros::StaticBroadcasterQoS());
+    ASSERT_TRUE(wait([&] {
+        return dynamic_a->get_subscription_count() >= 2 && static_a->get_subscription_count() >= 2;
+    }));
     publish(static_a, "base_footprint", "lidar", 0, 0.5);
-    ASSERT_TRUE(wait([&] { return alpha.buffer.canTransform("base_footprint", "lidar", query_time(10100)); }));
+    ASSERT_TRUE(wait(
+        [&] { return alpha.buffer.canTransform("base_footprint", "lidar", query_time(10100)); }));
     EXPECT_FALSE(alpha.buffer.canTransform("map", "lidar", tf2::TimePointZero));
     EXPECT_FALSE(beta.buffer.canTransform("base_footprint", "lidar", tf2::TimePointZero));
 
@@ -254,41 +292,57 @@ TEST_F(E5TfGraph, RemappedTfBusesIsolateIdenticalFramesAndExposeMissingLinks) {
     }
     publish(dynamic_a, "odom", "base_footprint", 10100, 1.0);
     publish(dynamic_a, "odom", "base_footprint", 10150, 1.0);
-    ASSERT_TRUE(wait([&] { return alpha.buffer.canTransform("odom", "base_footprint", query_time(10150)); }));
+    ASSERT_TRUE(wait(
+        [&] { return alpha.buffer.canTransform("odom", "base_footprint", query_time(10150)); }));
     EXPECT_EQ(alpha.owners("odom", "base_footprint"), std::set<std::string>{"/e5_graph_observer"});
     EXPECT_TRUE(beta.parents("base_footprint").empty());
     ASSERT_TRUE(alpha.buffer.canTransform("map", "lidar", tf2::TimePointZero));
     const auto latest = alpha.buffer.lookupTransform("map", "lidar", tf2::TimePointZero);
     EXPECT_EQ(latest.header.stamp, stamp(10150));
     EXPECT_DOUBLE_EQ(latest.transform.translation.x, 5.5);
-    EXPECT_DOUBLE_EQ(alpha.buffer.lookupTransform("map", "lidar", query_time(10125)).transform.translation.x, 5.5);
-    ASSERT_THROW(alpha.buffer.lookupTransform("map", "lidar", query_time(10200)), tf2::ExtrapolationException);
-    std::printf("E5_ISOLATED alpha_writers=1 beta_writers=1 global_writers=0 missing_edge_recovered=1 "
-                "latest_common_ns=%" PRId64 " current_ns=%" PRId64 " current_query_rejected=1\n",
-                rclcpp::Time(latest.header.stamp).nanoseconds(), a.node->now().nanoseconds());
+    EXPECT_DOUBLE_EQ(
+        alpha.buffer.lookupTransform("map", "lidar", query_time(10125)).transform.translation.x,
+        5.5);
+    ASSERT_THROW(alpha.buffer.lookupTransform("map", "lidar", query_time(10200)),
+                 tf2::ExtrapolationException);
+    std::printf(
+        "E5_ISOLATED alpha_writers=1 beta_writers=1 global_writers=0 missing_edge_recovered=1 "
+        "latest_common_ns=%" PRId64 " current_ns=%" PRId64 " current_query_rejected=1\n",
+        rclcpp::Time(latest.header.stamp).nanoseconds(), a.node->now().nanoseconds());
 }
 
 TEST_F(E5TfGraph, DynamicCacheEvictsOldSamplesWhileStaticLinkRemainsValid) {
     const std::string topic = "/e5_cache/tf";
     TfObserver observer(*driver_, topic);
-    const auto dynamic = driver_->create_publisher<TfMessage>(topic, tf2_ros::DynamicBroadcasterQoS());
-    const auto fixed = driver_->create_publisher<TfMessage>(topic + "_static", tf2_ros::StaticBroadcasterQoS());
-    ASSERT_TRUE(wait([&] { return dynamic->get_subscription_count() == 1 && fixed->get_subscription_count() == 1; }));
+    const auto dynamic =
+        driver_->create_publisher<TfMessage>(topic, tf2_ros::DynamicBroadcasterQoS());
+    const auto fixed =
+        driver_->create_publisher<TfMessage>(topic + "_static", tf2_ros::StaticBroadcasterQoS());
+    ASSERT_TRUE(wait([&] {
+        return dynamic->get_subscription_count() == 1 && fixed->get_subscription_count() == 1;
+    }));
     constexpr int start_ms = 10000;
-    constexpr int window_ms = std::chrono::duration_cast<std::chrono::milliseconds>(tf2::BUFFER_CORE_DEFAULT_CACHE_TIME).count();
+    constexpr int window_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(tf2::BUFFER_CORE_DEFAULT_CACHE_TIME)
+            .count();
     publish(fixed, "base_footprint", "lidar", 0, 0.5);
     publish(dynamic, "odom", "base_footprint", start_ms, 1.0);
-    ASSERT_TRUE(wait([&] { return observer.buffer.canTransform("odom", "lidar", query_time(start_ms)); }));
+    ASSERT_TRUE(
+        wait([&] { return observer.buffer.canTransform("odom", "lidar", query_time(start_ms)); }));
     const int boundary = start_ms + window_ms;
     publish(dynamic, "odom", "base_footprint", boundary, 2.0);
-    ASSERT_TRUE(wait([&] { return observer.buffer.canTransform("odom", "lidar", query_time(boundary)); }));
+    ASSERT_TRUE(
+        wait([&] { return observer.buffer.canTransform("odom", "lidar", query_time(boundary)); }));
     EXPECT_TRUE(observer.buffer.canTransform("odom", "lidar", query_time(start_ms)));
     publish(dynamic, "odom", "base_footprint", boundary + 1, 2.5);
-    ASSERT_TRUE(wait([&] { return observer.buffer.canTransform("odom", "lidar", query_time(boundary + 1)); }));
+    ASSERT_TRUE(wait(
+        [&] { return observer.buffer.canTransform("odom", "lidar", query_time(boundary + 1)); }));
     // Feed a further sample so pruning can run with a prior newest sample beyond the window.
     publish(dynamic, "odom", "base_footprint", boundary + 2, 3.0);
-    ASSERT_TRUE(wait([&] { return observer.buffer.canTransform("odom", "lidar", query_time(boundary + 2)); }));
-    ASSERT_THROW(observer.buffer.lookupTransform("odom", "lidar", query_time(start_ms)), tf2::ExtrapolationException);
+    ASSERT_TRUE(wait(
+        [&] { return observer.buffer.canTransform("odom", "lidar", query_time(boundary + 2)); }));
+    ASSERT_THROW(observer.buffer.lookupTransform("odom", "lidar", query_time(start_ms)),
+                 tf2::ExtrapolationException);
     EXPECT_TRUE(observer.buffer.canTransform("base_footprint", "lidar", query_time(start_ms)));
     const auto latest = observer.buffer.lookupTransform("odom", "lidar", tf2::TimePointZero);
     EXPECT_EQ(latest.header.stamp, stamp(boundary + 2));

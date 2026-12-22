@@ -20,8 +20,8 @@ MapServerNode::MapServerNode(const rclcpp::NodeOptions& options)
     config_source_descriptor.read_only = true;
     const auto config_source =
         declare_parameter<std::string>("config_source", "", config_source_descriptor);
-    RCLCPP_INFO(get_logger(), "配置来源: node=%s config_source=%s",
-                get_fully_qualified_name(), config_source.c_str());
+    RCLCPP_INFO(get_logger(), "配置来源: node=%s config_source=%s", get_fully_qualified_name(),
+                config_source.c_str());
 
     const auto qos = rclcpp::QoS(1).reliable().transient_local();
     meta_pub_ =
