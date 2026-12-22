@@ -222,4 +222,18 @@ TEST(ConversionTest, StateMessageCarriesTheCovariance) {
     EXPECT_NEAR(message.pose.covariance[diag_offset(5)], sigma * sigma, 1e-12);
 }
 
+TEST(ConversionTest, D3MixedWeakModesInflateCoordinateMarginals) {
+    PoseUncertainty input = good_frame();
+    // A 45 degree weak mode contributes half of its variance to x and y.
+    input.unobservable_fraction = {0.5, 0.5, 0.0, 0.0, 0.0, 1.0};
+    const auto covariance = pose_covariance(input);
+    const double base = 0.05 * 0.05 / 0.9;
+    const std::array<double, 6> factors{50.5, 50.5, 1.0, 1.0, 1.0, 100.0};
+    for (std::size_t i = 0; i < factors.size(); ++i) {
+        EXPECT_NEAR(covariance[diag_offset(i)], base * factors[i], 1e-10);
+    }
+    EXPECT_DOUBLE_EQ(covariance[1], 0.0);
+    EXPECT_DOUBLE_EQ(covariance[6], 0.0);
+}
+
 } // namespace

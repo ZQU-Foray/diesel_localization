@@ -75,11 +75,19 @@ MID360 点云 ──► point_lio（仅里程计）──► T_odom_lidar
   任一侧点数低于协方差近邻数、点云含非有限值或近邻数非法，必须拒绝本次配准并返回初值、
   零迭代、零内点率及明确的诊断；后续有效点云仍可配准。近邻数可由后端选项配置，
   本项目要求至少三个点才可能定义局部平面。
-  定位节点应在调用后端前跳过点数不足的帧并节流告警，把无效样本交给既有健康状态机；
-  跳帧不刷新有效位姿与 TF 戳，不消耗待用人工重定位初值。连续无有效配准按健康契约进入 `LOST`。
+  定位节点在点云与同戳里程计配对后、调用后端前跳过点数不足的帧并节流告警，把无效样本交给既有健康状态机。
+  跳帧不刷新有效位姿、配准质量或 TF 戳，不消耗待用人工重定位初值。连续无有效配准按健康契约进入 `LOST`。
   空点云及裁切后为空的点云继续按原有空帧丢弃和断流判据处理。
 - **融合**：`diesel_localization_ros` 由 `T_map_lidar` 与 `T_odom_lidar` 合成
   `map → odom`，以 20 Hz 发布；`LocalizationState` 以 50 Hz 发布。
+  配准初值与校正同用点云量测戳的里程计。优先取同戳，或在前后包围样本间线性插值平移与
+  最短弧球面插值旋转。里程计历史覆盖 `odom_timeout_sec + lidar_timeout_sec`，插值不得跨越
+  `odom_timeout_sec` 的断段（等于上界可插值，非正值仅可同戳匹配）。接收的有效点云独立按单调时钟
+  等待包围样本，`lidar_timeout_sec` 为等待上界（等于上界仍可匹配，非正值仅允许接收时立即匹配）。
+  点云与里程计回调、配准节拍均检查待匹配队列。队列沿用点云订阅的 sensor_data 深度，满时丢弃并记录
+  最早尚未匹配的云戳；已匹配帧独立保留，较新已匹配帧才可取代它。配准节拍消费最新已匹配帧，
+  丢弃超时未匹配帧并记录云戳。状态发布仍与最新里程计合成。此处时限为已有断流契约的连续性上界，
+  插值精度、实际采样间隙及高频容量待录包评估。
 - **位姿滤波**：融合层对 `map → odom` 做 EKF（`decision.md` D24）。配准是 5 Hz 的离散量测，
   两次量测之间的 200 ms 全靠里程计外推；不滤波时每次配准都会让 `map → odom` 阶跃跳变。
   滤波器以「`map → odom` 在两次配准之间应保持常数」为预测模型，量测噪声按残差与各方向可观性
@@ -94,8 +102,8 @@ MID360 点云 ──► point_lio（仅里程计）──► T_odom_lidar
   （`decision.md` D49）。
 - **健康**：状态机 `INITIALIZING → OK ⇄ DEGRADED → LOST`，失效显式上报，**禁止静默外推**。
   退化（输入点数不足、可观性不足）是显式降级理由，不是沉默接受的理由。
-- **重定位**：启动时 `map → odom` 取单位阵（出生点即 `map` 原点，`odom` 与 `map` 重合）；
-  丢失后调用 `/localization/relocalize`（`MODE_GEOMETRIC` + `map → base_frame` 初值）注入，
+- **重定位**：启动时 `map → odom` 取单位阵，此初值仅适用于 `map` 与 `odom` 的原点和方向重合；
+  已知出生点与该假设不符或定位丢失时，调用 `/localization/relocalize` 注入经核实的车体初值，
   状态机回到 `INITIALIZING` 直到收敛。自动全局重定位（ONNX Scan Context）为可选 P2，默认关闭。
 - **动态物体**：配准残差聚类，输出质心/尺寸/点数/置信度，**无类别标号**；
   与「地图过期」通过持续时间、允许动态区域标注区分。聚类判「这帧点云还新鲜吗」用的是节点
@@ -133,16 +141,45 @@ CI 的 `dir-layout` 作业按同一规则校验。
 | 输出 | `localization/map_meta` | `diesel_localization_ros/MapMeta` | transient_local / 1 Hz |
 | 输出 | `localization/dynamic_obstacles` | `diesel_localization_ros/DynamicObstacleArray` | reliable / 10 Hz |
 
+三路输入必须带非空帧名和合法非零时间戳（秒非负、纳秒小于 10⁹）。点云需包含单值 FLOAT32
+的 x/y/z，字段不得重复、重叠或越界，宽高、点/行步长及数据长度必须一致；支持合法的行填充和
+消息大小端。NaN/Inf 点跳过，若无有限 XYZ 点则整帧拒绝。里程计子帧不能为空，里程计及外部
+位姿须为有限位置与可归一化的非近零四元数。校验失败记录原因并丢弃，不能刷新有效输入缓存、
+量测/接收时间、预热或校正；里程计回调到达计数仍记录实际到达以支持超时归因。
+后续合法输入按既有健康、恢复与显式重定位契约处理。
+
+使用 `use_sim_time=true` 回放时，节点以 `/clock` 为量测共同时间基准，未建立正时钟前拒绝量测。
+显式切换时钟源、ROS 时间向后跳变，或一次前跳达到正的 `lost_timeout_sec`，开启新的回放代际：清空
+里程计历史、云缓存/配对队列、校正/人工种子/外部源、动态 TF 历史与滤波/预热状态，旧在途结果不得提交。
+连续新有效量测按 `warmup_frames` 建立校正前，`pose_valid=false` 且停止发布校正 TF；静态外参与先验地图保留。
+已有正时钟后的切段输入戳不得早于本节点观察到的新代际起点，亦不得晚于当前节点时间。首次建立正时钟前
+没有旧代际，建立后沿用 C1/E2 的包围量测与 F3 的未来戳归因规则。新段 EKF 采用与节点首次启动相同的先验，
+保持 D5 接纳/拒绝后的增益与协方差语义。回放端须先发布 `/clock` 并
+保证旧段输入已停止；与新段数值戳重合的迟到 DDS 消息无法仅凭 header 判明来源。普通墙钟异常继续执行 F3/F6
+失锁契约。TF 查询等待与云配对等待采用单调时间，暂停 `/clock` 时仍有界（`decision.md` D90）。
+大前跳后尚无有效新段里程计或外部位姿时，状态保持 F3 的 LOST 与时钟跳变原因，保留上一量测诊断戳；
+当前段里程计为空，旧戳不参与健康、配对或校正。收到有效新段输入后按启动契约重新预热。
+点云沿用上游 `header.stamp` 作为配准、校正 TF 的量测戳，不重写为到达/处理时刻。C++ 诊断分记有效量测戳、
+单调回调进入/处理完成、节点 ROS 接收与状态/TF 发布时刻；真实雷达云戳表示扫描首/尾或其它参考、实际 DDS 及
+传感器时基和运动补偿须由驱动与实装录包证明。
+
+同一回放代际内，同一路输入按量测戳去重，发布者变化不另开时间线。里程计保留首个有效同戳样本，
+既有历史窗口内的迟到样本只用于补配对历史，实时里程计与 EKF 预测仍随新的量测戳推进。
+点云迟到与重发不得覆盖更新的云、续期活性或重复触发配准。尚未消费且配对已过期的云可由同戳重发
+触发原始点云重试配对，保留原载荷和活性时刻。雷达与外部位姿切源时，共用已接纳校正的量测戳下界，
+迟到的外部量测不得使有效戳回退。
+回调到达和处理统计继续反映实际活动，用于 F3 故障归因。跨 C2 代际同数值戳的来源隔离由回放上游负责。
+
 `/aft_mapped_to_init` 的 `pose` 是 `odom → child_frame_id`：`child_frame_id` 等于
 `base_frame` 时直接使用，否则按 TF 把安装外参换算进来（`decision.md` D37）；查不到 TF
 就丢这一帧，不会拿单位阵冒充。
 
 `/localization/external_pose` 是 `map → base_frame` 的量测，与配准结果同类：`pose_source`
-为 `external` 时无条件采用；为 `auto` 时**只在雷达位姿断流超过 `lidar_timeout_sec` 期间**采用，
+为 `external` 时采用有效外部量测；为 `auto` 时**只在雷达位姿断流超过 `lidar_timeout_sec` 期间**采用，
 雷达恢复后位姿源自动翻回雷达（`decision.md` D38）。外部位姿没有可测的配准质量，
 所以它不参与残差/内点率判据，健康状态只判它是否新鲜。注意它由本体/外部位姿模块提供，
-不是本仓发布的；纯外部位姿部署（无点云）目前只保证 `state`/`pose` 可用，`map → odom`
-的 TF 打戳有已知缺口，见文末「已知缺口」。
+不是本仓发布的。纯外部位姿模式不订阅里程计，只提供 `state`/`pose`；`auto` 接管时只有取得
+外部量测同戳的规范化里程计，才发布 `map → odom`，见「TF」。
 
 本仓自己发布的 3 个话题与 1 个服务都是**相对名**，由节点 namespace 决定全名：根命名空间下即
 `/localization/state`，实机按 `/diesel/<robot>` 注入后为 `/diesel/sentry/localization/state`
@@ -152,28 +189,65 @@ include 本仓 launch 时用 `PushRosNamespace` 注入**，本仓的 `localizati
 `external_pose_topic`）仍是绝对名参数，由 launch 覆盖；TF 帧名（`map` / `odom` /
 `base_footprint` / `body`）不进 namespace。
 
+`config_name` 选中的兵种配置按节点名读取各自的 `ros__parameters`，在根命名空间和外层注入
+命名空间时均生效。文件无法读取或待启动节点缺少有效的参数映射时，launch 报错并停止启动。
+
 ### 服务
 
 | 名称 | 类型 | 说明 |
 |---|---|---|
 | `localization/relocalize` | `diesel_localization_ros/Relocalize` | 注入 `map → base_frame` 初值（默认 `base_footprint`），状态机回到 `INITIALIZING` 直到收敛 |
 
+
+`Relocalize` 当前仅支持 `MODE_GEOMETRIC`，`MODE_PLACE` 后端未启用，其他模式拒绝。
+`initial_pose` 是 `map_frame → base_frame` 的车体位姿，位置单位 m，姿态用四元数；请求没有
+header，调用方须确认地图原点、参考点和单位。有限非零四元数按既有转换规则归一化，零/近零或
+无法归一化的姿态及非有限位姿、协方差或校正计算结果均拒绝，不改当前定位。协方差暂不参与
+人工初值融合。`accepted` 表示输入已接收，定位是否恢复仍由 `pose_valid` 和健康状态决定。
+有效请求按节点时钟记录接纳时刻并重置预热、校正质量/有效戳和滤波历史；新请求替代前一请求，
+此前在途结果和请求时刻及之前的云不能提交定位或累计预热。请求时刻须有同戳或连续双侧里程计，
+按 `T(map←base)(request) · T(odom←base)(request)⁻¹ · T(odom←base)(cloud)` 传播到请求后的云戳。
+无请求时刻配对时等待，不用单位阵或单侧里程计代替；若时基不一致或无法取得该时刻里程计，
+须补齐数据或在有证据的新时刻显式重发初值。`INITIALIZING` 的种子只是诊断位姿，TF 停发；
+接管后的新外部位姿仍依既有 source 仲裁。重复几何场景下局部配准可能存在多个可接受解，
+出生点/方向须由独立的现场依据确认。
+
 ### TF
 
 | 变换 | 发布者 | 频率 |
 |---|---|---|
 | `map → odom` | `diesel_localization_ros` | 20 Hz |
-| `odom → lidar` | `point_lio` | 100–200 Hz |
+| `odom → base_footprint` | 独立里程计适配链（装配负责） | 上游频率 |
+| `camera_init → aft_mapped` | `point_lio`（启用 TF 时） | 上游频率 |
 | `base_footprint → lidar` | URDF / `robot_state_publisher`（静态） | — |
 | `base_footprint → <里程计 child_frame>` | 本体侧（URDF 静态或仿真链） | — |
 
-**`base_footprint → <child_frame>` 这一层不是可选项。** 本仓按 D37 把 `/aft_mapped_to_init`
-的 `pose` 当「`odom → child_frame_id`」用，`child_frame_id` 由上游决定（`point_lio` 硬编码
-`body`，见其 `laserMapping.cpp:228` 与 `:270`），与本仓的 `base_frame` 往往不是同一个名字；
-该层缺失时每一帧点云都在 `lookup_base_from()` 失败后被丢弃，状态机永远停在
-`INITIALIZING`，而 `point_lio` 的 `body → camera_init` 那条 TF 树与 `odom` 树不连通，补不上这层。
-补帧方向只能是 `base_footprint → body`：反成 `body → base_footprint` 会让
-`base_footprint` 出现两个父（`odom` 与本层），tf2 直接断树（审计 L2）。
+装配应在同一 TF 图中为每个子帧指定唯一父帧，每条边由一个发布者负责。ROS namespace 不改变全局
+`/tf`、`/tf_static` 或消息里的帧名。多车复用帧名时，须把车内发布者、定位与消费者的两条 TF 话题
+一起重映射到各车独立的图。需要共享 TF 图时，须由装配配置互不冲突的帧名并明确各边所有权。
+定位节点按表发布校正，发布权冲突由装配检查；位姿健康状态不代替跨发布者检查。
+
+`map → odom` 使用实际生成该校正的量测戳。雷达采用接纳云戳；`auto` 外部接管时用外部
+量测戳处的里程计（同戳或双侧连续插值）计算校正。缺少匹配时外部 `state`/`pose` 照常
+按新鲜度和健康状态发布，暂停 TF；该量测仍新鲜且仍由外部接管时可在迟到的包围里程计到达后
+补发。旧配准不得覆盖新的外部校正；雷达重新接纳时恢复雷达校正和云戳。重复发布保留真实
+量测戳，外部量测过期或 `LOST` 时停止发相应 TF。消费者须检查 `pose_valid` 和量测年龄。
+链路缺边时查询失败。零时刻查询返回链路的最新公共时刻；需要量测或当前时刻时须显式传入该戳。
+即使零时刻查询成功，动态历史仍可能不覆盖指定时刻。静态外参不受动态历史窗口淘汰影响。
+
+里程计 `Odometry.pose` 定义为 `header.frame_id → child_frame_id`。本节点的目标为
+`odom_frame → base_frame`，按量测戳求 `T(odom←parent) · T(parent←child) · T(base←child)⁻¹`。
+父系与 `odom_frame` 同名可直接使用；不同名称须有同戳独立 TF（可为经装配提供的恒等静态 TF），
+或者由装配方确认原点、方向完全等价后显式设置 `odom_parent_alias`。若存在同戳独立 TF 优先使用其真实值。
+只有配置的别名允许无 TF 时按恒等处理；其它缺变换帧丢弃并记录原因，不更新里程计历史或活性。
+父、子 TF 都使用量测戳查询；里程计不阻塞等待未来 TF。输入 TF 缓冲过滤 `map_frame ↔ odom_frame`
+校正边，禁止经本节点自身输出反推里程计。装配仍须确认其它变换来源独立。
+
+固定版本 `point_lio` 的 `/aft_mapped_to_init` 是 `camera_init → body`，自身 TF 为
+`camera_init → aft_mapped`。`body` 由本体侧提供 `base_frame → body` 外参；仿真装配曾使用恒等外参，
+真实装配需独立确认。`camera_init` 与 `odom_frame` 的等价性不能由帧名推出；若配置为不同父系且无独立 TF，
+原始 Point-LIO 输入将拒绝。接入方需要给出等价证据并配置别名，或提供独立父系变换/已转换的标准 odom 输入。
+导航适配器若做非单位变换，应遵循其实际坐标口径，不能用恒等别名代替。实车静态 TF 与上游坐标原点待核实。
 
 ### 关键参数
 
@@ -196,8 +270,10 @@ include 本仓 launch 时用 `PushRosNamespace` 注入**，本仓的 `localizati
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `map_manifest` | `""` | 先验地图 `manifest.yaml` 绝对路径；为空时启动失败。由 launch 的 `map_manifest:=` 传入 |
+| `config_source` | `""` | 实际读取的兵种 YAML 绝对路径与内容 SHA-256（`路径#sha256=<hex>`）；由 launch 注入并写入启动日志，用于追溯错误车型；不由兵种 YAML 提供，启动后只读 |
 | `map_frame` | `map` | 地图坐标系名 |
-| `odom_frame` | `odom` | 里程计坐标系名（`point_lio` 输出） |
+| `odom_frame` | `odom` | 本节点规范化里程计父系名 |
+| `odom_parent_alias` | `""` | 经装配确认与 `odom_frame` 完全等价的输入父帧名；空禁用，不能为 `map_frame` 或 `base_frame`，见「TF」 |
 | `base_frame` | `base_footprint` | 机器人本体坐标系名 |
 | `voxel_leaf_m` | `0.10` | 实时点云降采样体素（m） |
 | `map_voxel_leaf_m` | `0.25` | 先验地图降采样体素（m） |
@@ -217,13 +293,13 @@ include 本仓 launch 时用 `PushRosNamespace` 注入**，本仓的 `localizati
 | `align_max_iterations` | `10` | 配准后端（默认 PCL GICP）最大迭代次数 |
 | `align_max_correspondence_m` | `0.5` | 配准后端最大对应点距离（m） |
 | `gicp_k_correspondences` | `20` | GICP 协方差近邻数（启动时配置，整数范围 3..INT_MAX）。源点云最终裁切、降采样后的点数与降采样后的目标地图点数都不得低于该值；超出范围则节点保持 `LOST`。内置 ICP 不使用该选项 |
-| `fov_horizontal_deg` | `360.0` | 水平视场开口角（度）。`360` 表示不裁切；小于 `360` 时按 `base_frame` 前向为 0° 裁切点云后再配准（见 `decision.md` D23） |
-| `fov_vertical_deg` | `180.0` | 垂直视场开口角（度）。`180` 表示不裁切 |
+| `fov_horizontal_deg` | `360.0` | 水平视场开口角（度）。`360` 表示不裁切；小于 `360` 时先按量测戳将点云转换到 `base_frame`，以车体前向为 0° 裁切后再降采样、配准（见 `decision.md` D23/D87） |
+| `fov_vertical_deg` | `180.0` | 垂直视场开口角（度），在 `base_frame` 内计算。`180` 表示不裁切 |
 | `fov_center_yaw_deg` | `0.0` | 视场中心相对 `base_frame` 前向的偏航（度），用于把裁切窗口转向感兴趣方向 |
 | `observability_ratio_threshold` | `0.0` | 点面残差信息矩阵归一化特征值阈值，兼作可观测性总开关。`0` 表示不启用方向约束（行为与改造前一致） |
 | `min_source_points` | `0` | 单帧源点数下限，低于即降级为 `DEGRADED(insufficient source points)`。`0` 表示不设下限 |
 | `max_unobservable_dofs` | `6` | 允许的不可观自由度上限（0..6），超过即降级为 `DEGRADED(insufficient observability)`。`6` 表示不启用 |
-| `profile_enabled` | `false` | 分段耗时统计开关：每 5 s 打印一行 `to_pcl / voxel / align` 平均耗时与配准率。默认关，关闭时只有一次判空开销（`decision.md` D25） |
+| `profile_enabled` | `false` | 分段耗时及点数统计开关：每至少 5 s 单调时间输出实际配准尝试的平均耗时、配准率与点数漏斗。默认关，关闭时不累加、不输出统计（`decision.md` D25/D88） |
 | `filter_enabled` | `false` | 融合层 6 维 EKF 开关。`false` 时位姿更新与未引入滤波时逐字节一致（见 `decision.md` D24） |
 | `filter_measurement_noise_m` | `0.05` | EKF 平移量测噪声标准差（m）。默认取 0.25 m 体素先验图静止配准误差的实测值（D22/D26） |
 | `filter_unobservable_noise_scale` | `10.0` | EKF 对不可观方向的量测噪声倍数（标准差倍数），决定该方向权重有多小；权重本身另有 1 % 硬上限，不随外推时间回升（`decision.md` D46） |
@@ -237,18 +313,30 @@ include 本仓 launch 时用 `PushRosNamespace` 注入**，本仓的 `localizati
 | `odom_topic` | `/aft_mapped_to_init` | 输入里程计话题 |
 | `external_pose_topic` | `/localization/external_pose` | 输入外部位姿话题 |
 
+点数与耗时的统计以同一实际被配准后端消费的点云为样本：`input` 是合法消息的声明点数，
+`raw` 是解码后的有限 XYZ 点数，`crop` 是车体系裁切后点数，`voxel` 是降采样后点数，
+`align_source` / `align_target` 是后端实际源/靶点数。未配对、被覆盖、无效或裁空的输入
+不混入窗口分母；已计算但未接纳校正的配准仍计一次计算。窗口配准率以实际配准次数及单调
+时钟窗口时长计算；最近一次消费帧的量测戳和窗口计数可用于诊断。
+
 #### 地图服务节点参数（`diesel_map_server`）
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `map_manifest` | `""` | 先验地图 `manifest.yaml` 绝对路径；由 launch 的 `map_manifest:=` 传入 |
 | `verify_map_hashes` | `true` | 加载地图时校验 SHA-256 |
+| `config_source` | `""` | 实际读取的兵种 YAML 绝对路径与内容 SHA-256；由 launch 注入并写入启动日志，启动后只读 |
 | `publish_rate_hz` | `1.0` | `/localization/map_meta` 重复发布频率（Hz） |
 
 > 阈值均以 2027 赛季 12 m × 8 m 场地与 MID360 噪声水平为初值，
 > 赛前用录包标定后写入 `bringup/config/*.yaml`，**魔法数字必须注明来源**。
-> 兵种配置只需给出「非 launch 提供」的那些参数；`map_manifest` 与 `verify_map_hashes`
-> 由 launch 参数注入，配置里出现属于覆盖，不出现也合法。
+> 兵种配置只需给出「非 launch 提供」的那些参数；`map_manifest`、`verify_map_hashes` 与 `config_source`
+> 由 launch 参数注入，优先于兵种配置中的同名值。
+>
+> 定位节点的 `有效时限`、`有效判据`、`配准后端` 三条启动日志及地图服务的 `配置来源` 日志，
+> 末尾都带 `node=<运行时全名> config_source=<实际 YAML 路径#sha256=...>`。`node` 用于核对
+> 命名空间，`config_source` 用于把错误车型追溯到实际安装配置；期望车型必须由集成方或
+> 其他独立装配证据给出，不能凭文件名或参数值推断，本节点只报告实际来源。
 
 ## 地图
 
@@ -289,19 +377,58 @@ ascii 段里字段数不足的行、以及 x/y/z 为 NaN/inf 的点会被跳过�
 |---|---|---|---|
 | `INITIALIZING` | 启动/重定位后，尚未连续 `warmup_frames` 帧有效配准 | `false` | 不得用于决策，等待 |
 | `OK` | 平均残差 ≤ `ok_mean_residual_m` 且内点率 ≥ `ok_inlier_ratio` | `true` | 正常消费 |
-| `DEGRADED` | 残差或内点率越界，但仍在 `degraded_*` 内；≤ 200 ms 公告 | `true` | 降级消费，规划减速 |
-| `LOST` | 连续 `lost_timeout_sec` 无有效配准，或 odom 断流 > `odom_timeout_sec`、点云断流 > `lidar_timeout_sec` | `false` | 停止消费，显式失效 |
+| `DEGRADED` | 残差或内点率超出 OK 边界但在 `degraded_*` 内、配准拒绝，或点云断流 > `lidar_timeout_sec` 且雷达路径仍需定位；质量降级目标 ≤ 200 ms 公告，断云按生效时限与状态周期检查 | `true` | 降级消费，规划减速 |
+| `LOST` | 连续 `lost_timeout_sec` 无有效配准，或雷达路径 odom 断流 > `odom_timeout_sec`，以及下述其他明确故障 | `false` | 停止消费，显式失效 |
 
-`LOST` 的 `reason` 区分三种成因：`no odometry received`（从未收到里程计）、
-`odometry stale: <age>s (no samples)`（真的没有新帧）、
-`odometry stale: <age>s (processing backlog <lag>s)`（帧在队列里积压，即本节点处理不及）。
+配准量测接纳要求后端已收敛，位姿、fitness、平均残差及内点率均有限，残差非负、内点率在有效比例范围，
+并满足 `degraded_mean_residual_m` 与 `degraded_inlier_ratio` 的边界（等于阈值允许接纳）。
+满足降级边界但未达到 OK 条件时，允许按可观方向更新位姿及 EKF，健康仍按现有去抖规则降级。
+拒绝的量测不进入位姿及 EKF 量测更新，不刷新最近有效配准时间或配准校正的 TF 戳。
+健康监视器将拒绝帧作为无有效配准处理；短时 `DEGRADED` 仍可消费上一可信校正与里程计合成的位姿，
+置信度为 0、该帧协方差按未知质量填写，长期无有效量测按 `LOST` 契约处理。
+已成功初始化的雷达路径从最近一次有效量测实际接纳时刻计 `lost_timeout_sec`（达到时限即失锁），
+即使点云与里程计仍到达而一直无配准结果，也由状态定时器检查；晚到的配准不能跨已届满时限恢复。
+`age_sec` 与校正 TF 戳继续使用量测时间。短点云断流未达失锁时限时保留可信校正、置信度为 0，
+原因 `point cloud timeout`；拒绝帧原因 `registration rejected`（D82）。里程计过期优先判 LOST；
+恢复按 `recover_frames` 与 D57 规则，外部接管仍按 D38/D69。
+最近接纳的校正来源、量测时间和质量（残差、内点率、fitness、逐方向可观性等）由节点在校正更新时
+一并保存，拒绝帧保留该快照。C++ 诊断快照可核对上述元数据和最近配准是否提交校正。
+公开 source 仍按位姿源可用性仲裁；拒绝时公开协方差仍按前述未知质量契约，
+不将历史接纳质量视为拒绝帧的实测质量。
+
+`LOST` 的里程计判据使用最新有效量测戳，`reason` 同时区分独立观察到的时序证据（D76）：
+`no odometry received`（从未观察到回调）、`no valid odometry`（尚无有效量测）、
+`odometry stale: <age>s (no samples)`（单调时钟上回调停止超过时限）、
+`odometry stale: <age>s (processing backlog <lag>s)`（近期回调内处理延迟超限）、
+`measurement stamp stale; callback recent/arrival unknown`（量测过期但近期有回调或缺少到达证据），
+以及未来戳或节点时钟与单调时钟经过时长明显不一致。回调停止只说明本节点观察范围内无新回调，
+无法区分上游断发、传输延迟和执行器回调前的排队。单调接收/处理时刻、量测戳和处理时节点时钟
+分别记录；历史消息年龄峰值仅统计，不参与归因。已处于里程计超时 LOST 时可更新诊断原因，恢复仍依显式重定位。
 
 `DEGRADED`/`OK` 的残差与内点率判据只适用于带配准质量的位姿源；外部位姿没有可测质量，
 在有外部位姿的配置里健康状态只判新鲜度，`confidence` 按状态给 0.5/1.0（`decision.md` D38）。
+外部量测戳以节点时钟为准，须严格递增、处在 `odom_timeout_sec` 的新鲜窗口内，
+每帧只计一次预热或恢复。当前外部校正过期且无其他可用来源时，下一次状态发布进入
+`LOST`，来源为 `UNKNOWN`，`pose_valid=false`、`confidence=0`，并保留上次量测时间用于诊断。
+启动期断流后重新连续预热，曾成功进入 `OK` 的节点按下文 `LOST` 恢复策略处理（`decision.md` D69）。
 
 地图不可用是 `LOST` 的另一条成因：`map_manifest` 未设置、sha256 校验失败、点数超限或
 加载异常，都会把状态锁进 `LOST`，reason 以 `map unavailable:` 开头。此时 `map → odom`
-**一帧都不发**（`decision.md` D36）。
+**一帧都不发**（`decision.md` D36）。先验地图在节点构造时一次性加载；地图文件补齐或修复后
+需重新启动节点以重新校验和加载，再按预热规则恢复。
+
+启动期尚无有效里程计或点云（纯外部模式尚无外部位姿）时，状态说明当前缺失前提，沿用
+`lost_timeout_sec` 等待，超时明确进入 `LOST`。启动期的里程计/TF 失效清除此前预热计数；
+首次成功前仍可由连续 `warmup_frames` 帧合格量测恢复。`INITIALIZING` 报告当前等待原因或
+预热进度，`LOST` 原因沿用健康/F3 约定。C++ 诊断补充首次启动失效原因、当前等待原因和
+实际连续合格帧数/要求帧数；人工复位清除上一轮诊断。地图缺失时外部位姿同样不能建立有效校正。
+未初始化期间 `pose_valid=false`，不广播 `map → odom`（D79）。
+
+点云与里程计子帧的外参 TF 故障独立记录，只由对应路的有效输入（含与 `base_frame` 同帧）清除。
+雷达路径有任一路故障即进入 `LOST`，`reason` 以 `tf unavailable:` 开头并列明仍未恢复的路、帧与
+TF 原因；两路错误及首次启动失效可在 C++ 诊断中核对。故障前的在途/待配准帧不参与故障后的
+预热或校正。两路恢复后仍按首次成功前的连续预热或成功后的显式重定位契约处理（D80）。
+纯外部位姿的 state 仍独立于雷达 TF，但未恢复的里程计子帧 TF 故障禁止广播 `map → odom`。
 
 算法路径（配准、残差聚类、可观测性）与里程计、点云、发布路径必须分属不同回调组并跑在
 多线程执行器上：5 Hz 配准单帧可达上百毫秒，任何让里程计回调排队的实现都会把积压误报成
@@ -318,7 +445,10 @@ ascii 段里字段数不足的行、以及 x/y/z 为 NaN/inf 的点会被跳过�
 **协方差契约（强制）**：`pose.covariance` 是 6×6 行主序（`x, y, z, rotX, rotY, rotZ`），
 只填对角——配准残差没有给出方向间的相关性。对角按最近一帧的残差与内点率给：位置方向
 σ = `max(残差, 1 cm) / sqrt(内点率)`，姿态方向 σ = 位置 σ / 1 m 杠杆；该帧不可观的自由度
-再按 `filter_unobservable_noise_scale` 的平方放大。**没有任何配准质量时（从未配准、
+再按 `filter_unobservable_noise_scale` 的平方放大。特征方向不等于 XYZ/旋转坐标轴：对角方差按
+不可观特征子空间在各坐标轴上的投影平方和加权膨胀（完全不可观轴保留原平方倍数）。融合启用时
+弱方向增益上限在与几何投影一致的特征基和旋转原点内执行（`decision.md` D89）。
+**没有任何配准质量时（从未配准、
 `INITIALIZING`/`LOST`、外部位姿源）对角写 1e3，绝不写 0**——0 方差在
 `PoseWithCovariance` 里等于「无限权重」，会把未知量伪装成绝对真值（`decision.md` D43）。
 按协方差加权的下游可以据此降权，但**不得**把它当成「位姿一定可用」的判据——那是
@@ -358,17 +488,10 @@ ascii 段里字段数不足的行、以及 x/y/z 为 NaN/inf 的点会被跳过�
 
 ## 已知缺口
 
-**本仓已知的三条行为缺口**（细节与待修清单见 [`plan.md`](plan.md) 的「模糊点与待确认项」，
+**本仓已知的行为缺口**（细节与待修清单见 [`plan.md`](plan.md) 的「模糊点与待确认项」，
 这里只写下游需要知道的契约边界）：
 
-1. **纯外部位姿部署下 `map → odom` 不可用。** `pose_source: external` 时本仓不发有意义的
-   TF（戳为 0），且「只有外部位姿、没有里程计」的配置一帧 TF 都不发——此时只能消费
-   `localization/state` 的 `pose`/`pose_valid`，**不要查 TF**。`auto` 模式下雷达断流被
-   外部位姿接管期间，TF 戳会停在最后一次配准时刻并重复发布，下游按 `now()` 查会
-   extrapolation 失败，需把 `pose_valid`/`age_sec` 作为唯一判据。
-2. **`LOST` 的 odom 断流 `reason` 可能失真**：进程曾出现过处理积压后，后续「真的没收到帧」
-   也会被标成 `processing backlog`。排查时以 `age_sec` 与上游是否真在发为准。
-3. **`diesel_localization_relocalization` 不可用**：全局重定位只有接口骨架，推理未实现，
+1. **`diesel_localization_relocalization` 不可用**：全局重定位只有接口骨架，推理未实现，
    也没有节点引用它；当前的重定位手段只有 `localization/relocalize` 服务注入初值。
 
 ## 参考

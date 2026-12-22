@@ -422,4 +422,84 @@ TEST(Observability, FullyObservableProjectionIsIdentity) {
     EXPECT_LT(Eigen::AngleAxisd((projected * registered.inverse()).linear()).angle(), 1e-9);
 }
 
+TEST(Observability, D3RotatedWallWeakFractionsFollowPhysicalAxes) {
+    PointCloud wall = make_wall();
+    const Eigen::Matrix3f rotation = Eigen::AngleAxisf(0.785398163F, Eigen::Vector3f::UnitZ())
+                                         .toRotationMatrix(); // 45 degree oblique wall.
+    for (auto& point : wall.points) {
+        point = rotation * point;
+    }
+    const NormalCache normals(wall, 0.3, 6);
+    const PointCloudIndex index(wall, 0.5);
+    const auto report =
+        analyze_observability(wall, Eigen::Isometry3d::Identity(), index, normals, 0.5, kThreshold);
+    ASSERT_EQ(report.unobservable_count, 3);
+    ASSERT_GT(report.inlier_count, 1000U);
+    const auto fraction = report.unobservable_axis_fractions();
+    // The wall constrains its normal and the two rotations in its plane.
+    const std::array<double, 6> expected{0.5, 0.5, 1.0, 0.5, 0.5, 0.0};
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_NEAR(fraction[i], expected[i], 0.015) << "axis " << i;
+    }
+    const auto normal = project_delta_to_observable(translation_delta(0.3, 0.3, 0), report);
+    const auto tangent = project_delta_to_observable(translation_delta(0.3, -0.3, 0), report);
+    EXPECT_NEAR(normal(0), 0.3, 0.01);
+    EXPECT_NEAR(normal(1), 0.3, 0.01);
+    EXPECT_LT(tangent.norm(), 0.01);
+    std::printf("D3_ROTATED fractions=%.6f,%.6f,%.6f,%.6f,%.6f,%.6f tangent=%.6f normal=%.6f\n",
+                fraction[0], fraction[1], fraction[2], fraction[3], fraction[4], fraction[5],
+                tangent.norm(), normal.norm());
+}
+
+TEST(Observability, D3LongCorridorRejectsFalseCorrectionWithoutLosingTravel) {
+    // 12 m corridor, both side walls and ground. No end wall in any observed patch.
+    PointCloud scene;
+    for (int ix = 0; ix <= 60; ++ix) {
+        const float x = 0.2F * ix;
+        for (int iz = 1; iz <= 15; ++iz) {
+            scene.points.emplace_back(x, -1.5F, 0.2F * iz);
+            scene.points.emplace_back(x, 1.5F, 0.2F * iz);
+        }
+        for (int iy = -7; iy <= 7; ++iy) {
+            scene.points.emplace_back(x, 0.2F * iy, 0.0F);
+        }
+    }
+    const PointCloudIndex index(scene, 0.5);
+    const NormalCache normals(scene, 0.4, 6);
+    Eigen::Isometry3d correction = Eigen::Isometry3d::Identity();
+    constexpr double kStart = 2.0;
+    constexpr double kTravel = 6.0;
+    constexpr double kStep = 0.25;
+    for (int frame = 0; frame <= 24; ++frame) {
+        Eigen::Isometry3d odometry = Eigen::Isometry3d::Identity();
+        const double x = kStart + kStep * frame;
+        odometry.translation().x() = x;
+        PointCloud patch;
+        for (const auto& point : scene.points) {
+            if (std::abs(point.x() - x) < 1.25) {
+                patch.points.push_back((odometry.inverse() * point.cast<double>()).cast<float>());
+            }
+        }
+        Eigen::Isometry3d registered = odometry;
+        registered.translation().x() += 0.2; // Deliberately false tangential correction.
+        const Eigen::Isometry3d guess = correction * odometry;
+        const Eigen::Vector3d lever = correction.translation();
+        const auto report =
+            analyze_observability(patch, registered, index, normals, 0.5, kThreshold, &lever);
+        ASSERT_GT(report.inlier_count, 100U);
+        const auto fraction = report.unobservable_axis_fractions();
+        ASSERT_GT(fraction[0], 0.99) << "frame " << frame;
+        const Eigen::Isometry3d projected =
+            project_registration_correction(guess, registered, report, lever);
+        EXPECT_NEAR(projected.translation().x(), x, 0.005) << "frame " << frame;
+        correction = projected * odometry.inverse();
+        if (frame == 24) {
+            std::printf(
+                "D3_CORRIDOR truth_travel=%.3f actual_travel=%.6f weak_x=%.6f inliers=%zu\n",
+                kTravel, projected.translation().x() - kStart, fraction[0], report.inlier_count);
+            EXPECT_NEAR(projected.translation().x() - kStart, kTravel, 0.005);
+        }
+    }
+}
+
 } // namespace diesel::localization_map

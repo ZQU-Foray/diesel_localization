@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -237,9 +238,13 @@ struct StateRecord {
     std::uint8_t state{0};
     std::uint8_t source{0};
     bool pose_valid{false};
+    double confidence{0.0};
     std::string reason;
     double x{0.0};
+    double y{0.0};
+    double z{0.0};
     std::int64_t stamp_ns{0};
+    std::int64_t received_steady_ns{0};
     /// 6×6 位置/姿态协方差的 36 个值（行主序）。审计 L7 要求位姿与可信度一起发布。
     std::array<double, 36> covariance{};
 };
@@ -310,20 +315,25 @@ class NodeHarness {
     /// 传 0 用 rclcpp 默认（按硬件并发数）。
     /// `busy_align` 为真时用忙等的 `BusyAligner`（占住 CPU），否则用 `FixedDelayAligner`。
     NodeHarness(std::vector<rclcpp::Parameter> overrides, std::chrono::microseconds align_delay,
-                std::size_t threads = 0, bool busy_align = false, std::size_t minimum_points = 0,
-                bool use_default_backend = false) {
+                std::size_t threads = 0, bool busy_align = false,
+                std::unique_ptr<Aligner> injected_aligner = nullptr,
+                const std::string& parameter_file = "", bool use_default_backend = false) {
         auto options = rclcpp::NodeOptions();
+        if (!parameter_file.empty()) {
+            options.arguments({"--ros-args", "--params-file", parameter_file});
+        }
         options.parameter_overrides(overrides);
         align_log_ = std::make_shared<AlignCallLog>();
         if (use_default_backend) {
             node_ = std::make_unique<LocalizationNode>(options);
+        } else if (injected_aligner) {
+            node_ = std::make_unique<LocalizationNode>(options, std::move(injected_aligner));
         } else if (busy_align) {
             node_ = std::make_unique<LocalizationNode>(
                 options, std::make_unique<BusyAligner>(align_delay, align_log_));
         } else {
             node_ = std::make_unique<LocalizationNode>(
-                options,
-                std::make_unique<FixedDelayAligner>(align_delay, align_log_, minimum_points));
+                options, std::make_unique<FixedDelayAligner>(align_delay, align_log_));
         }
         spy_ = std::make_shared<rclcpp::Node>("diesel_localization_test_spy");
         state_sub_ = spy_->create_subscription<diesel_localization_ros::msg::LocalizationState>(
@@ -331,11 +341,17 @@ class NodeHarness {
             [this](const diesel_localization_ros::msg::LocalizationState::ConstSharedPtr message) {
                 std::lock_guard<std::mutex> lock(record_mutex_);
                 StateRecord record;
+                record.received_steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                std::chrono::steady_clock::now().time_since_epoch())
+                                                .count();
                 record.state = message->state;
                 record.source = message->source;
                 record.pose_valid = message->pose_valid;
+                record.confidence = message->confidence;
                 record.reason = message->reason;
                 record.x = message->pose.pose.position.x;
+                record.y = message->pose.pose.position.y;
+                record.z = message->pose.pose.position.z;
                 record.covariance = message->pose.covariance;
                 record.stamp_ns =
                     static_cast<std::int64_t>(message->header.stamp.sec) * 1000000000LL +
@@ -384,12 +400,17 @@ class NodeHarness {
     /// `stamp_offset_ns` 只改 header 时间戳（模拟传感器时钟与节点时钟的偏差），
     /// 收到时刻仍然是节点时钟——审计附带 (a) 要区分的正是这两个时钟域。
     void publish_cloud(std::size_t count, const std::string& frame = "base_footprint",
-                       std::int64_t stamp_offset_ns = 0, float spacing = 0.5F) {
+                       std::int64_t stamp_offset_ns = 0) {
         auto stamp = spy_->now();
         if (stamp_offset_ns != 0) {
             stamp = rclcpp::Time(stamp.nanoseconds() + stamp_offset_ns);
         }
-        last_cloud_stamp_ns_ = stamp.nanoseconds();
+        publish_cloud_at(count, stamp, frame);
+    }
+
+    void publish_cloud_at(std::size_t count, const rclcpp::Time& stamp,
+                          const std::string& frame = "base_footprint", float spacing = 0.5F) {
+        last_cloud_stamp_ns_.store(stamp.nanoseconds(), std::memory_order_relaxed);
         const auto message = make_cloud_msg(frame, stamp, count, spacing);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (!cloud_pub_) {
@@ -406,23 +427,37 @@ class NodeHarness {
         if (stamp_offset_ns != 0) {
             stamp = rclcpp::Time(stamp.nanoseconds() + stamp_offset_ns);
         }
-        const auto message = make_odom_msg(child_frame, stamp, x, y);
+        publish_odom_at(x, y, stamp, child_frame, reliable);
+    }
+
+    void publish_odom_at(double x, double y, const rclcpp::Time& stamp,
+                         const std::string& child_frame = "base_footprint", bool reliable = true,
+                         const std::string& parent_frame = "odom") {
+        auto message = make_odom_msg(child_frame, stamp, x, y);
+        message.header.frame_id = parent_frame;
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (!odom_pub_) {
             odom_pub_ = spy_->create_publisher<nav_msgs::msg::Odometry>(
                 "/aft_mapped_to_init", reliable ? rclcpp::QoS(50) : rclcpp::SensorDataQoS());
         }
+        last_odom_stamp_ns_.store(stamp.nanoseconds(), std::memory_order_relaxed);
         odom_pub_->publish(message);
     }
 
     void publish_external_pose(double x, double y, const std::string& frame = "map") {
-        const auto stamp = spy_->now();
+        publish_external_pose_at(x, y, spy_->now(), frame);
+    }
+
+    /// 发布具名时刻的外部位姿，供重放、乱序和时钟差用例使用。
+    void publish_external_pose_at(double x, double y, const rclcpp::Time& stamp,
+                                  const std::string& frame = "map") {
         const auto message = make_external_pose_msg(frame, stamp, x, y);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (!external_pub_) {
             external_pub_ = spy_->create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(
                 "/localization/external_pose", rclcpp::QoS(20));
         }
+        last_external_stamp_ns_.store(stamp.nanoseconds(), std::memory_order_relaxed);
         external_pub_->publish(message);
     }
 
@@ -522,7 +557,15 @@ class NodeHarness {
 
     /// 最近一次 `publish_cloud()` 用的时间戳（节点时钟，ns）。audit L6 要断言
     /// `/tf` 上的 `map → odom` 用的是「被消费点云的时刻」而不是发布时刻。
-    std::int64_t last_cloud_stamp_ns() const { return last_cloud_stamp_ns_; }
+    std::int64_t last_cloud_stamp_ns() const {
+        return last_cloud_stamp_ns_.load(std::memory_order_relaxed);
+    }
+    std::int64_t last_odom_stamp_ns() const {
+        return last_odom_stamp_ns_.load(std::memory_order_relaxed);
+    }
+    std::int64_t last_external_stamp_ns() const {
+        return last_external_stamp_ns_.load(std::memory_order_relaxed);
+    }
 
     /// 收到的 `/localization/dynamic_obstacles` 帧数（审计附带 (a)）。
     std::size_t obstacle_count() {
@@ -550,7 +593,9 @@ class NodeHarness {
     std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
     std::unique_ptr<tf2_ros::TransformListener> tf_listener_;
     std::unique_ptr<tf2_ros::StaticTransformBroadcaster> static_broadcaster_;
-    std::int64_t last_cloud_stamp_ns_{0};
+    std::atomic<std::int64_t> last_cloud_stamp_ns_{0};
+    std::atomic<std::int64_t> last_odom_stamp_ns_{0};
+    std::atomic<std::int64_t> last_external_stamp_ns_{0};
     std::shared_ptr<AlignCallLog> align_log_;
     std::shared_ptr<rclcpp::Executor> executor_;
     std::thread spinner_;

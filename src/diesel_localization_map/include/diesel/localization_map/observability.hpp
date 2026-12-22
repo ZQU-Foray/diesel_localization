@@ -100,6 +100,10 @@ struct ObservabilityReport {
 
     /// 是否退化：只要有一个方向不可观就算退化（是否因此降级由健康状态机决定）。
     bool degenerate() const { return unobservable_count > 0; }
+
+    /// 不可观子空间在 map 坐标各轴上的投影占比，顺序为 xyz/rxryrz。
+    /// 特征方向按特征值排列，不能将 observable[i] 直接当作第 i 个坐标轴的掩码。
+    std::array<double, kDofCount> unobservable_axis_fractions() const;
 };
 
 /// 条件数上限的哨兵值：最小特征值为 0（即某个方向完全没有约束）时用它代替 inf，

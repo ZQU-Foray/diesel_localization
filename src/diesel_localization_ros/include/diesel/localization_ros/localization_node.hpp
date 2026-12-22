@@ -24,19 +24,24 @@
 #include <builtin_interfaces/msg/time.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <rclcpp/executors/single_threaded_executor.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <tf2_msgs/msg/tf_message.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_broadcaster.h>
-#include <tf2_ros/transform_listener.h>
 
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
 
 namespace diesel::localization_ros {
 
@@ -46,25 +51,107 @@ class LocalizationNode : public rclcpp::Node {
     /// 离线回放与节点级测试：生产入口 `localization_node_main.cpp` 不传它，走编译期开关。
     explicit LocalizationNode(const rclcpp::NodeOptions& options,
                               std::unique_ptr<diesel::localization_map::Aligner> aligner = nullptr);
+    ~LocalizationNode() override;
 
-    /// 运行期计数快照（decision.md D29）。只服务于测试与现场排障，不参与任何控制逻辑。
+    /// 最近接纳的传感器校正的来源、量测时间与质量（decision.md D73）。
+    /// 与当前输入可用性的来源仲裁、最近一次配准尝试的健康判据独立。
+    struct CorrectionMetadata {
+        diesel::localization::PoseSource source{diesel::localization::PoseSource::kUnknown};
+        diesel::localization::RegistrationSample sample;
+        /// 特征方向掩码与 map 坐标轴投影占比分别保存，不能混用索引（D89）。
+        std::array<bool, diesel::localization_map::kDofCount> observable{true, true, true,
+                                                                         true, true, true};
+        std::array<double, diesel::localization_map::kDofCount> unobservable_fraction{};
+    };
+
+    /// 同一有效点云的各阶段点数与实际预处理耗时（D88）。raw 为解码后的有限 XYZ 点数。
+    struct CloudProfile {
+        std::uint64_t input_points{0};
+        std::uint64_t raw_points{0};
+        std::uint64_t crop_points{0};
+        std::uint64_t voxel_points{0};
+        double to_pcl_ms{0.0};
+        double voxel_ms{0.0};
+    };
+
+    /// 一次真实配准尝试的量测戳、该消费帧的点数和实际后端输入。
+    struct AlignmentProfile {
+        std::int64_t stamp_ns{0};
+        CloudProfile cloud;
+        std::uint64_t align_source{0};
+        std::uint64_t align_target{0};
+        double align_ms{0.0};
+    };
+
+    /// 只汇总已经执行的配准尝试，所有字段使用相同分母 samples。
+    struct ProfileTotals {
+        CloudProfile cloud;
+        std::uint64_t align_source{0};
+        std::uint64_t align_target{0};
+        double align_ms{0.0};
+        std::size_t samples{0};
+        std::int64_t window_start_steady_ns{0};
+    };
+
+    /// 运行期计数和校正快照（decision.md D29/D73）。只服务于测试与现场排障，不参与任何控制逻辑。
     /// 读的时候持锁，所以拿到的是同一时刻的一致快照。
     struct Diagnostics {
         /// 里程计回调进入次数（含随后被校验丢弃的帧）。
         std::uint64_t odom_received{0};
         /// 完成状态更新的里程计帧数；与上一项之差即被丢弃的帧数。
         std::uint64_t odom_processed{0};
-        /// 处理里程计帧时 `now - header.stamp` 的峰值（秒）。两者都是节点时钟，可直接相减。
+        /// 处理时消息年龄峰值（秒），包含上游时基差，仅用于历史统计。
         double max_odom_lag_sec{0.0};
+        /// 最近回调到达、有效处理完成的单调时钟戳，以及有效量测与处理的节点时钟戳。
+        std::int64_t last_odom_arrival_steady_ns{0};
+        std::int64_t last_odom_processed_steady_ns{0};
+        std::int64_t last_odom_measurement_ns{0};
+        std::int64_t last_odom_processed_ros_ns{0};
+        double last_odom_processing_delay_sec{0.0};
+        double recent_odom_backlog_sec{0.0};
+        /// 最近接纳进入点云缓存的量测戳和有效点云接收时刻。
+        std::int64_t last_cloud_measurement_ns{0};
+        std::int64_t last_cloud_received_ros_ns{0};
+        /// C2：有效云的回调进入、处理完成，以及输出发布时刻分别记录。
+        std::int64_t last_cloud_arrival_steady_ns{0};
+        std::int64_t last_cloud_processed_steady_ns{0};
+        std::int64_t last_state_published_ros_ns{0};
+        std::int64_t last_state_published_steady_ns{0};
+        std::int64_t last_tf_published_ros_ns{0};
+        std::int64_t last_tf_published_steady_ns{0};
+        std::int64_t last_tf_measurement_ns{0};
+        /// 显式 ROS 回放时钟切段代际、观察到的起点及拒绝戳计数。
+        std::uint64_t replay_epoch{0};
+        std::int64_t replay_epoch_start_ns{0};
+        std::uint64_t replay_rejected_stamps{0};
+        /// F3 前跳归因保留上一量测的诊断戳；该戳不属于可配对的新段历史。
+        std::int64_t replay_current_odom_measurement_ns{0};
+        std::int64_t replay_previous_odom_measurement_ns{0};
+        /// External pose timestamps for the current replay epoch and the previous forward jump.
+        std::int64_t replay_current_external_measurement_ns{0};
+        std::int64_t replay_previous_external_measurement_ns{0};
         /// 实际发生的配准次数，无论后端是真配准还是注入的桩。
         std::uint64_t align_runs{0};
         /// 单次配准耗时峰值（毫秒，steady_clock）。
         double max_align_ms{0.0};
+        /// profile_enabled 时最近一次实际配准统计及尚未输出的窗口。
+        std::optional<AlignmentProfile> last_profile;
+        ProfileTotals profile_window;
         /// 成功广播 `map -> odom` 的次数。
         std::uint64_t tf_published{0};
         /// 先验地图里被跳过的 ascii 行数（字段数不足或 x/y/z 非有限）。非 0 时装载期已告警，
         /// 这里再暴露一个可断言的出口：审计 L18 要证明「丢点」不再只是日志里的一句话。
         std::size_t skipped_pcd_lines{0};
+        CorrectionMetadata accepted_correction;
+        bool last_registration_accepted{false};
+        /// 初始化的现行等待原因、首次实际故障及状态机预热进度（D79）。
+        std::string initialization_current_reason;
+        std::string initialization_first_failure;
+        int initialization_good_frames{0};
+        int initialization_required_frames{0};
+        /// 当前独立输入路的 TF 故障；空表示该路没有待恢复的查询失败（D80）。
+        std::string cloud_tf_error;
+        std::string odometry_tf_error;
     };
     Diagnostics diagnostics();
 
@@ -75,6 +162,19 @@ class LocalizationNode : public rclcpp::Node {
     void on_state_timer();
     void on_tf_timer();
     void on_align_timer();
+    bool odometry_at_locked(std::int64_t stamp_ns, Eigen::Isometry3d* pose) const;
+    void match_pending_clouds_locked(std::chrono::steady_clock::time_point now);
+    /// D76：在状态锁内基于最新有效里程计及独立到达/处理证据判活。
+    void update_lidar_health_locked(const diesel::localization::RegistrationSample& sample,
+                                    std::int64_t now_ns,
+                                    const char* invalid_reason = "registration rejected");
+    /// 只在启动期保存首次实际失效，之后不因诊断细化而覆盖。
+    void record_initialization_failure_locked(const std::string& reason);
+    void update_initialization_diagnostics_locked(const std::string& prerequisite_reason);
+    double recent_odom_backlog_locked(std::int64_t steady_now_ns) const;
+    void match_external_correction_locked(std::int64_t now_ns);
+    /// 在状态锁内等待并锚定人工初值的请求时刻（D78）。
+    void match_relocalization_locked();
     void on_obstacle_timer();
     void
     on_relocalize(const std::shared_ptr<diesel_localization_ros::srv::Relocalize::Request> request,
@@ -86,8 +186,11 @@ class LocalizationNode : public rclcpp::Node {
 
     // 参数
     std::string map_manifest_;
+    /// 实际加载的兵种 YAML 绝对路径与 SHA-256；由 launch 注入，默认空表示未提供溯源。
+    std::string config_source_;
     std::string map_frame_{"map"};
     std::string odom_frame_{"odom"};
+    std::string odom_parent_alias_;
     std::string base_frame_{"base_footprint"};
     double voxel_leaf_m_{0.1};
     double map_voxel_leaf_m_{0.25};
@@ -104,39 +207,37 @@ class LocalizationNode : public rclcpp::Node {
     /// 配准对应距离上限，用于构建目标侧近邻索引与可观测性分析。
     double max_correspondence_distance_m_{0.5};
 
-    /// 分段耗时累加器（decision.md D25）。profile_enabled 为 false 时只多一次判空。
-    struct ProfileTotals {
-        double to_pcl_ms{0.0};
-        double voxel_ms{0.0};
-        double align_ms{0.0};
-        /// 点数漏斗（审计 L7 / decision.md D58）：原始 → 视场裁切后 → 体素后 → 送进配准的
-        /// source，以及 target（先验图体素后的点数）。耗时不能解释「配准无有效对应」，
-        /// 只有点数能：仿真实测 60000 点经 30° 裁切与 0.10 m 体素后只剩 64~70 点。
-        double raw_points{0.0};
-        double crop_points{0.0};
-        double voxel_points{0.0};
-        double align_source{0.0};
-        double align_target{0.0};
-        std::size_t samples{0};
-        std::int64_t window_start_ns{0};
-    };
+    /// 统计随待配对帧传递，窗口和最近一次统计由 mutex_ 保护（D88）。
     bool profile_enabled_{false};
     ProfileTotals profile_;
-
-    void maybe_flush_profile(std::int64_t now_ns);
+    std::optional<AlignmentProfile> last_profile_;
+    void maybe_flush_profile_locked(std::int64_t now_steady_ns);
     /// 把「地图不可用」写成一条显式事实：记下原因并把健康状态压进 `LOST`。
     /// 只被 `load_map()` 的失败分支调用（decision.md D36）。
     void mark_map_unavailable(const std::string& reason);
-    /// 查 `base_frame_ → child_frame` 的外参（decision.md D37）。点云与里程计共用这一套：
+    /// 独立输入 TF 缓冲过滤本节点输出的地图校正边（D74），仍由专用线程接收。
+    void on_input_tf(const tf2_msgs::msg::TFMessage::ConstSharedPtr& message, bool is_static);
+    bool lookup_input_transform(const std::string& target_frame, const std::string& source_frame,
+                                const rclcpp::Time& time, std::chrono::milliseconds timeout,
+                                Eigen::Isometry3d* target_from_source, std::string* error);
+    /// 查 `base_frame_ → child_frame` 的外参（decision.md D37/D74）。点云与里程计共用这一套：
     /// 拿不到就返回 false，调用方负责丢帧——绝不返回单位阵把「不知道」装成「一致」。
-    /// @param time 查询时刻；传 `rclcpp::Time(0)` 表示「取最新可用」。
+    /// @param time 输入量测时刻；静态外参可在任意有效量测时刻查询。
     /// @param timeout 等待上限：点云用 100 ms 容忍 TF 晚到；里程计 200 Hz，用 0（不阻塞）。
     bool lookup_base_from(const std::string& child_frame, const rclcpp::Time& time,
-                          std::chrono::milliseconds timeout, Eigen::Isometry3d* base_from_child);
+                          std::chrono::milliseconds timeout, Eigen::Isometry3d* base_from_child,
+                          std::string& route_error, std::uint64_t replay_epoch);
+    /// TF 查询失败时在状态锁内记录该路故障并中断在途/待配准帧（D80）。
+    void record_tf_failure(std::string& route_error, const std::string& error,
+                           std::int64_t query_stamp_ns, std::uint64_t replay_epoch);
+    /// 合并尚未恢复的两路故障，调用方须持有 mutex_。
+    std::string tf_failure_reason_locked() const;
     /// 雷达位姿是否还新鲜（`lidar_timeout_sec` 内收到过点云）。调用方须持有 `mutex_`。
     bool lidar_available_locked(std::int64_t now_ns) const;
-    /// 外部位姿是否还新鲜（`odom_timeout_sec` 内收到过一帧）。调用方须持有 `mutex_`。
-    bool external_available_locked(std::int64_t now_ns) const;
+    /// 外部位姿量测戳在节点时钟的当前有效窗口内（decision.md D69）。
+    bool external_stamp_is_fresh(std::int64_t stamp_ns, std::int64_t now_ns) const;
+    /// 外部位姿校正过期时结束当前预热或保持已建立的失锁。调用方须持有 `mutex_`。
+    void expire_external_pose_locked(std::int64_t now_ns);
 
     rclcpp::Publisher<diesel_localization_ros::msg::LocalizationState>::SharedPtr state_pub_;
     rclcpp::Publisher<diesel_localization_ros::msg::MapMeta>::SharedPtr map_meta_pub_;
@@ -164,7 +265,12 @@ class LocalizationNode : public rclcpp::Node {
     rclcpp::TimerBase::SharedPtr obstacle_timer_;
 
     tf2_ros::Buffer tf_buffer_;
-    tf2_ros::TransformListener tf_listener_;
+    rclcpp::CallbackGroup::SharedPtr input_tf_group_;
+    rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr input_tf_sub_;
+    rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr input_tf_static_sub_;
+    std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> input_tf_executor_;
+    std::atomic<bool> input_tf_stop_{false};
+    std::thread input_tf_thread_;
     std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
 
     diesel::localization_map::PriorMap map_;
@@ -172,12 +278,11 @@ class LocalizationNode : public rclcpp::Node {
     /// 地图不可用的原因（空 = 地图正常）。非空时健康状态被锁在 `LOST`，
     /// `map → odom` 一帧都不发：没有地图就没有配准，任何位姿都是无源的（decision.md D36）。
     std::string map_error_;
-    /// 最近一次 TF 查询失败的原因（空 = 最近一次查询成功）。
-    /// `on_cloud()`/`on_odometry()` 拿不到外参就丢帧，于是一个样本都进不了健康状态机；
-    /// 没有这条记录，`publish_state()` 就看不出「TF 缺失导致配准从未跑起来」，
-    /// 状态会永久冻在 `INITIALIZING`（审计 L3）。查询发生在不持 `mutex_` 的回调里，故单独配锁。
-    std::string tf_error_;
-    std::mutex tf_error_mutex_;
+    /// 两路失败只由同路有效输入清除；记录、配准提交及发布共享 mutex_（D80）。
+    std::string cloud_tf_error_;
+    std::int64_t cloud_tf_failure_stamp_ns_{0};
+    std::string odometry_tf_error_;
+    std::uint64_t tf_fault_epoch_{0};
     /// 目标侧近邻索引与法向缓存，随地图生命周期只建一次（decision.md D25）。
     /// 两者都持有 `map_.cloud` 的引用，必须在 `map_` 之后声明、在 relocad 时整体重建。
     std::shared_ptr<diesel::localization_map::PointCloudIndex> map_index_;
@@ -187,44 +292,107 @@ class LocalizationNode : public rclcpp::Node {
     diesel::localization_map::ResidualClusterer clusterer_;
     diesel::localization::HealthMonitor health_;
     /// 融合层滤波（decision.md D24）。默认关闭，关闭时位姿更新与改造前完全一致。
+    diesel::localization::PoseEkfConfig filter_config_;
     diesel::localization::PoseEkf pose_filter_;
     diesel::localization::HealthConfig health_config_;
     diesel::localization::PoseSourcePolicy policy_{diesel::localization::PoseSourcePolicy::kAuto};
     diesel::localization::PoseSource active_source_{diesel::localization::PoseSource::kUnknown};
 
+    /// C2：ROS 时钟回调只发原子通知，状态锁下观察并隔离回放代际，避免时钟锁反向等待。
+    std::int64_t synchronize_clock_locked();
+    void reset_replay_epoch_locked(std::int64_t now_ns, bool forward_jump);
+    bool replay_stamp_allowed_locked(std::int64_t stamp_ns, std::int64_t now_ns);
+    std::atomic<std::uint64_t> clock_jump_notifications_{0};
+    std::atomic<bool> clock_jump_forward_{false};
+    rclcpp::JumpHandler::SharedPtr clock_jump_handler_;
+    std::uint64_t observed_clock_notifications_{0};
+    bool using_sim_time_{false};
+    bool clock_source_active_{false};
+    bool clock_has_seen_positive_time_{false};
+    bool replay_epoch_waiting_clock_{false};
+    std::uint64_t replay_epoch_{0};
+    std::int64_t replay_epoch_start_ns_{0};
+    std::uint64_t replay_rejected_stamps_{0};
+    std::int64_t replay_previous_odom_measurement_ns_{0};
+    std::int64_t replay_previous_external_measurement_ns_{0};
+    bool replay_waiting_for_external_after_forward_jump_{false};
+
     std::mutex mutex_;
-    diesel::localization_map::PointCloud latest_cloud_;
+    std::shared_ptr<const diesel::localization_map::PointCloud> latest_cloud_;
     std::int64_t latest_cloud_stamp_ns_{0};
+    CloudProfile latest_cloud_profile_;
     /// 最近一帧点云的节点接收时刻（ns）。用于判定激光断流，避免依赖消息时间戳。
     std::int64_t last_cloud_rx_ns_{0};
-    bool has_cloud_{false};
-    /// 最近一次被配准消费的点云时间戳（ns）。TF `map → odom` 用它打戳（audit L6）：
-    /// 位姿是配准在那一刻算出来的，标成 `now()` 等于把最多 200 ms 前的解当成当前解。
-    std::int64_t last_align_stamp_ns_{0};
+    std::int64_t last_cloud_arrival_steady_ns_{0};
+    std::int64_t last_cloud_processed_steady_ns_{0};
+    std::int64_t last_state_published_ros_ns_{0};
+    std::int64_t last_state_published_steady_ns_{0};
+    std::int64_t last_tf_published_ros_ns_{0};
+    std::int64_t last_tf_published_steady_ns_{0};
+    std::int64_t last_tf_measurement_ns_{0};
+    struct PendingCloud {
+        std::shared_ptr<const diesel::localization_map::PointCloud> points;
+        std::int64_t stamp_ns;
+        std::chrono::steady_clock::time_point received_at;
+        CloudProfile profile;
+    };
+    struct MatchedCloud {
+        PendingCloud cloud;
+        Eigen::Isometry3d odom_to_base;
+    };
+    void queue_cloud_locked(PendingCloud pending);
+    std::deque<PendingCloud> pending_clouds_;
+    std::optional<MatchedCloud> matched_cloud_;
+    /// 当前可发布的 map → odom 校正量测戳；无同戳里程计时为 0（D75）。
+    std::int64_t correction_tf_stamp_ns_{0};
+    /// 每次外部位姿接管递增，用于丢弃接管前已启动的配准。
+    std::uint64_t external_correction_epoch_{0};
+    std::map<std::int64_t, Eigen::Isometry3d> odom_history_;
+    double odometry_history_window_sec() const;
+    bool odometry_stamp_usable_locked(std::int64_t stamp_ns) const;
+    void record_odometry_processing_locked(std::int64_t stamp_ns, std::int64_t arrival_ns,
+                                           std::int64_t now_ns);
+    bool cloud_stamp_usable_locked(std::int64_t stamp_ns) const;
+    std::int64_t last_consumed_cloud_stamp_ns_{0};
+    std::int64_t expired_unpaired_cloud_stamp_ns_{0};
     Eigen::Isometry3d odom_to_base_{Eigen::Isometry3d::Identity()};
     std::int64_t last_odom_ns_{0};
     bool has_odom_{false};
     Eigen::Isometry3d map_to_base_{Eigen::Isometry3d::Identity()};
     Eigen::Isometry3d map_to_odom_{Eigen::Isometry3d::Identity()};
     std::int64_t last_valid_ns_{0};
-    /// 最近一次被接受的外部位姿时间戳（decision.md D38）：位姿源仲裁要用它判新鲜度，
-    /// 父提交没有任何「外部位姿还在不在」的状态，于是接管之后永远翻不回来。
+    /// 最近接纳的外部量测戳，用于新鲜度和严格递增检查（decision.md D69）。
     std::int64_t last_external_ns_{0};
+    /// 当前校正来自外部位姿，且其过期尚未计入健康状态。
+    bool has_current_external_correction_{false};
     diesel::localization::HealthStatus health_status_;
-    /// 最近一次配准的样本与逐方向可观性（decision.md D43）。状态消息要把「这个位姿有多准」
-    /// 和位姿一起发出去，而这两样东西原本只是 `on_align_timer()` 的局部变量，配准结束即丢弃。
-    diesel::localization::RegistrationSample last_sample_;
-    std::array<bool, diesel::localization_map::kDofCount> observable_{true, true, true,
-                                                                      true, true, true};
+    std::string initialization_first_failure_;
+    std::string initialization_current_reason_;
+    std::string initialization_measurement_wait_;
+    /// 接纳校正元数据只在传感器校正更新时提交，拒绝帧保留该快照（D73）。
+    CorrectionMetadata accepted_correction_;
+    /// 最近的配准是否真正提交校正。拒绝时仍按 D72 发布未知协方差。
+    bool last_registration_accepted_{false};
     /// `filter_unobservable_noise_scale` 的原值。不可观方向的方差倍数与融合层共用同一个旋钮。
     double unobservable_noise_scale_{1.0};
-    std::atomic<bool> relocalize_pending_{false};
-    Eigen::Isometry3d pending_map_to_base_{Eigen::Isometry3d::Identity()};
+    struct PendingRelocalization {
+        Eigen::Isometry3d map_to_base_at_request;
+        bool anchored{false};
+    };
+    /// 均由 mutex_ 保护；请求戳是节点时钟，与量测戳须具有共同时间基准。
+    std::optional<PendingRelocalization> pending_relocalization_;
+    std::int64_t last_relocalize_request_ns_{0};
+    std::uint64_t relocalization_epoch_{0};
 
     /// Diagnostics 的计数成员。`odom_received_` 用原子量：它要在持有 `mutex_` 之前累加，
     /// 否则「进入次数」就等价于「处理次数」，区分不出排队与丢弃。其余计数都在 `mutex_` 内更新。
     std::atomic<std::uint64_t> odom_received_{0};
+    std::atomic<std::int64_t> last_odom_arrival_steady_ns_{0};
+    std::atomic<std::int64_t> odom_pending_steady_ns_{0};
     std::uint64_t odom_processed_{0};
+    std::int64_t last_odom_processed_steady_ns_{0};
+    std::int64_t last_odom_processed_ros_ns_{0};
+    double last_odom_processing_delay_sec_{0.0};
     double max_odom_lag_sec_{0.0};
     std::uint64_t align_runs_{0};
     double max_align_ms_{0.0};
