@@ -68,7 +68,9 @@ def _launch_nodes(context):
             parameters=[_node_parameters(config, path, name), overrides],
             # D95：仅定位进程在异常退出后重启。
             **(
-                {"respawn": True, "respawn_delay": 2.0} if executable == "localization_node" else {}
+                {"respawn": True, "respawn_delay": 2.0}
+                if executable == "localization_node"
+                else {}
             ),
         )
         for executable, name in nodes
