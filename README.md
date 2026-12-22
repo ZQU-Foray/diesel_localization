@@ -68,6 +68,10 @@ MID360 点云 ──► point_lio（仅里程计）──► T_odom_lidar
 - **配准**：`diesel_localization_map` 以先验 PCD 地图为目标做 GICP（默认 PCL GICP，5 Hz），
   输出 `T_map_lidar`、fitness、内点率与残差点。后端在**编译期**选择：
   `-DDIESEL_WITH_PCL=OFF` 时退回内置点到点 ICP（精度较低，仅用于无 PCL 环境与降级排查）。
+  PCL GICP 在计算协方差前必须检查源点云和目标点云是否各有足够的有限点（Issue #18）。
+  任一侧点数低于协方差近邻数、点云含非有限值或近邻数非法，必须拒绝本次配准并返回初值、
+  零迭代、零内点率及明确的诊断；后续有效点云仍可配准。近邻数可由后端选项配置，
+  本项目要求至少三个点才可能定义局部平面。
 - **融合**：`diesel_localization_ros` 由 `T_map_lidar` 与 `T_odom_lidar` 合成
   `map → odom`，以 20 Hz 发布；`LocalizationState` 以 50 Hz 发布。
 - **位姿滤波**：融合层对 `map → odom` 做 EKF（`decision.md` D24）。配准是 5 Hz 的离散量测，

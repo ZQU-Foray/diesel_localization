@@ -28,6 +28,10 @@ struct AlignOptions {
     /// 迭代预算烧在噪声上、最后报「未收敛」（审计 L11）。1e-3 rad（0.057°）与 5 Hz
     /// 配准、厘米级残差的精度要求相称。PCL 的 GICP 后端用自己的收敛判据，不读本字段。
     double transformation_epsilon_rad{1e-3};
+    /// GICP 协方差估计的近邻点数；默认沿用 PCL，内置 ICP 不读取此字段。
+    /// 本项目至少要求三个非共线点才可能定义局部平面。
+    static constexpr int kMinGicpCorrespondences = 3;
+    int gicp_k_correspondences{20};
 };
 
 struct AlignResult {

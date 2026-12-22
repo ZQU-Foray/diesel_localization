@@ -417,6 +417,11 @@
     附带产出：`scripts/ci/test_guards.py` 自跑期间被强杀会把探针停在注入态（本仓 2026-12-06
     实测截断过一个 1124 行的测试文件），故自检改为注入前落锚点、启动时归还，见 `decision.md` D65。
 
+- [ ] **Issue #18 GICP 稀疏点云故障**：
+  - [x] 后端输入防线与近邻数选项（D93），回归用例已补充，待独立运行验证。
+  - [ ] 节点参数、跳帧健康状态及重定位/TF 行为。
+  - [ ] 本仓 launch 进程重启及重启取证。
+
 - [ ] **P2 可选**：ONNX Runtime CPU 全局重定位（默认 OFF）
   （`diesel_localization_relocalization` 目前是**骨架**：`PlaceLocalizer::estimate()`
   恒返回「ONNX 推理管线尚未实现」，节点对 `MODE_PLACE` 写死拒绝，也没有任何节点引用该库；

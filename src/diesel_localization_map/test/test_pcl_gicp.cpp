@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <limits>
 
 namespace {
 
@@ -166,6 +167,95 @@ TEST(PclGicpAlignerTest, RejectsEmptyInput) {
     EXPECT_EQ(result.iterations, 0);
     EXPECT_FALSE(result.error.empty());
     EXPECT_DOUBLE_EQ(result.inlier_ratio, 0.0);
+}
+
+TEST(PclGicpAlignerTest, RejectsSparseSourceAndTargetBeforeAlign) {
+    const PointCloud sufficient = make_random_cloud(20, 1.0);
+    const PointCloud sparse = make_random_cloud(19, 1.0);
+    Eigen::Isometry3d guess = Eigen::Isometry3d::Identity();
+    guess.translation() = Eigen::Vector3d(0.01, 0.02, 0.03);
+    PclGicpAligner aligner(make_options());
+
+    for (const auto& result : {aligner.align(sparse, sufficient, guess),
+                               aligner.align(sufficient, sparse, guess)}) {
+        EXPECT_FALSE(result.converged);
+        EXPECT_EQ(result.iterations, 0);
+        EXPECT_DOUBLE_EQ(result.inlier_ratio, 0.0);
+        EXPECT_DOUBLE_EQ(result.fitness, 0.0);
+        EXPECT_TRUE(result.transform.matrix().isApprox(guess.matrix(), 0.0));
+        EXPECT_NE(result.error.find("insufficient points"), std::string::npos);
+        EXPECT_NE(result.error.find("19"), std::string::npos);
+        EXPECT_NE(result.error.find("k=20"), std::string::npos);
+    }
+
+    // 正好 k 个有限点仍应进入 PCL；坏帧后复用同一个后端。
+    const auto boundary = aligner.align(sufficient, sufficient, Eigen::Isometry3d::Identity());
+    EXPECT_GT(boundary.iterations, 0);
+    EXPECT_GT(boundary.inlier_ratio, 0.9) << boundary.error;
+}
+
+TEST(PclGicpAlignerTest, KChangesTakeEffectAndRebuildTargetCovariances) {
+    const PointCloud target = make_random_cloud(40, 1.0);
+    Eigen::Isometry3d guess = Eigen::Isometry3d::Identity();
+    guess.translation() = Eigen::Vector3d(0.02, -0.03, 0.01);
+    const PointCloud source = make_random_cloud(19, 1.0);
+    AlignOptions options = make_options();
+    PclGicpAligner aligner(options);
+    ASSERT_GT(aligner.align(target, target, guess).iterations, 0);
+    EXPECT_EQ(aligner.align(source, target, guess).iterations, 0);
+
+    options.gicp_k_correspondences = 10;
+    aligner.set_options(options);
+    const auto changed = aligner.align(source, target, guess);
+    PclGicpAligner fresh(options);
+    const auto expected = fresh.align(source, target, guess);
+    ASSERT_GT(changed.iterations, 0);
+    ASSERT_GT(expected.iterations, 0);
+    EXPECT_TRUE(changed.transform.matrix().isApprox(expected.transform.matrix(), 1e-6));
+    EXPECT_DOUBLE_EQ(changed.inlier_ratio, expected.inlier_ratio);
+
+    options.gicp_k_correspondences = 41;
+    aligner.set_options(options);
+    EXPECT_EQ(aligner.align(target, target, guess).iterations, 0);
+    options.gicp_k_correspondences = 10;
+    aligner.set_options(options);
+    EXPECT_GT(aligner.align(source, target, guess).iterations, 0);
+}
+
+TEST(PclGicpAlignerTest, RejectsInvalidK) {
+    const PointCloud cloud = make_random_cloud(30, 1.0);
+    for (const int k : {-1, 0, 1, 2}) {
+        AlignOptions options = make_options();
+        options.gicp_k_correspondences = k;
+        PclGicpAligner aligner(options);
+        const auto result = aligner.align(cloud, cloud, Eigen::Isometry3d::Identity());
+        EXPECT_FALSE(result.converged);
+        EXPECT_EQ(result.iterations, 0);
+        EXPECT_DOUBLE_EQ(result.inlier_ratio, 0.0);
+        EXPECT_NE(result.error.find("invalid correspondence randomness"), std::string::npos);
+    }
+}
+
+TEST(PclGicpAlignerTest, RejectsNonFiniteSourceAndCachedTarget) {
+    PointCloud target = make_random_cloud(40, 1.0);
+    PointCloud source = target;
+    PclGicpAligner aligner(make_options());
+    const auto guess = Eigen::Isometry3d::Identity();
+    ASSERT_GT(aligner.align(source, target, guess).iterations, 0);
+
+    source.points[1].y() = std::numeric_limits<float>::infinity();
+    const auto invalid_source = aligner.align(source, target, guess);
+    EXPECT_EQ(invalid_source.iterations, 0);
+    EXPECT_NE(invalid_source.error.find("non-finite"), std::string::npos);
+    source = target;
+
+    // 下标 1 不在 target_fingerprint 的等距采样位置，不能仅靠缓存指纹检查有限性。
+    target.points[1].x() = std::numeric_limits<float>::quiet_NaN();
+    const auto invalid_target = aligner.align(source, target, guess);
+    EXPECT_EQ(invalid_target.iterations, 0);
+    EXPECT_NE(invalid_target.error.find("non-finite"), std::string::npos);
+    target = source;
+    EXPECT_GT(aligner.align(source, target, guess).iterations, 0);
 }
 
 TEST(PclGicpAlignerTest, FailsOnDisjointClouds) {
