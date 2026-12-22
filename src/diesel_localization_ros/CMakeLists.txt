@@ -126,6 +126,14 @@ if(BUILD_TESTING)
         TIMEOUT 120
     )
     target_link_libraries(test_localization_node_map_errors ${PROJECT_NAME}_lib)
+
+    ament_add_gtest(
+        test_localization_tf_graph test/test_localization_tf_graph.cpp
+        SKIP_LINKING_MAIN_LIBRARIES
+        TIMEOUT 60
+    )
+    target_link_libraries(test_localization_tf_graph ${PROJECT_NAME}_lib)
+    ament_target_dependencies(test_localization_tf_graph rosgraph_msgs)
 endif()
 
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
