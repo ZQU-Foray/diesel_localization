@@ -492,6 +492,19 @@ TEST(LocalizationNodeTest, OdometryParentTfTakesPrecedenceOverConfiguredAlias) {
         harness.wait_until([&] { return std::abs(harness.last_state().x - 1.4) < 1e-6; }, 500ms));
 }
 
+TEST(LocalizationNodeTest, OdometryUnknownParentWithoutAliasIsDropped) {
+    TempMapDir map;
+    NodeHarness harness(map_overrides(map), 5ms);
+    SteadyRosClock clock(harness);
+    harness.drive(300ms, 20ms, [&](std::int64_t) {
+        harness.publish_odom_at(8.0, 0.0, harness.spy().now(), "base_footprint", true,
+                                "unrelated_world");
+    });
+    const auto diagnostics = harness.diagnostics();
+    EXPECT_GT(diagnostics.odom_received, 0U);
+    EXPECT_EQ(diagnostics.odom_processed, 0U);
+}
+
 /// L8：README 把 `/aft_mapped_to_init` 声明为 sensor_data，节点就必须收得下 best_effort 的上游。
 ///
 /// 父提交对里程计用 `rclcpp::QoS(50)`（reliable）：上游按 README 用 best_effort 发布时
