@@ -1020,9 +1020,9 @@ void LocalizationNode::update_lidar_health_locked(
             static_cast<double>(now_ns - last_odom_processed_ros_ns_) / 1e9 -
             static_cast<double>(steady_ns - last_odom_processed_steady_ns_) / 1e9;
     }
-    health_status_ =
-        health_.update(sample, now_ns, last_odom_ns_, recent_odom_backlog_locked(steady_ns), timing,
-                       invalid_reason, assessed_quality);
+    health_status_ = health_.update_with_quality(sample, now_ns, last_odom_ns_,
+                                                 recent_odom_backlog_locked(steady_ns), timing,
+                                                 invalid_reason, assessed_quality);
 }
 
 void LocalizationNode::record_initialization_failure_locked(const std::string& reason) {

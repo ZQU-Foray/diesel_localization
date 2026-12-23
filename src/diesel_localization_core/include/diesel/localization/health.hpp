@@ -92,11 +92,15 @@ class HealthMonitor {
     /// `last_odom_ns == 0` 表示尚无有效里程计量测。消息戳只用于量测新鲜度判定。
     /// `odom_backlog_sec` 是近期独立观察到的处理延迟，不能传入消息年龄或历史峰值。
     /// 缺少回调到达证据时只报告量测过期，不推断未收到样本（D76）。
-    /// `assessed_quality` 可选，供诊断读取此次更新实际使用的质量判据。未判定时为空。
     HealthStatus update(const RegistrationSample& sample, Timestamp now_ns, Timestamp last_odom_ns,
                         double odom_backlog_sec = 0.0, const OdometryTiming& timing = {},
-                        const char* invalid_reason = "registration rejected",
-                        std::optional<RegistrationQuality>* assessed_quality = nullptr);
+                        const char* invalid_reason = "registration rejected");
+
+    /// 同 update，`assessed_quality` 可选，记录此次更新实际使用的质量判据。未判定时为空。
+    HealthStatus update_with_quality(const RegistrationSample& sample, Timestamp now_ns,
+                                     Timestamp last_odom_ns, double odom_backlog_sec,
+                                     const OdometryTiming& timing, const char* invalid_reason,
+                                     std::optional<RegistrationQuality>* assessed_quality);
 
     /// 用与 update 相同的量测年龄判据检查里程计，包括超容差的未来戳。
     bool odometry_stale(Timestamp now_ns, Timestamp last_odom_ns) const;

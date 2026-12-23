@@ -229,6 +229,14 @@ bool HealthMonitor::registration_timed_out(Timestamp now_ns) const {
 
 HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp now_ns,
                                    Timestamp last_odom_ns, double odom_backlog_sec,
+                                   const OdometryTiming& timing, const char* invalid_reason) {
+    return update_with_quality(sample, now_ns, last_odom_ns, odom_backlog_sec, timing,
+                               invalid_reason, nullptr);
+}
+
+HealthStatus
+HealthMonitor::update_with_quality(const RegistrationSample& sample, Timestamp now_ns,
+                                   Timestamp last_odom_ns, double odom_backlog_sec,
                                    const OdometryTiming& timing, const char* invalid_reason,
                                    std::optional<RegistrationQuality>* assessed_quality) {
     if (assessed_quality) {
