@@ -18,6 +18,7 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -34,6 +35,30 @@ double elapsed_ms(const std::chrono::steady_clock::time_point& begin) {
 
 } // namespace
 namespace {
+
+std::string startup_quality_failure(const diesel::localization::RegistrationSample& sample,
+                                    const diesel::localization::RegistrationQuality& quality,
+                                    const diesel::localization::HealthConfig& config) {
+    std::ostringstream detail;
+    detail << "registration within acceptance bounds, warmup qualification failed";
+    if (!quality.observable_ok) {
+        detail << ", unobservable dofs " << sample.unobservable_count << " > "
+               << config.max_unobservable_dofs;
+    }
+    if (!quality.points_ok) {
+        detail << ", source points " << sample.source_points
+               << " (required >= " << config.min_source_points << ")";
+    }
+    if (!quality.residual_ok) {
+        detail << ", residual " << sample.mean_residual_m
+               << " m (required <= " << config.ok_mean_residual_m << " m)";
+    }
+    if (!quality.inlier_ok) {
+        detail << ", inlier ratio " << sample.inlier_ratio
+               << " (required >= " << config.ok_inlier_ratio << ")";
+    }
+    return detail.str();
+}
 
 constexpr double kDefaultStateRateHz = 50.0;
 constexpr double kDefaultTfRateHz = 20.0;
@@ -501,6 +526,7 @@ void LocalizationNode::reset_replay_epoch_locked(std::int64_t now_ns, bool forwa
     health_status_.reason = "replay clock epoch changed";
     initialization_first_failure_.clear();
     initialization_measurement_wait_.clear();
+    initialization_registration_detail_.clear();
     initialization_current_reason_ = health_status_.reason;
     active_source_ = diesel::localization::PoseSource::kUnknown;
     RCLCPP_WARN(get_logger(),
@@ -981,7 +1007,8 @@ double LocalizationNode::recent_odom_backlog_locked(std::int64_t steady_ns) cons
 
 void LocalizationNode::update_lidar_health_locked(
     const diesel::localization::RegistrationSample& sample, std::int64_t now_ns,
-    const char* invalid_reason) {
+    const char* invalid_reason,
+    std::optional<diesel::localization::RegistrationQuality>* assessed_quality) {
     const auto steady_ns = steady_now_ns();
     const auto arrival = last_odom_arrival_steady_ns_.load();
     diesel::localization::OdometryTiming timing;
@@ -993,8 +1020,9 @@ void LocalizationNode::update_lidar_health_locked(
             static_cast<double>(now_ns - last_odom_processed_ros_ns_) / 1e9 -
             static_cast<double>(steady_ns - last_odom_processed_steady_ns_) / 1e9;
     }
-    health_status_ = health_.update(sample, now_ns, last_odom_ns_,
-                                    recent_odom_backlog_locked(steady_ns), timing, invalid_reason);
+    health_status_ =
+        health_.update(sample, now_ns, last_odom_ns_, recent_odom_backlog_locked(steady_ns), timing,
+                       invalid_reason, assessed_quality);
 }
 
 void LocalizationNode::record_initialization_failure_locked(const std::string& reason) {
@@ -1106,6 +1134,9 @@ void LocalizationNode::on_external_pose(
     match_external_correction_locked(now_ns);
     // 外部位姿的 state 不依赖里程计，所以 odom 新鲜度按「刚刚收到」传入；
     // 此处每个已接纳的量测只喂一次健康状态，定时器独立检查过期。
+    if (!health_.ever_ok()) {
+        initialization_registration_detail_ = "observability unassessed (external pose)";
+    }
     health_status_ = health_.update(sample, now_ns, now_ns, 0.0);
 }
 
@@ -1331,12 +1362,15 @@ void LocalizationNode::on_align_timer() {
     const double align_ms =
         std::chrono::duration<double, std::milli>(profile_align_end - profile_align_begin).count();
     // D72：接纳使用降级质量边界；OK 边界、点数和可观性仍由健康监视器判定。
-    const bool admissible = result.converged && diesel::localization::is_finite(result.transform) &&
-                            std::isfinite(result.fitness) &&
-                            std::isfinite(result.mean_residual_m) &&
-                            std::isfinite(result.inlier_ratio) && result.mean_residual_m >= 0.0 &&
+    const bool usable_solution = result.converged &&
+                                 diesel::localization::is_finite(result.transform) &&
+                                 std::isfinite(result.fitness);
+    const bool usable_residual =
+        std::isfinite(result.mean_residual_m) && result.mean_residual_m >= 0.0;
+    const bool usable_ratio = std::isfinite(result.inlier_ratio) && result.inlier_ratio > 0.0 &&
+                              result.inlier_ratio <= 1.0;
+    const bool admissible = usable_solution && usable_residual && usable_ratio &&
                             result.mean_residual_m <= health_config_.degraded_mean_residual_m &&
-                            result.inlier_ratio > 0.0 && result.inlier_ratio <= 1.0 &&
                             result.inlier_ratio >= health_config_.degraded_inlier_ratio;
     if (!admissible) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
@@ -1409,7 +1443,59 @@ void LocalizationNode::on_align_timer() {
     sample.condition_number = observability_enabled ? observability.condition_number : 0.0;
     sample.unobservable_count = observability_enabled ? observability.unobservable_count : 0;
     // 配准已结束并重新持锁：健康判活用现在的最新有效里程计，校正仍用开算时的同云戳快照。
-    update_lidar_health_locked(sample, now_ns);
+    const bool initializing = !health_.ever_ok();
+    const auto previous_health_state = health_status_.state;
+    std::optional<diesel::localization::RegistrationQuality> quality;
+    update_lidar_health_locked(sample, now_ns, "registration rejected",
+                               initializing ? &quality : nullptr);
+    if (initializing) {
+        initialization_registration_detail_.clear();
+        const bool below_warmup_bounds = quality && !quality->good();
+        if (!admissible) {
+            std::ostringstream detail;
+            detail << "registration rejected";
+            if (!usable_solution) {
+                detail << ", no converged finite solution with finite fitness";
+            } else {
+                if (!usable_residual) {
+                    detail << ", invalid residual";
+                } else if (result.mean_residual_m > health_config_.degraded_mean_residual_m) {
+                    detail << ", residual " << result.mean_residual_m
+                           << " m (acceptance <= " << health_config_.degraded_mean_residual_m
+                           << " m)";
+                }
+                if (!usable_ratio) {
+                    detail << ", invalid inlier ratio";
+                } else if (result.inlier_ratio < health_config_.degraded_inlier_ratio) {
+                    detail << ", inlier ratio " << result.inlier_ratio
+                           << " (acceptance >= " << health_config_.degraded_inlier_ratio << ")";
+                }
+            }
+            initialization_registration_detail_ = detail.str();
+        } else if (below_warmup_bounds) {
+            initialization_registration_detail_ =
+                startup_quality_failure(sample, *quality, health_config_);
+        }
+        if (admissible && !observability_enabled) {
+            if (!initialization_registration_detail_.empty()) {
+                initialization_registration_detail_ += ", ";
+            }
+            initialization_registration_detail_ +=
+                relocalizing ? "observability unassessed (manual seed)"
+                             : "observability unassessed (analysis unavailable or disabled)";
+        }
+        if (below_warmup_bounds &&
+            previous_health_state == diesel::localization::HealthState::kInitializing &&
+            health_status_.state == diesel::localization::HealthState::kLost) {
+            RCLCPP_WARN(get_logger(), "%s, 预热 %d/%d: %s", health_status_.reason.c_str(),
+                        health_.consecutive_good_frames(), health_config_.warmup_frames,
+                        initialization_registration_detail_.c_str());
+        } else if (!admissible || below_warmup_bounds) {
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "预热 %d/%d: %s",
+                                 health_.consecutive_good_frames(), health_config_.warmup_frames,
+                                 initialization_registration_detail_.c_str());
+        }
+    }
     if (!health_.ever_ok()) {
         if (health_status_.state == diesel::localization::HealthState::kLost) {
             record_initialization_failure_locked(health_status_.reason);
@@ -1685,6 +1771,7 @@ LocalizationNode::Diagnostics LocalizationNode::diagnostics() {
     snapshot.accepted_correction = accepted_correction_;
     snapshot.last_registration_accepted = last_registration_accepted_;
     snapshot.initialization_first_failure = initialization_first_failure_;
+    snapshot.initialization_registration_detail = initialization_registration_detail_;
     snapshot.initialization_current_reason = initialization_current_reason_;
     snapshot.initialization_good_frames =
         std::min(health_.consecutive_good_frames(), std::max(0, health_config_.warmup_frames));
@@ -1800,6 +1887,7 @@ void LocalizationNode::on_relocalize(
         initialization_first_failure_.clear();
         initialization_current_reason_ = health_status_.reason;
         initialization_measurement_wait_.clear();
+        initialization_registration_detail_.clear();
         last_valid_ns_ = 0;
         last_external_ns_ = 0;
         has_current_external_correction_ = false;

@@ -1441,6 +1441,8 @@ TEST(LocalizationNodeTest, ExternalPoseWarmupIgnoresRepeatedAndInvalidStamps) {
     EXPECT_FALSE(warmup.pose_valid);
     EXPECT_EQ(warmup.state, LocalizationState::STATE_INITIALIZING);
     EXPECT_DOUBLE_EQ(warmup.x, 1.0);
+    EXPECT_EQ(harness.diagnostics().initialization_registration_detail,
+              "observability unassessed (external pose)");
 
     harness.publish_external_pose(6.0, 0.0);
     clock.trace("external_input");
@@ -1869,6 +1871,8 @@ TEST(LocalizationNodeTest, EstablishedLostRequiresServiceAndFreshWarmupBeforeTfR
     ASSERT_NO_FATAL_FAILURE(recovery.ready());
     for (int i = 0; i < 3; ++i) {
         ASSERT_NO_FATAL_FAILURE(recovery.frame(i * 100, 1.0, 3.0));
+        EXPECT_EQ(recovery.harness().diagnostics().initialization_registration_detail,
+                  "observability unassessed (analysis unavailable or disabled)");
     }
     ASSERT_NO_FATAL_FAILURE(recovery.check_trusted(200, 2.0, 3.0));
     const auto old_stamp = recovery.harness().diagnostics().accepted_correction.sample.stamp_ns;
@@ -3409,6 +3413,140 @@ TEST(LocalizationNodeTest, D3GroundRankBoundaryAndPhysicalAxisCovariance) {
 
 TEST(LocalizationNodeTest, D3EkfDoesNotSuppressObservableHeightOrFreezeOdometry) {
     d3_ground_scenario(true);
+}
+
+TEST(LocalizationNodeTest, StartupQualityDiagnosticsReportAdmissionAndWarmupSeparately) {
+    TempMapDir map(d2_pcd(d3_ground(25, 25)));
+    auto overrides = map_overrides(map);
+    // Reuse the D3 rank-boundary fixture. Count the actual alignment source
+    // points to distinguish a sparse strip from a full ground patch.
+    overrides.emplace_back("observability_ratio_threshold", 0.05);
+    overrides.emplace_back("max_unobservable_dofs", 3);
+    overrides.emplace_back("min_source_points", 100);
+    overrides.emplace_back("warmup_frames", 3);
+    overrides.emplace_back("lost_timeout_sec", 0.5);
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* registration = aligner.get();
+    NodeHarness harness(overrides, 0ms, 4, false, std::move(aligner));
+    D2CloudSender sender(harness, true);
+    ASSERT_NO_FATAL_FAILURE(sender.ready());
+
+    AlignResult result;
+    result.converged = true;
+    result.fitness = 1.0;
+    result.inlier_ratio = 0.8;
+    result.mean_residual_m = 0.05;
+    auto frame = [&](const std::vector<Eigen::Vector3f>& points, bool accepted) {
+        const auto before = harness.diagnostics().align_runs;
+        registration->set_result(result);
+        ASSERT_NO_FATAL_FAILURE(sender.send(points));
+        ASSERT_TRUE(harness.wait_until(
+            [&] { return harness.diagnostics().align_runs == before + 1; }, 700ms));
+        EXPECT_EQ(harness.diagnostics().last_registration_accepted, accepted);
+        const auto states = harness.state_count();
+        ASSERT_TRUE(harness.wait_until([&] { return harness.state_count() >= states + 3; }, 400ms));
+    };
+    const auto ground = d3_ground(12, 12);
+    const auto strip = d3_ground(12, 1);
+    ASSERT_NO_FATAL_FAILURE(frame(ground, true));
+    auto diag = harness.diagnostics();
+    EXPECT_EQ(diag.accepted_correction.sample.unobservable_count, 3);
+    EXPECT_EQ(diag.initialization_good_frames, 1);
+    EXPECT_EQ(diag.initialization_required_frames, 3);
+    EXPECT_TRUE(diag.initialization_registration_detail.empty());
+    EXPECT_EQ(harness.last_state().reason, "warming up: 1/3");
+
+    result.mean_residual_m = 0.2;
+    result.inlier_ratio = 0.4;
+    ASSERT_NO_FATAL_FAILURE(frame(strip, true));
+    diag = harness.diagnostics();
+    EXPECT_EQ(diag.accepted_correction.sample.unobservable_count, 4);
+    EXPECT_EQ(diag.initialization_good_frames, 0);
+    const auto& quality = diag.initialization_registration_detail;
+    EXPECT_NE(quality.find("within acceptance bounds, warmup qualification failed"),
+              std::string::npos);
+    EXPECT_NE(quality.find("unobservable dofs 4 > 3"), std::string::npos);
+    EXPECT_NE(quality.find("source points " +
+                           std::to_string(diag.accepted_correction.sample.source_points) +
+                           " (required >= 100)"),
+              std::string::npos);
+    EXPECT_NE(quality.find("residual 0.2 m (required <= 0.15 m)"), std::string::npos);
+    EXPECT_NE(quality.find("inlier ratio 0.4 (required >= 0.55)"), std::string::npos);
+    EXPECT_EQ(harness.last_state().reason, "waiting for qualifying registration");
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    EXPECT_EQ(diag.tf_published, 0U);
+
+    result.mean_residual_m = 0.35;
+    result.inlier_ratio = std::numeric_limits<double>::quiet_NaN();
+    const auto correction_stamp = diag.accepted_correction.sample.stamp_ns;
+    ASSERT_NO_FATAL_FAILURE(frame(strip, false));
+    diag = harness.diagnostics();
+    const auto& rejected = diag.initialization_registration_detail;
+    EXPECT_EQ(rejected, "registration rejected, residual 0.35 m (acceptance <= 0.3 m), "
+                        "invalid inlier ratio");
+    EXPECT_EQ(diag.accepted_correction.sample.stamp_ns, correction_stamp);
+    EXPECT_EQ(harness.last_state().reason, "waiting for valid registration");
+    EXPECT_FALSE(harness.last_state().pose_valid);
+
+    // Advance past the bad-quality timer with geometrically deficient frames.
+    // The frame that enters LOST is not committed, but its measurements are diagnosed.
+    result.mean_residual_m = 0.05;
+    result.inlier_ratio = 0.8;
+    for (int i = 0; i < 8; ++i) {
+        ASSERT_NO_FATAL_FAILURE(frame(strip, true));
+    }
+    ASSERT_NO_FATAL_FAILURE(frame(strip, false));
+    diag = harness.diagnostics();
+    EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_LOST);
+    EXPECT_EQ(harness.last_state().reason, "initialization timeout");
+    EXPECT_NE(diag.initialization_registration_detail.find("unobservable dofs 4 > 3"),
+              std::string::npos);
+    EXPECT_EQ(diag.initialization_good_frames, 0);
+    EXPECT_EQ(diag.initialization_required_frames, 3);
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    EXPECT_EQ(diag.tf_published, 0U);
+
+    for (int i = 1; i <= 3; ++i) {
+        ASSERT_NO_FATAL_FAILURE(frame(ground, i == 3));
+        EXPECT_EQ(harness.diagnostics().initialization_good_frames, i);
+        EXPECT_TRUE(harness.diagnostics().initialization_registration_detail.empty());
+        if (i < 3) {
+            EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_LOST);
+            EXPECT_EQ(harness.last_state().reason, "initialization timeout");
+            EXPECT_FALSE(harness.last_state().pose_valid);
+            EXPECT_EQ(harness.diagnostics().tf_published, 0U);
+        }
+    }
+    EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_OK);
+    EXPECT_TRUE(harness.last_state().pose_valid);
+    ASSERT_TRUE(harness.wait_until([&] { return harness.diagnostics().tf_published > 0; }, 500ms));
+
+    // An explicit relocalization deliberately bypasses rank on its first
+    // accepted frame. Ground normally measures three weak DOFs in this fixture.
+    using Relocalize = diesel_localization_ros::srv::Relocalize;
+    auto client = harness.spy().create_client<Relocalize>("/localization/relocalize");
+    ASSERT_TRUE(harness.wait_until([&] { return client->service_is_ready(); }, 700ms));
+    auto request = std::make_shared<Relocalize::Request>();
+    request->mode = Relocalize::Request::MODE_GEOMETRIC;
+    request->initial_pose.pose.orientation.w = 1.0;
+    auto response = client->async_send_request(request);
+    ASSERT_EQ(response.wait_for(700ms), std::future_status::ready);
+    ASSERT_TRUE(response.get()->accepted);
+    EXPECT_TRUE(harness.diagnostics().initialization_registration_detail.empty());
+    const auto tf_before_seed = harness.diagnostics().tf_published;
+    ASSERT_NO_FATAL_FAILURE(frame(ground, true));
+    diag = harness.diagnostics();
+    EXPECT_EQ(diag.initialization_registration_detail, "observability unassessed (manual seed)");
+    EXPECT_EQ(diag.initialization_good_frames, 1);
+    EXPECT_EQ(harness.last_state().reason, "warming up: 1/3");
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    EXPECT_EQ(diag.tf_published, tf_before_seed);
+    ASSERT_NO_FATAL_FAILURE(frame(ground, true));
+    diag = harness.diagnostics();
+    EXPECT_EQ(diag.accepted_correction.sample.unobservable_count, 3);
+    EXPECT_TRUE(diag.initialization_registration_detail.empty());
+    EXPECT_EQ(diag.initialization_good_frames, 2);
+    EXPECT_FALSE(harness.last_state().pose_valid);
 }
 
 // Use the real ROS TimeSource subscription; the observer's wall/steady clocks
