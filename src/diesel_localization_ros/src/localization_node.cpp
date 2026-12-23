@@ -896,8 +896,14 @@ void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr
         !lookup_input_transform(odom_frame_, parent_frame, time, std::chrono::milliseconds(0),
                                 &odom_from_parent, &error)) {
         if (parent_frame != odom_parent_alias_) {
-            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "拒绝里程计父帧 %s: %s",
-                                 parent_frame.c_str(), error.c_str());
+            RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 2000,
+                "拒绝里程计父帧 %s（期望 %s，量测戳 %d.%09u）：%s。请提供该量测戳处独立的 "
+                "%s <- %s TF；或仅在确认两帧原点与轴完全相同后配置 "
+                "odom_parent_alias=%s（别名不得为 map_frame 或 base_frame）。",
+                parent_frame.c_str(), odom_frame_.c_str(), odometry->header.stamp.sec,
+                odometry->header.stamp.nanosec, error.c_str(), odom_frame_.c_str(),
+                parent_frame.c_str(), parent_frame.c_str());
             // 不更新历史、滤波、接纳计数或活性；不可用输入仍由既有断流判据处理。
             return;
         }

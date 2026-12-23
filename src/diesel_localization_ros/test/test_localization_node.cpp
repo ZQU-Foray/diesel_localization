@@ -476,6 +476,22 @@ TEST(LocalizationNodeTest, OdometryAliasRequiresExplicitConfiguration) {
     EXPECT_NEAR(harness.last_state().x, 0.5, 1e-6);
 }
 
+TEST(LocalizationNodeTest, OdometryParentTfTakesPrecedenceOverConfiguredAlias) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("odom_parent_alias", "camera_init");
+    NodeHarness harness(overrides, 5ms);
+    SteadyRosClock clock(harness);
+    harness.publish_static_transform("odom", "camera_init", 0.4, 0.0);
+    harness.drive(500ms, 20ms, [&](std::int64_t) {
+        harness.publish_odom_at(1.0, 0.0, harness.spy().now(), "base_footprint", true,
+                                "camera_init");
+    });
+    ASSERT_GT(harness.diagnostics().odom_processed, 0U);
+    ASSERT_TRUE(
+        harness.wait_until([&] { return std::abs(harness.last_state().x - 1.4) < 1e-6; }, 500ms));
+}
+
 /// L8：README 把 `/aft_mapped_to_init` 声明为 sensor_data，节点就必须收得下 best_effort 的上游。
 ///
 /// 父提交对里程计用 `rclcpp::QoS(50)`（reliable）：上游按 README 用 best_effort 发布时
