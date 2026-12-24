@@ -42,7 +42,8 @@ ros2 bag play <recorded_bag> --clock
 
 - 需要已知初值时，向 `/localization/relocalize` 注入 `map → base_frame`，观察状态机是否
   回到 `INITIALIZING` 并收敛到 `OK`。
-- 本仓 `localization.launch.py` 在定位进程异常退出后延时 2 s 重启。进程退出期间没有定位状态发布，
+- 本仓 `localization.launch.py` 在 launch 仍运行且未请求关闭该进程时，对定位进程的退出
+  （包括退出码 0 的正常退出）延时 2 s 重启；launch 关闭或该进程收到关闭请求时不重启。进程退出期间没有定位状态发布，
   下游必须检查新鲜度。新进程从无效定位状态开始，按所配置的位姿源契约恢复状态与 TF。
   通过其他 launch 或直接执行节点的装配需自行负责进程重启。
 - 建图与地图验证在**本仓之外**完成；本仓只消费符合 `manifest.yaml` 契约的地图（见「地图」）。

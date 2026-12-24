@@ -29,6 +29,7 @@ class PclGicpAligner final : public Aligner {
     PclGicpAligner(const PclGicpAligner&) = delete;
     PclGicpAligner& operator=(const PclGicpAligner&) = delete;
 
+    /// 合法近邻数返回 k；非法 k 返回 0，不代表选项有效，`align()` 仍会拒绝。
     std::size_t minimum_input_points() const override;
     AlignResult align(const PointCloud& source, const PointCloud& target,
                       const Eigen::Isometry3d& initial_guess) override;

@@ -50,7 +50,9 @@ class Aligner {
   public:
     virtual ~Aligner() = default;
 
-    /// 输入两侧必须满足的算法最小点数；0 表示后端无额外点数前置条件。
+    /// 输入两侧的算法最小点数提示；0 表示未提供额外点数下界。
+    /// 本查询不校验后端选项，不能据此判断配置有效；`align()` 仍负责拒绝非法输入。
+    /// 内置 ICP 沿用默认实现，不声明额外点数下界。
     virtual std::size_t minimum_input_points() const { return 0; }
 
     virtual AlignResult align(const PointCloud& source, const PointCloud& target,
