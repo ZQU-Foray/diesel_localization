@@ -598,6 +598,9 @@ Rejected:
 按 [本仓 Issue #25](https://github.com/ZQU-Foray/diesel_localization/issues/25) 将布局规则和既有检查脚本
 接回本仓 CI，公共 lint 和 ROS 2 运行环境继续复用。按 D21 保留独立的无 PCL 全量构建与测试，
 用公共 ROS 2 工作流的构建命令输入关闭 PCL。保留门禁自检和零测试结果失败的判定。
+输入名以[组织工作流 ci-ros2.yml](https://github.com/ZQU-Foray/.github/blob/1a00e4f183494f5ae778d0fa658015545062eda7/.github/workflows/ci-ros2.yml#L14-L77)
+的 `workflow_call.inputs` 为准，`ros2-nopcl` 通过 `ros2-build-run` 传入自定义构建命令，
+并以 `require-tests` 保证有测试结果。
 
 ---
 

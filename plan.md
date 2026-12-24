@@ -423,7 +423,7 @@
 
 ## 当前 Agent State
 
-- [ ] 定位专属 CI 门禁接入已恢复（见 D18），待 GitHub Actions 验收。
+- [x] 定位专属 CI 门禁接入已恢复（见 D18），[GitHub Actions 验收](https://github.com/ZQU-Foray/diesel_localization/actions/runs/51025678036)通过。
 - [x] 定位复核 C1：按云戳匹配里程计（D70/D71），返工提交已获独立本地验收 PASS。
   现场插值精度、时钟切段与乱序策略待后续对应编号。
 - [x] 定位复核 D5：配准结果接纳（D72），已获独立本地验收 PASS；现场标定待补。
