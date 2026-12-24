@@ -72,6 +72,7 @@ struct RegistrationQuality {
     bool observable_ok{true};
     bool degraded_ok{true};
 
+    /// 是否满足预热所需的残差、内点率、点数及可观性条件。
     bool good() const { return residual_ok && inlier_ok && points_ok && observable_ok; }
 };
 

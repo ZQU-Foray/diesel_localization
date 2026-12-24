@@ -147,7 +147,7 @@ class LocalizationNode : public rclcpp::Node {
         /// 初始化的现行等待原因、首次实际故障及状态机预热进度（D79）。
         std::string initialization_current_reason;
         std::string initialization_first_failure;
-        /// 本轮启动最近一次量测的资格诊断，超时后仍可读。
+        /// 最近一次启动或重定位预热的量测资格诊断，进入 OK 或初始化 LOST 后保留。
         std::string initialization_registration_detail;
         int initialization_good_frames{0};
         int initialization_required_frames{0};
