@@ -75,6 +75,22 @@ std::string odom_failure_reason(Timestamp now_ns, Timestamp last_odom_ns, double
 
 } // namespace
 
+PoseMotion pose_motion(const Eigen::Isometry3d& from, const Eigen::Isometry3d& to) {
+    return {(to.translation() - from.translation()).stableNorm(),
+            Eigen::Quaterniond(from.linear()).angularDistance(Eigen::Quaterniond(to.linear()))};
+}
+
+bool within_motion_bounds(const PoseMotion& motion, double elapsed_sec,
+                          const OdometryMotionConfig& config) {
+    return std::isfinite(elapsed_sec) && elapsed_sec >= 0.0 &&
+           std::isfinite(motion.translation_m) && motion.translation_m >= 0.0 &&
+           std::isfinite(motion.rotation_rad) && motion.rotation_rad >= 0.0 &&
+           motion.translation_m <=
+               config.max_linear_speed_mps * elapsed_sec + config.translation_slack_m &&
+           motion.rotation_rad <=
+               config.max_angular_speed_radps * elapsed_sec + config.rotation_slack_rad;
+}
+
 const char* to_string(HealthState state) {
     switch (state) {
     case HealthState::kInitializing:

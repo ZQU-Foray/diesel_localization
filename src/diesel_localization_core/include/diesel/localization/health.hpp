@@ -76,6 +76,27 @@ struct RegistrationQuality {
     bool good() const { return residual_ok && inlier_ok && points_ok && observable_ok; }
 };
 
+/// Distances between two poses or accumulated over a continuous odometry window.
+struct PoseMotion {
+    double translation_m{0.0};
+    double rotation_rad{0.0};
+};
+
+/// Motion envelope independent of registration correspondence distance and quality.
+struct OdometryMotionConfig {
+    double max_linear_speed_mps{0.0};
+    double max_angular_speed_radps{0.0};
+    double translation_slack_m{0.0};
+    double rotation_slack_rad{0.0};
+};
+
+/// Euclidean translation and shortest rotation on SO(3), without Euler-angle wrap ambiguity.
+PoseMotion pose_motion(const Eigen::Isometry3d& from, const Eigen::Isometry3d& to);
+
+/// Test motion against a speed-times-duration envelope and one measurement slack budget.
+bool within_motion_bounds(const PoseMotion& motion, double elapsed_sec,
+                          const OdometryMotionConfig& config);
+
 /// 由里程计接收端独立提供的时序证据（秒，D76）。缺值表示未观测到该项证据。
 struct OdometryTiming {
     /// 单调时钟上的最近一次回调到达年龄；+inf 表示已观测但从未进入回调。
