@@ -8,12 +8,19 @@ from pathlib import Path
 
 import yaml
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction, TimerAction
 from launch.conditions import IfCondition
+from launch.logging import get_logger
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
+
+
+# EX_CONFIG (sysexits.h)，与 localization_node_main.cpp 的入口约定一致。
+_CONFIG_ERROR_EXIT = 78
+# 延续 D95 的首次清理间隔，再按 2 倍退避；同一次 launch 最多三次重启。
+_RESTART_DELAYS = (2.0, 4.0, 8.0)
 
 
 def _node_parameters(config, path, node_name):
@@ -23,6 +30,36 @@ def _node_parameters(config, path, node_name):
     if not isinstance(params, dict):
         raise TypeError(f"{path}: {node_name}.ros__parameters 必须是参数映射")
     return params
+
+
+def _supervise_localization():
+    """为一个定位进程实例创建有界重启计数。"""
+    delays = iter(_RESTART_DELAYS)
+    logger = get_logger("localization_supervision")
+
+    def on_exit(event, context):
+        if context.is_shutdown or event.returncode == 0:
+            return None
+        if event.returncode == _CONFIG_ERROR_EXIT:
+            logger.error(f"定位进程配置无效，停止启动（退出码 {event.returncode}）")
+            return None
+        delay = next(delays, None)
+        if delay is None:
+            logger.error(f"定位进程重启次数已用尽（退出码 {event.returncode}）")
+            return None
+        logger.warning(f"定位进程意外退出（退出码 {event.returncode}），{delay:.0f} 秒后重启")
+        # Humble 的 respawn 无次数上限。沿用已展开的命令，保留外层命名空间、重映射和参数。
+        retry = ExecuteProcess(
+            cmd=event.cmd,
+            cwd=event.cwd,
+            env=event.env,
+            name="localization_node",
+            output="screen",
+            on_exit=on_exit,
+        )
+        return [TimerAction(period=delay, actions=[retry], cancel_on_shutdown=True)]
+
+    return on_exit
 
 
 def _launch_nodes(context):
@@ -53,28 +90,37 @@ def _launch_nodes(context):
             f"{path}#sha256={hashlib.sha256(raw).hexdigest()}", value_type=str
         ),
     }
+    localization_params = _node_parameters(config, path, "diesel_localization")
+    if (
+        "gicp_k_correspondences" in localization_params
+        and type(localization_params["gicp_k_correspondences"]) is not int
+    ):
+        raise TypeError(f"{path}: diesel_localization.gicp_k_correspondences 必须是整数")
+
     nodes = []
     if IfCondition(LaunchConfiguration("start_map_server")).evaluate(context):
-        nodes.append(("map_server_node", "diesel_map_server"))
-    nodes.append(("localization_node", "diesel_localization"))
+        nodes.append(
+            Node(
+                package="diesel_localization_ros",
+                executable="map_server_node",
+                name="diesel_map_server",
+                output="screen",
+                parameters=[_node_parameters(config, path, "diesel_map_server"), overrides],
+            )
+        )
 
     # 兵种 YAML 的节点键用于选参数块，Node 用运行时全名生成 ROS 参数文件。
-    return [
+    nodes.append(
         Node(
             package="diesel_localization_ros",
-            executable=executable,
-            name=name,
+            executable="localization_node",
+            name="diesel_localization",
             output="screen",
-            parameters=[_node_parameters(config, path, name), overrides],
-            # D95：仅定位进程退出后重启（含正常退出）；launch/进程关闭请求阻止重启。
-            **(
-                {"respawn": True, "respawn_delay": 2.0}
-                if executable == "localization_node"
-                else {}
-            ),
+            parameters=[localization_params, overrides],
+            on_exit=_supervise_localization(),
         )
-        for executable, name in nodes
-    ]
+    )
+    return nodes
 
 
 def generate_launch_description():
