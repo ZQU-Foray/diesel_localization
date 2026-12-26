@@ -136,22 +136,21 @@ std::uint8_t to_msg_source(diesel::localization::PoseSource source) {
 
 LocalizationStateMsg to_msg_state(const diesel::localization::HealthStatus& health,
                                   const diesel::localization::Pose3D& pose,
-                                  diesel::localization::PoseSource source, std::int64_t now_ns,
-                                  const PoseUncertainty& uncertainty) {
+                                  diesel::localization::PoseSource source, std::int64_t snapshot_ns,
+                                  const PoseUncertainty& uncertainty, bool pose_valid) {
+    using diesel::localization::HealthState;
     LocalizationStateMsg message;
-    message.header.stamp = to_msg_time(now_ns);
+    message.header.stamp = to_msg_time(snapshot_ns);
     message.header.frame_id = pose.parent_frame;
     message.pose.pose = to_msg_pose(pose.transform);
-    // 协方差按残差 / 内点率 / 可观性如实填充（decision.md D43）。父提交这里整块填 0，
-    // 等于向所有按协方差加权的下游宣称「这个位姿绝对准确」（审计 L7）。
-    message.pose.covariance = pose_covariance(uncertainty);
-    // 只有 OK/DEGRADED 的 pose 可被下游消费；INITIALIZING 还没完成热启动、LOST 已停更
-    // map->odom，两者的 pose 都只是诊断值（审计 B2：禁止静默外推）。
-    message.pose_valid = health.state == diesel::localization::HealthState::kOk ||
-                         health.state == diesel::localization::HealthState::kDegraded;
-    message.confidence = health.confidence;
+    message.pose_valid =
+        pose_valid && (health.state == HealthState::kOk || health.state == HealthState::kDegraded);
+    message.pose.covariance = pose_covariance(message.pose_valid ? uncertainty : PoseUncertainty{});
+    message.confidence = message.pose_valid ? health.confidence : 0.0;
     message.age_sec = health.age_sec;
-    message.state = to_msg_state(health.state);
+    message.state =
+        to_msg_state(!message.pose_valid && health.state == HealthState::kOk ? HealthState::kLost
+                                                                             : health.state);
     message.source = to_msg_source(source);
     message.reason = health.reason;
     return message;

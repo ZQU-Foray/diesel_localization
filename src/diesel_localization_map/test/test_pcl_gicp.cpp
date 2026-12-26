@@ -170,7 +170,8 @@ TEST(PclGicpAlignerTest, RejectsEmptyInput) {
 }
 
 TEST(PclGicpAlignerTest, RejectsSparseSourceAndTargetBeforeAlign) {
-    const PointCloud sufficient = make_random_cloud(20, 1.0);
+    const PointCloud boundary = make_random_cloud(20, 1.0);
+    const PointCloud sufficient = make_random_cloud(24, 1.0);
     const PointCloud sparse = make_random_cloud(19, 1.0);
     Eigen::Isometry3d guess = Eigen::Isometry3d::Identity();
     guess.translation() = Eigen::Vector3d(0.01, 0.02, 0.03);
@@ -188,10 +189,13 @@ TEST(PclGicpAlignerTest, RejectsSparseSourceAndTargetBeforeAlign) {
         EXPECT_NE(result.error.find("k=20"), std::string::npos);
     }
 
-    // 正好 k 个有限点仍应进入 PCL；坏帧后复用同一个后端。
-    const auto boundary = aligner.align(sufficient, sufficient, Eigen::Isometry3d::Identity());
-    EXPECT_GT(boundary.iterations, 0);
-    EXPECT_GT(boundary.inlier_ratio, 0.9) << boundary.error;
+    // 两侧各自达到 k 时通过点数检查；收敛和质量仍取决于几何。
+    EXPECT_EQ(aligner.minimum_input_points(), 20U);
+    for (const auto& result :
+         {aligner.align(boundary, sufficient, guess), aligner.align(sufficient, boundary, guess)}) {
+        EXPECT_EQ(result.error.find("insufficient points"), std::string::npos);
+        EXPECT_GT(result.iterations, 0) << result.error;
+    }
 }
 
 TEST(PclGicpAlignerTest, KChangesTakeEffectAndRebuildTargetCovariances) {

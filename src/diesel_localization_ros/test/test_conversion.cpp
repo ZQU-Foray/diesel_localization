@@ -53,7 +53,7 @@ TEST(ConversionTest, StateCarriesHealthAndPose) {
     pose.transform.translation() = Eigen::Vector3d(1.0, 2.0, 0.0);
 
     const auto message =
-        to_msg_state(health, pose, PoseSource::kSentryLidar, 1500000000LL, good_frame());
+        to_msg_state(health, pose, PoseSource::kSentryLidar, 1500000000LL, good_frame(), true);
     EXPECT_EQ(message.state, message.STATE_DEGRADED);
     EXPECT_EQ(message.source, message.SOURCE_SENTRY_LIDAR);
     EXPECT_TRUE(message.pose_valid);
@@ -88,10 +88,36 @@ TEST(ConversionTest, PoseValidFollowsHealthState) {
         health.state = item.state;
         health.reason = diesel::localization::to_string(item.state);
 
-        const auto message =
-            to_msg_state(health, pose, PoseSource::kSentryLidar, 1000000000LL, PoseUncertainty{});
+        const auto message = to_msg_state(health, pose, PoseSource::kSentryLidar, 1000000000LL,
+                                          PoseUncertainty{}, true);
         EXPECT_EQ(message.pose_valid, item.expected_valid) << "state=" << message.state;
     }
+}
+
+TEST(ConversionTest, InvalidPoseCannotCarryOkOrTrustedCovariance) {
+    HealthStatus health;
+    health.state = HealthState::kDegraded;
+    health.confidence = 0.42;
+    health.reason = "correction unavailable";
+    Pose3D pose;
+    pose.parent_frame = "map";
+    pose.transform.translation().x() = 3.185; // Issue #31 synthetic invalid pose.
+
+    const auto degraded =
+        to_msg_state(health, pose, PoseSource::kSentryLidar, 1500000000LL, good_frame(), false);
+    EXPECT_EQ(degraded.state, degraded.STATE_DEGRADED);
+    EXPECT_FALSE(degraded.pose_valid);
+    EXPECT_DOUBLE_EQ(degraded.confidence, 0.0);
+    EXPECT_DOUBLE_EQ(degraded.pose.covariance[0], 1000.0);
+    EXPECT_EQ(degraded.reason, "correction unavailable");
+
+    health.state = HealthState::kOk;
+    const auto unavailable =
+        to_msg_state(health, pose, PoseSource::kSentryLidar, 1500000000LL, good_frame(), false);
+    EXPECT_EQ(unavailable.state, unavailable.STATE_LOST);
+    EXPECT_FALSE(unavailable.pose_valid);
+    EXPECT_DOUBLE_EQ(unavailable.confidence, 0.0);
+    EXPECT_DOUBLE_EQ(unavailable.pose.covariance[0], 1000.0);
 }
 
 TEST(ConversionTest, PoseRoundTrip) {
@@ -216,7 +242,7 @@ TEST(ConversionTest, StateMessageCarriesTheCovariance) {
     pose.child_frame = "base_footprint";
 
     const auto message =
-        to_msg_state(health, pose, PoseSource::kSentryLidar, 1000000000LL, good_frame());
+        to_msg_state(health, pose, PoseSource::kSentryLidar, 1000000000LL, good_frame(), true);
     const double sigma = 0.05 / std::sqrt(0.9);
     EXPECT_NEAR(message.pose.covariance[0], sigma * sigma, 1e-12);
     EXPECT_NEAR(message.pose.covariance[diag_offset(5)], sigma * sigma, 1e-12);

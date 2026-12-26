@@ -34,6 +34,14 @@ diesel_localization:
     lost_timeout_sec: 1.0
     odom_timeout_sec: 0.5
     lidar_timeout_sec: 0.2
+    odom_max_linear_speed_mps: 2.5
+    odom_max_angular_speed_radps: 12.6
+    odom_translation_slack_m: 0.05
+    odom_rotation_slack_rad: 0.12
+    odom_motion_window_sec: 0.4
+    max_extrapolation_sec: 0.5
+    max_registration_translation_m: 0.75
+    max_registration_rotation_rad: 0.6
     warmup_frames: 3
     recover_frames: 3
     fov_horizontal_deg: 360.0

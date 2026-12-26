@@ -12,15 +12,15 @@ uint8 SOURCE_UNKNOWN=0
 uint8 SOURCE_SENTRY_LIDAR=1
 uint8 SOURCE_EXTERNAL_ODOM=2
 
+# 节点时钟上的状态快照时间。校正 TF 保留实际校正量测戳。
 std_msgs/Header header
 
 # map 坐标系下的机器人位姿（base_footprint）。
 geometry_msgs/PoseWithCovariance pose
 
 # 位姿可用性：只有本字段为 true 时才允许消费 pose（导航/决策的唯一放行条件）。
-# INITIALIZING：还没完成热启动，pose 是未校正的里程计值；
-# LOST：map->odom 停更且 TF 停发，pose 只是最后一次合成值。
-# 两种情况下 pose 仅供诊断，禁止用于闭环控制（审计 B2：静默外推）。
+# INITIALIZING、LOST 一律无效；DEGRADED 取决于输入连续性及可信外推预算。
+# false 时 pose 仅供诊断。下游须检查状态时戳及校正年龄；旧 TF 仍可能在缓存中。
 bool pose_valid
 
 # 0..1；LOST 时必须为 0。

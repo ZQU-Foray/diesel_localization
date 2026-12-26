@@ -83,6 +83,18 @@ class LocalizationNode : public rclcpp::Node {
         double align_ms{0.0};
     };
 
+    /// Most recent registration attempt, including one rejected before the backend runs.
+    struct RegistrationDiagnostic {
+        diesel::localization::RegistrationSample sample;
+        std::uint64_t replay_epoch{0};
+        std::uint64_t relocalization_request{0};
+        std::int64_t latest_odom_stamp_ns{0};
+        std::int64_t trusted_stamp_ns{0};
+        std::size_t target_points{0};
+        diesel::localization::PoseMotion innovation;
+        std::string reason;
+    };
+
     /// 只汇总已经执行的配准尝试，所有字段使用相同分母 samples。
     struct ProfileTotals {
         CloudProfile cloud;
@@ -117,6 +129,7 @@ class LocalizationNode : public rclcpp::Node {
         std::int64_t last_cloud_processed_steady_ns{0};
         std::int64_t last_state_published_ros_ns{0};
         std::int64_t last_state_published_steady_ns{0};
+        std::int64_t last_state_pose_measurement_ns{0};
         std::int64_t last_tf_published_ros_ns{0};
         std::int64_t last_tf_published_steady_ns{0};
         std::int64_t last_tf_measurement_ns{0};
@@ -143,7 +156,11 @@ class LocalizationNode : public rclcpp::Node {
         /// 这里再暴露一个可断言的出口：审计 L18 要证明「丢点」不再只是日志里的一句话。
         std::size_t skipped_pcd_lines{0};
         CorrectionMetadata accepted_correction;
+        std::int64_t correction_accepted_ros_ns{0};
         bool last_registration_accepted{false};
+        std::optional<RegistrationDiagnostic> registration_attempt;
+        std::string odometry_continuity_reason;
+        std::string output_reason;
         /// 初始化的现行等待原因、首次实际故障及状态机预热进度（D79）。
         std::string initialization_current_reason;
         std::string initialization_first_failure;
@@ -186,6 +203,24 @@ class LocalizationNode : public rclcpp::Node {
     void load_map();
     void publish_state();
     void publish_tf();
+    struct OutputDecision {
+        diesel::localization::HealthState state;
+        diesel::localization::PoseSource source;
+        bool pose_valid{false};
+        bool publish_tf{false};
+        std::int64_t pose_stamp_ns{0};
+        std::int64_t correction_stamp_ns{0};
+        std::string reason;
+        Eigen::Isometry3d pose{Eigen::Isometry3d::Identity()};
+    };
+    /// One read-only decision for state, the map correction TF and its measurement timestamp.
+    OutputDecision output_decision_locked(std::int64_t now_ns) const;
+    diesel::localization::PoseSource select_source_locked(std::int64_t now_ns) const;
+    void record_registration_attempt_locked(const diesel::localization::RegistrationSample& sample,
+                                            std::size_t target_points,
+                                            const diesel::localization::PoseMotion& innovation,
+                                            const char* reason);
+    void reject_registration_locked(const char* reason);
 
     // 参数
     std::string map_manifest_;
@@ -209,6 +244,10 @@ class LocalizationNode : public rclcpp::Node {
     double observability_ratio_threshold_{0.0};
     /// 配准对应距离上限，用于构建目标侧近邻索引与可观测性分析。
     double max_correspondence_distance_m_{0.5};
+    diesel::localization::OdometryMotionConfig odometry_motion_config_;
+    double odometry_motion_window_sec_{0.0};
+    double max_extrapolation_sec_{0.0};
+    diesel::localization::PoseMotion max_registration_innovation_;
 
     /// 统计随待配对帧传递，窗口和最近一次统计由 mutex_ 保护（D88）。
     bool profile_enabled_{false};
@@ -281,6 +320,8 @@ class LocalizationNode : public rclcpp::Node {
     /// 地图不可用的原因（空 = 地图正常）。非空时健康状态被锁在 `LOST`，
     /// `map → odom` 一帧都不发：没有地图就没有配准，任何位姿都是无源的（decision.md D36）。
     std::string map_error_;
+    /// 启动时确定的雷达后端故障；合法地图仍可用于外部位姿。
+    std::string lidar_backend_error_;
     /// 两路失败只由同路有效输入清除；记录、配准提交及发布共享 mutex_（D80）。
     std::string cloud_tf_error_;
     std::int64_t cloud_tf_failure_stamp_ns_{0};
@@ -299,7 +340,6 @@ class LocalizationNode : public rclcpp::Node {
     diesel::localization::PoseEkf pose_filter_;
     diesel::localization::HealthConfig health_config_;
     diesel::localization::PoseSourcePolicy policy_{diesel::localization::PoseSourcePolicy::kAuto};
-    diesel::localization::PoseSource active_source_{diesel::localization::PoseSource::kUnknown};
 
     /// C2：ROS 时钟回调只发原子通知，状态锁下观察并隔离回放代际，避免时钟锁反向等待。
     std::int64_t synchronize_clock_locked();
@@ -330,6 +370,8 @@ class LocalizationNode : public rclcpp::Node {
     std::int64_t last_cloud_processed_steady_ns_{0};
     std::int64_t last_state_published_ros_ns_{0};
     std::int64_t last_state_published_steady_ns_{0};
+    std::int64_t last_state_pose_measurement_ns_{0};
+    std::string last_output_reason_;
     std::int64_t last_tf_published_ros_ns_{0};
     std::int64_t last_tf_published_steady_ns_{0};
     std::int64_t last_tf_measurement_ns_{0};
@@ -346,11 +388,23 @@ class LocalizationNode : public rclcpp::Node {
     void queue_cloud_locked(PendingCloud pending);
     std::deque<PendingCloud> pending_clouds_;
     std::optional<MatchedCloud> matched_cloud_;
-    /// 当前可发布的 map → odom 校正量测戳；无同戳里程计时为 0（D75）。
-    std::int64_t correction_tf_stamp_ns_{0};
     /// 每次外部位姿接管递增，用于丢弃接管前已启动的配准。
     std::uint64_t external_correction_epoch_{0};
     std::map<std::int64_t, Eigen::Isometry3d> odom_history_;
+    struct OdometryMotionSample {
+        std::int64_t stamp_ns;
+        Eigen::Isometry3d pose;
+        diesel::localization::PoseMotion accumulated;
+    };
+    std::deque<OdometryMotionSample> odometry_motion_window_;
+    std::uint64_t odometry_continuity_epoch_{0};
+    /// Exclusive lower bound for interpolation in the current continuous segment.
+    std::int64_t odometry_segment_floor_ns_{0};
+    std::string odometry_continuity_reason_;
+    void assess_odometry_continuity_locked(std::int64_t stamp_ns, const Eigen::Isometry3d& pose,
+                                           std::int64_t now_ns);
+    void break_odometry_continuity_locked(std::int64_t stamp_ns, std::int64_t now_ns,
+                                          const char* reason, bool first_sample_usable);
     double odometry_history_window_sec() const;
     bool odometry_stamp_usable_locked(std::int64_t stamp_ns) const;
     void record_odometry_processing_locked(std::int64_t stamp_ns, std::int64_t arrival_ns,
@@ -362,8 +416,8 @@ class LocalizationNode : public rclcpp::Node {
     std::int64_t last_odom_ns_{0};
     bool has_odom_{false};
     Eigen::Isometry3d map_to_base_{Eigen::Isometry3d::Identity()};
-    Eigen::Isometry3d map_to_odom_{Eigen::Isometry3d::Identity()};
-    std::int64_t last_valid_ns_{0};
+    /// Seed/current warmup estimate. Neither publishing callback reads it as a correction.
+    Eigen::Isometry3d alignment_seed_{Eigen::Isometry3d::Identity()};
     /// 最近接纳的外部量测戳，用于新鲜度和严格递增检查（decision.md D69）。
     std::int64_t last_external_ns_{0};
     /// 当前校正来自外部位姿，且其过期尚未计入健康状态。
@@ -373,8 +427,21 @@ class LocalizationNode : public rclcpp::Node {
     std::string initialization_current_reason_;
     std::string initialization_measurement_wait_;
     std::string initialization_registration_detail_;
-    /// 接纳校正元数据只在传感器校正更新时提交，拒绝帧保留该快照（D73）。
-    CorrectionMetadata accepted_correction_;
+    struct TrustedCorrection {
+        CorrectionMetadata metadata;
+        Eigen::Isometry3d map_to_base{Eigen::Isometry3d::Identity()};
+        Eigen::Isometry3d map_to_odom{Eigen::Isometry3d::Identity()};
+        std::optional<Eigen::Isometry3d> odom_to_base;
+        std::int64_t accepted_ns{0};
+        std::uint64_t replay_epoch{0};
+        std::uint64_t relocalization_epoch{0};
+        std::uint64_t odometry_epoch{0};
+    };
+    /// Rejected or unfinished work cannot modify the last trusted measurement snapshot.
+    TrustedCorrection trusted_correction_;
+    std::optional<RegistrationDiagnostic> registration_attempt_;
+    unsigned consecutive_registration_rejections_{0};
+    std::string registration_rejection_reason_;
     /// 最近的配准是否真正提交校正。拒绝时仍按 D72 发布未知协方差。
     bool last_registration_accepted_{false};
     /// `filter_unobservable_noise_scale` 的原值。不可观方向的方差倍数与融合层共用同一个旋钮。

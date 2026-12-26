@@ -71,14 +71,13 @@ struct PoseUncertainty {
 /// 只填对角：配准残差没有给出方向间的相关性，编造非对角项等于凭空创造信息。
 std::array<double, kPoseDofCount * kPoseDofCount> pose_covariance(const PoseUncertainty& input);
 
-/// 组装 LocalizationState：header.stamp 取 now_ns，pose 取 map 下位姿。
-/// `pose_valid` 由健康状态推导：OK/DEGRADED 为 true，INITIALIZING/LOST 为 false
-/// —— 后两者下 pose 只是未经校正或已停更的合成值，禁止下游消费（审计 B2）。
+/// 组装 LocalizationState：header.stamp 表示共享发布判定的节点时钟时刻。
+/// `pose_valid` 取节点共享发布闸门；INITIALIZING/LOST 仍一律无效，OK 必须可用。
 /// `uncertainty` 必填：位姿与它的可信度必须一起发布（审计 L7）。
 LocalizationStateMsg to_msg_state(const diesel::localization::HealthStatus& health,
                                   const diesel::localization::Pose3D& pose,
-                                  diesel::localization::PoseSource source, std::int64_t now_ns,
-                                  const PoseUncertainty& uncertainty);
+                                  diesel::localization::PoseSource source, std::int64_t snapshot_ns,
+                                  const PoseUncertainty& uncertainty, bool pose_valid);
 
 MapMetaMsg to_msg_map_meta(const diesel::localization::MapManifest& manifest, std::int64_t now_ns);
 

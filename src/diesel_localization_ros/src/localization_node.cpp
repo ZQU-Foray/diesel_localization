@@ -64,6 +64,8 @@ constexpr double kDefaultStateRateHz = 50.0;
 constexpr double kDefaultTfRateHz = 20.0;
 constexpr double kDefaultAlignRateHz = 5.0;
 constexpr double kDefaultObstacleRateHz = 10.0;
+// D96 allows short coast after one rejected cloud. The second invalidates through the next trust.
+constexpr unsigned kConsecutiveRejectionsWithoutTrust = 2;
 
 std::int64_t steady_now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -132,6 +134,48 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
         static_cast<std::size_t>(min_source_points_param > 0 ? min_source_points_param : 0);
     health_config_.max_unobservable_dofs = declare_parameter<int>("max_unobservable_dofs", 6);
     health_ = diesel::localization::HealthMonitor(health_config_);
+
+    // D96: engineering bounds for significant continuity faults, pending vehicle calibration.
+    rcl_interfaces::msg::ParameterDescriptor guard_desc;
+    guard_desc.read_only = true;
+    guard_desc.description = "Pose continuity protection (see README, decision D96)";
+    odometry_motion_config_.max_linear_speed_mps =
+        declare_parameter<double>("odom_max_linear_speed_mps", 2.5, guard_desc);
+    odometry_motion_config_.max_angular_speed_radps =
+        declare_parameter<double>("odom_max_angular_speed_radps", 12.6, guard_desc);
+    odometry_motion_config_.translation_slack_m =
+        declare_parameter<double>("odom_translation_slack_m", 0.05, guard_desc);
+    odometry_motion_config_.rotation_slack_rad =
+        declare_parameter<double>("odom_rotation_slack_rad", 0.12, guard_desc);
+    odometry_motion_window_sec_ =
+        declare_parameter<double>("odom_motion_window_sec", 0.4, guard_desc);
+    max_extrapolation_sec_ = declare_parameter<double>("max_extrapolation_sec", 0.5, guard_desc);
+    max_registration_innovation_.translation_m =
+        declare_parameter<double>("max_registration_translation_m", 0.75, guard_desc);
+    max_registration_innovation_.rotation_rad =
+        declare_parameter<double>("max_registration_rotation_rad", 0.6, guard_desc);
+    const auto check_motion_parameter = [](const char* name, double value,
+                                           bool allow_zero = false) {
+        if (!std::isfinite(value) || value < 0.0 || (!allow_zero && value == 0.0)) {
+            throw rclcpp::exceptions::InvalidParameterValueException(
+                std::string(name) +
+                (allow_zero ? " must be finite and nonnegative" : " must be finite and positive"));
+        }
+    };
+    check_motion_parameter("odom_max_linear_speed_mps",
+                           odometry_motion_config_.max_linear_speed_mps);
+    check_motion_parameter("odom_max_angular_speed_radps",
+                           odometry_motion_config_.max_angular_speed_radps);
+    check_motion_parameter("odom_translation_slack_m", odometry_motion_config_.translation_slack_m,
+                           true);
+    check_motion_parameter("odom_rotation_slack_rad", odometry_motion_config_.rotation_slack_rad,
+                           true);
+    check_motion_parameter("odom_motion_window_sec", odometry_motion_window_sec_);
+    check_motion_parameter("max_extrapolation_sec", max_extrapolation_sec_);
+    check_motion_parameter("max_registration_translation_m",
+                           max_registration_innovation_.translation_m);
+    check_motion_parameter("max_registration_rotation_rad",
+                           max_registration_innovation_.rotation_rad);
 
     // 融合层滤波（decision.md D24）。默认关闭；关闭时 update() 逐字节透传量测，
     // 位姿更新路径与引入滤波前完全一致。只暴露三个现场真正会调的旋钮，
@@ -213,9 +257,6 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
     clusterer_ = diesel::localization_map::ResidualClusterer(cluster_config);
 
     policy_ = parse_policy(pose_source_param_);
-    active_source_ = policy_ == diesel::localization::PoseSourcePolicy::kExternal
-                         ? diesel::localization::PoseSource::kExternalOdom
-                         : diesel::localization::PoseSource::kSentryLidar;
 
     const auto state_rate = declare_parameter<double>("state_rate_hz", kDefaultStateRateHz);
     const auto tf_rate = declare_parameter<double>("tf_rate_hz", kDefaultTfRateHz);
@@ -285,15 +326,12 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
 
     tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
-    if (gicp_k_valid || injected_aligner || aligner_->minimum_input_points() == 0) {
-        load_map();
-    } else {
-        // 启动参数错误时继续发布无效状态，避免 launch 因固定配置错误反复重启。
-        const std::string error =
-            "gicp_k_correspondences out of range [3, INT_MAX]: " + std::to_string(gicp_k);
-        RCLCPP_ERROR(get_logger(), "%s", error.c_str());
-        mark_map_unavailable(error);
+    if (!gicp_k_valid && !injected_aligner && aligner_->minimum_input_points() != 0) {
+        lidar_backend_error_ = "GICP disabled: gicp_k_correspondences out of range [3, INT_MAX]: " +
+                               std::to_string(gicp_k);
+        RCLCPP_ERROR(get_logger(), "%s", lidar_backend_error_.c_str());
     }
+    load_map();
 
     // 回放任意回退、时钟源切换，或一次前跳达到现有失锁时限，都开启新代际（D90）。
     // post callback 可能持有 ROS 时钟锁，不能在其中访问节点状态锁或 now()。
@@ -488,8 +526,9 @@ void LocalizationNode::reset_replay_epoch_locked(std::int64_t now_ns, bool forwa
             replay_previous_odom_measurement_ns_ = last_odom_ns_;
         }
         if (policy_ == diesel::localization::PoseSourcePolicy::kExternal &&
-            accepted_correction_.source == diesel::localization::PoseSource::kExternalOdom) {
-            replay_previous_external_measurement_ns_ = accepted_correction_.sample.stamp_ns;
+            trusted_correction_.metadata.source ==
+                diesel::localization::PoseSource::kExternalOdom) {
+            replay_previous_external_measurement_ns_ = trusted_correction_.metadata.sample.stamp_ns;
             replay_waiting_for_external_after_forward_jump_ =
                 replay_previous_external_measurement_ns_ > 0;
         }
@@ -499,6 +538,9 @@ void LocalizationNode::reset_replay_epoch_locked(std::int64_t now_ns, bool forwa
         replay_waiting_for_external_after_forward_jump_ = false;
     }
     odom_history_.clear();
+    odometry_motion_window_.clear();
+    odometry_segment_floor_ns_ = 0;
+    odometry_continuity_reason_.clear();
     latest_cloud_.reset();
     latest_cloud_stamp_ns_ = 0;
     latest_cloud_profile_ = CloudProfile{};
@@ -517,18 +559,20 @@ void LocalizationNode::reset_replay_epoch_locked(std::int64_t now_ns, bool forwa
     last_odom_processed_steady_ns_ = 0;
     last_odom_processed_ros_ns_ = 0;
     last_odom_processing_delay_sec_ = 0.0;
-    last_valid_ns_ = 0;
     last_external_ns_ = 0;
     has_current_external_correction_ = false;
-    accepted_correction_ = CorrectionMetadata{};
+    trusted_correction_ = TrustedCorrection{};
+    registration_attempt_.reset();
+    registration_rejection_reason_.clear();
+    consecutive_registration_rejections_ = 0;
     last_registration_accepted_ = false;
-    correction_tf_stamp_ns_ = 0;
     last_tf_measurement_ns_ = 0;
+    last_state_pose_measurement_ns_ = 0;
     last_tf_published_ros_ns_ = 0;
     last_tf_published_steady_ns_ = 0;
     odom_to_base_.setIdentity();
     map_to_base_.setIdentity();
-    map_to_odom_.setIdentity();
+    alignment_seed_.setIdentity();
     // 回放新段的先验与首次启动一致，不使用显式重定位的硬切量测先验（D5）。
     pose_filter_ = diesel::localization::PoseEkf(filter_config_);
     cloud_tf_error_.clear();
@@ -544,7 +588,6 @@ void LocalizationNode::reset_replay_epoch_locked(std::int64_t now_ns, bool forwa
     initialization_measurement_wait_.clear();
     initialization_registration_detail_.clear();
     initialization_current_reason_ = health_status_.reason;
-    active_source_ = diesel::localization::PoseSource::kUnknown;
     RCLCPP_WARN(get_logger(),
                 "回放时钟切段: epoch=%llu start_ns=%lld observed_ns=%lld use_sim_time=%d",
                 static_cast<unsigned long long>(replay_epoch_),
@@ -668,9 +711,7 @@ void LocalizationNode::record_tf_failure(std::string& route_error, const std::st
     matched_cloud_.reset();
     pending_clouds_.clear();
     expired_unpaired_cloud_stamp_ns_ = 0;
-    const auto source = diesel::localization::select_pose_source(
-        policy_, lidar_available_locked(now_ns),
-        external_stamp_is_fresh(last_external_ns_, now_ns));
+    const auto source = select_source_locked(now_ns);
     if (has_map_ && policy_ != diesel::localization::PoseSourcePolicy::kExternal &&
         source != diesel::localization::PoseSource::kExternalOdom &&
         !(source == diesel::localization::PoseSource::kUnknown &&
@@ -683,7 +724,7 @@ void LocalizationNode::record_tf_failure(std::string& route_error, const std::st
 
 bool LocalizationNode::cloud_stamp_usable_locked(std::int64_t stamp_ns) const {
     if (stamp_ns < latest_cloud_stamp_ns_ || stamp_ns <= last_consumed_cloud_stamp_ns_ ||
-        stamp_ns <= last_valid_ns_) {
+        stamp_ns <= trusted_correction_.metadata.sample.stamp_ns) {
         return false;
     }
     if (stamp_ns > latest_cloud_stamp_ns_) {
@@ -702,6 +743,9 @@ bool LocalizationNode::cloud_stamp_usable_locked(std::int64_t stamp_ns) const {
 }
 
 void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstSharedPtr cloud) {
+    if (!lidar_backend_error_.empty()) {
+        return;
+    }
     const auto arrival_ns = steady_now_ns();
     std::string error;
     if (!validate_header(cloud->header, nullptr, &error)) {
@@ -893,6 +937,109 @@ void LocalizationNode::record_odometry_processing_locked(std::int64_t stamp_ns,
     max_odom_lag_sec_ = std::max(max_odom_lag_sec_, lag_sec);
 }
 
+void LocalizationNode::break_odometry_continuity_locked(std::int64_t stamp_ns, std::int64_t now_ns,
+                                                        const char* reason,
+                                                        bool first_sample_usable) {
+    ++odometry_continuity_epoch_;
+    odometry_segment_floor_ns_ = first_sample_usable ? stamp_ns - 1 : stamp_ns;
+    odometry_continuity_reason_ = reason;
+    odometry_motion_window_.clear();
+    const auto before_boundary = [this](const auto& pending) {
+        return pending.stamp_ns <= odometry_segment_floor_ns_;
+    };
+    pending_clouds_.erase(
+        std::remove_if(pending_clouds_.begin(), pending_clouds_.end(), before_boundary),
+        pending_clouds_.end());
+    matched_cloud_.reset();
+    if (trusted_correction_.metadata.source != diesel::localization::PoseSource::kExternalOdom) {
+        health_status_ = health_.enter_lost(reason, now_ns);
+        if (!health_.ever_ok()) {
+            // A startup candidate and its seed can never bridge a broken odometry segment.
+            if (pending_relocalization_ &&
+                (pending_relocalization_->anchored ||
+                 last_relocalize_request_ns_ <= odometry_segment_floor_ns_)) {
+                pending_relocalization_.reset();
+            }
+            alignment_seed_.setIdentity();
+            pose_filter_ = diesel::localization::PoseEkf(filter_config_);
+            record_initialization_failure_locked(reason);
+        }
+    }
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "%s (odom_ns=%lld epoch=%llu)", reason,
+                         static_cast<long long>(stamp_ns),
+                         static_cast<unsigned long long>(odometry_continuity_epoch_));
+}
+
+void LocalizationNode::assess_odometry_continuity_locked(std::int64_t stamp_ns,
+                                                         const Eigen::Isometry3d& pose,
+                                                         std::int64_t now_ns) {
+    using diesel::localization::pose_motion;
+    using diesel::localization::PoseMotion;
+    using diesel::localization::within_motion_bounds;
+    const char* fault = nullptr;
+    bool gap = false;
+    if (last_odom_ns_ > 0) {
+        const double elapsed_sec = static_cast<double>(stamp_ns - last_odom_ns_) / 1e9;
+        const auto step = pose_motion(odom_to_base_, pose);
+        if (health_config_.odom_timeout_sec > 0.0 &&
+            elapsed_sec > health_config_.odom_timeout_sec) {
+            fault = "odometry continuity gap";
+            gap = true;
+        } else if (!within_motion_bounds(step, elapsed_sec, odometry_motion_config_)) {
+            fault = "odometry step outside motion bounds";
+        }
+        RCLCPP_DEBUG(get_logger(),
+                     "odom continuity: epoch=%llu request=%llu odom_ns=%lld trusted_ns=%lld "
+                     "step_m=%.4f step_rad=%.4f dt_s=%.4f reason=%s",
+                     static_cast<unsigned long long>(replay_epoch_),
+                     static_cast<unsigned long long>(relocalization_epoch_),
+                     static_cast<long long>(stamp_ns),
+                     static_cast<long long>(trusted_correction_.metadata.sample.stamp_ns),
+                     step.translation_m, step.rotation_rad, elapsed_sec, fault ? fault : "ok");
+    }
+    if (!fault && !odometry_motion_window_.empty()) {
+        // One aggregate distance per half of the 10 Hz cloud cadence (D96). Summing every
+        // high-frequency jitter sample would otherwise look like motion while stationary.
+        constexpr double kPathSampleIntervalSec = 0.05;
+        const auto& previous = odometry_motion_window_.back();
+        const auto delta = pose_motion(previous.pose, pose);
+        const PoseMotion accumulated{previous.accumulated.translation_m + delta.translation_m,
+                                     previous.accumulated.rotation_rad + delta.rotation_rad};
+        while (odometry_motion_window_.size() > 1 &&
+               static_cast<double>(stamp_ns - odometry_motion_window_[1].stamp_ns) / 1e9 >=
+                   odometry_motion_window_sec_) {
+            odometry_motion_window_.pop_front();
+        }
+        const auto& first = odometry_motion_window_.front();
+        const double elapsed_sec = static_cast<double>(stamp_ns - first.stamp_ns) / 1e9;
+        const PoseMotion path{accumulated.translation_m - first.accumulated.translation_m,
+                              accumulated.rotation_rad - first.accumulated.rotation_rad};
+        if (elapsed_sec >= odometry_motion_window_sec_ / 2.0 &&
+            !within_motion_bounds(path, elapsed_sec, odometry_motion_config_)) {
+            fault = "odometry accumulated motion outside bounds";
+        } else if (static_cast<double>(stamp_ns - previous.stamp_ns) / 1e9 >=
+                   std::min(kPathSampleIntervalSec, odometry_motion_window_sec_)) {
+            odometry_motion_window_.push_back({stamp_ns, pose, accumulated});
+        }
+    }
+    const auto& anchor = trusted_correction_;
+    if (!fault && anchor.metadata.source == diesel::localization::PoseSource::kSentryLidar &&
+        anchor.odom_to_base && anchor.odometry_epoch == odometry_continuity_epoch_ &&
+        stamp_ns > anchor.metadata.sample.stamp_ns &&
+        !within_motion_bounds(pose_motion(*anchor.odom_to_base, pose),
+                              static_cast<double>(stamp_ns - anchor.metadata.sample.stamp_ns) / 1e9,
+                              odometry_motion_config_)) {
+        fault = "odometry outside trusted correction motion bounds";
+    }
+    if (fault) {
+        // A gap forbids interpolation to the old segment, but starts a new one at this stamp.
+        break_odometry_continuity_locked(stamp_ns, now_ns, fault, gap);
+    }
+    if ((!fault || gap) && odometry_motion_window_.empty()) {
+        odometry_motion_window_.push_back({stamp_ns, pose, {}});
+    }
+}
+
 void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr odometry) {
     // 进入即计数，且不持锁：若在锁后才累加，「进入次数」就永远等于「处理次数」，
     // 反而看不出帧在队列里等过头（decision.md D29）。
@@ -982,10 +1129,32 @@ void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr
         return;
     }
     const bool advances = stamp_ns > last_odom_ns_;
+    if (!advances) {
+        if (stamp_ns <= odometry_segment_floor_ns_) {
+            return;
+        }
+        const auto after = odom_history_.lower_bound(stamp_ns);
+        const auto plausible_neighbor = [&](const auto& neighbor) {
+            const double elapsed_sec =
+                std::abs(static_cast<double>(neighbor.first - stamp_ns)) / 1e9;
+            return diesel::localization::within_motion_bounds(
+                diesel::localization::pose_motion(neighbor.second, odom_to_base), elapsed_sec,
+                odometry_motion_config_);
+        };
+        // History-only samples cannot rewrite an already established segment or advance its window.
+        if ((after != odom_history_.end() && !plausible_neighbor(*after)) ||
+            (after != odom_history_.begin() &&
+             std::prev(after)->first > odometry_segment_floor_ns_ &&
+             !plausible_neighbor(*std::prev(after)))) {
+            return;
+        }
+    }
     if (advances) {
         odometry_tf_error_.clear();
         // 只由新的实时里程计推进 EKF。
-        if (last_odom_ns_ > 0) {
+        const auto previous_epoch = odometry_continuity_epoch_;
+        assess_odometry_continuity_locked(stamp_ns, odom_to_base, now_ns);
+        if (last_odom_ns_ > 0 && previous_epoch == odometry_continuity_epoch_) {
             pose_filter_.predict(static_cast<double>(stamp_ns - last_odom_ns_) / 1e9);
         }
         odom_to_base_ = odom_to_base;
@@ -1031,7 +1200,7 @@ void LocalizationNode::update_lidar_health_locked(
     timing.arrival_age_sec = arrival > 0
                                  ? std::max(0.0, static_cast<double>(steady_ns - arrival) / 1e9)
                                  : std::numeric_limits<double>::infinity();
-    if (last_odom_processed_steady_ns_ > 0) {
+    if (!using_sim_time_ && last_odom_processed_steady_ns_ > 0) {
         timing.clock_elapsed_delta_sec =
             static_cast<double>(now_ns - last_odom_processed_ros_ns_) / 1e9 -
             static_cast<double>(steady_ns - last_odom_processed_steady_ns_) / 1e9;
@@ -1113,8 +1282,8 @@ void LocalizationNode::on_external_pose(
     std::lock_guard<std::mutex> lock(mutex_);
     const std::int64_t now_ns = synchronize_clock_locked();
     if (replay_epoch != replay_epoch_ || !replay_stamp_allowed_locked(stamp_ns, now_ns) ||
-        !has_map_ || stamp_ns <= last_valid_ns_ || stamp_ns <= last_relocalize_request_ns_ ||
-        !external_stamp_is_fresh(stamp_ns, now_ns)) {
+        !has_map_ || stamp_ns <= trusted_correction_.metadata.sample.stamp_ns ||
+        stamp_ns <= last_relocalize_request_ns_ || !external_stamp_is_fresh(stamp_ns, now_ns)) {
         return;
     }
     // 仲裁（decision.md D38）：显式 kExternal 接纳有效量测；kAuto 只在雷达位姿确实断流时
@@ -1131,21 +1300,32 @@ void LocalizationNode::on_external_pose(
     if (has_current_external_correction_ && !external_stamp_is_fresh(last_external_ns_, now_ns)) {
         expire_external_pose_locked(now_ns);
     }
+    if (trusted_correction_.metadata.source == diesel::localization::PoseSource::kSentryLidar &&
+        health_.state() == diesel::localization::HealthState::kLost) {
+        // A LiDAR-specific failure cannot keep an independent source sticky-LOST.
+        health_.reset();
+    }
     map_to_base_ = map_to_base;
     // 新外部量测即使没有同戳里程计也可以提供 state；此时不得发布旧校正或伪造 TF。
-    correction_tf_stamp_ns_ = 0;
     ++external_correction_epoch_;
     // 真正的新外部校正服从现有仲裁，并结束此前人工雷达初值的等待。
     pending_relocalization_.reset();
     pending_clouds_.clear();
     matched_cloud_.reset();
     expired_unpaired_cloud_stamp_ns_ = 0;
-    last_valid_ns_ = stamp_ns;
     last_external_ns_ = stamp_ns;
     replay_waiting_for_external_after_forward_jump_ = false;
     has_current_external_correction_ = true;
-    accepted_correction_ =
+    trusted_correction_ = TrustedCorrection{};
+    trusted_correction_.metadata =
         CorrectionMetadata{diesel::localization::PoseSource::kExternalOdom, sample};
+    trusted_correction_.map_to_base = map_to_base;
+    trusted_correction_.accepted_ns = now_ns;
+    trusted_correction_.replay_epoch = replay_epoch_;
+    trusted_correction_.relocalization_epoch = relocalization_epoch_;
+    trusted_correction_.odometry_epoch = odometry_continuity_epoch_;
+    consecutive_registration_rejections_ = 0;
+    registration_rejection_reason_.clear();
     last_registration_accepted_ = false;
     match_external_correction_locked(now_ns);
     // 外部位姿的 state 不依赖里程计，所以 odom 新鲜度按「刚刚收到」传入；
@@ -1170,7 +1350,7 @@ void LocalizationNode::match_relocalization_locked() {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "人工初值同戳校正非有限，继续等待");
         return;
     }
-    map_to_odom_ = correction;
+    alignment_seed_ = correction;
     map_to_base_ = correction * odom_to_base_;
     pose_filter_.reset(correction);
     pending_relocalization_->anchored = true;
@@ -1180,24 +1360,30 @@ void LocalizationNode::match_relocalization_locked() {
 }
 
 void LocalizationNode::match_external_correction_locked(std::int64_t now_ns) {
-    if (!has_current_external_correction_ || correction_tf_stamp_ns_ != 0 ||
+    if (!has_current_external_correction_ || trusted_correction_.odom_to_base ||
         !external_stamp_is_fresh(last_external_ns_, now_ns) ||
         (policy_ == diesel::localization::PoseSourcePolicy::kAuto &&
          lidar_available_locked(now_ns))) {
         return;
     }
-    Eigen::Isometry3d odom_at_external;
+    Eigen::Isometry3d odom_at_external = Eigen::Isometry3d::Identity();
     if (odometry_at_locked(last_external_ns_, &odom_at_external)) {
         // 量测与规范化里程计都在同一时刻。迟到的包围样本只补 TF，不重复累计健康帧。
-        map_to_odom_ = map_to_base_ * odom_at_external.inverse();
-        correction_tf_stamp_ns_ = last_external_ns_;
-        pose_filter_.reset(map_to_odom_);
+        const auto correction = trusted_correction_.map_to_base * odom_at_external.inverse();
+        if (!diesel::localization::is_finite(correction)) {
+            return;
+        }
+        trusted_correction_.map_to_odom = correction;
+        trusted_correction_.odom_to_base = odom_at_external;
+        trusted_correction_.odometry_epoch = odometry_continuity_epoch_;
+        alignment_seed_ = correction;
+        pose_filter_.reset(correction);
     }
 }
 
 bool LocalizationNode::lidar_available_locked(std::int64_t now_ns) const {
-    // 「可用」= 时限内收到过点云。不用配准队列：配准消费掉它之后雷达仍然是活的。
-    if (last_cloud_rx_ns_ <= 0 || last_cloud_rx_ns_ > now_ns) {
+    // 后端就绪且时限内收到过点云；配准消费队列后雷达仍可用。
+    if (!lidar_backend_error_.empty() || last_cloud_rx_ns_ <= 0 || last_cloud_rx_ns_ > now_ns) {
         return false;
     }
     if (health_config_.lidar_timeout_sec <= 0.0) {
@@ -1254,7 +1440,7 @@ void LocalizationNode::maybe_flush_profile_locked(std::int64_t now_steady_ns) {
 }
 
 bool LocalizationNode::odometry_at_locked(std::int64_t stamp_ns, Eigen::Isometry3d* pose) const {
-    if (odom_history_.empty()) {
+    if (odom_history_.empty() || stamp_ns <= odometry_segment_floor_ns_) {
         return false;
     }
     const double history_sec = odometry_history_window_sec();
@@ -1272,7 +1458,12 @@ bool LocalizationNode::odometry_at_locked(std::int64_t stamp_ns, Eigen::Isometry
     const auto before = std::prev(after);
     const auto interval_ns = after->first - before->first;
     // The configured odometry loss interval is an upper bound on continuity.
-    if (static_cast<double>(interval_ns) / 1e9 > health_config_.odom_timeout_sec) {
+    const double interval_sec = static_cast<double>(interval_ns) / 1e9;
+    if (before->first <= odometry_segment_floor_ns_ ||
+        interval_sec > health_config_.odom_timeout_sec ||
+        !diesel::localization::within_motion_bounds(
+            diesel::localization::pose_motion(before->second, after->second), interval_sec,
+            odometry_motion_config_)) {
         return false;
     }
     const double ratio = static_cast<double>(stamp_ns - before->first) / interval_ns;
@@ -1308,8 +1499,41 @@ void LocalizationNode::match_pending_clouds_locked(std::chrono::steady_clock::ti
     }
 }
 
+void LocalizationNode::record_registration_attempt_locked(
+    const diesel::localization::RegistrationSample& sample, std::size_t target_points,
+    const diesel::localization::PoseMotion& innovation, const char* reason) {
+    registration_attempt_ = RegistrationDiagnostic{sample,
+                                                   replay_epoch_,
+                                                   relocalization_epoch_,
+                                                   last_odom_ns_,
+                                                   trusted_correction_.metadata.sample.stamp_ns,
+                                                   target_points,
+                                                   innovation,
+                                                   reason};
+    RCLCPP_DEBUG(get_logger(),
+                 "registration: epoch=%llu request=%llu source=lidar cloud_ns=%lld odom_ns=%lld "
+                 "trusted_ns=%lld delta_m=%.4f delta_rad=%.4f points=%zu/%zu residual_m=%.4f "
+                 "inlier_ratio=%.4f weak_dofs=%d reason=%s",
+                 static_cast<unsigned long long>(replay_epoch_),
+                 static_cast<unsigned long long>(relocalization_epoch_),
+                 static_cast<long long>(sample.stamp_ns), static_cast<long long>(last_odom_ns_),
+                 static_cast<long long>(registration_attempt_->trusted_stamp_ns),
+                 innovation.translation_m, innovation.rotation_rad, sample.source_points,
+                 target_points, sample.mean_residual_m, sample.inlier_ratio,
+                 sample.unobservable_count, reason);
+}
+
+void LocalizationNode::reject_registration_locked(const char* reason) {
+    // Only distinct, consumed cloud frames call this function. A second rejection ends the hold.
+    consecutive_registration_rejections_ =
+        std::min(consecutive_registration_rejections_ + 1, kConsecutiveRejectionsWithoutTrust);
+    registration_rejection_reason_ = reason;
+    last_registration_accepted_ = false;
+}
+
 void LocalizationNode::on_align_timer() {
-    if (policy_ == diesel::localization::PoseSourcePolicy::kExternal) {
+    if (policy_ == diesel::localization::PoseSourcePolicy::kExternal ||
+        !lidar_backend_error_.empty()) {
         return;
     }
 
@@ -1325,12 +1549,14 @@ void LocalizationNode::on_align_timer() {
     // 掩码会给出与下游对不上的结论（审计 L15）。同样在放锁前快照。
     Eigen::Vector3d map_to_odom_origin = Eigen::Vector3d::Zero();
     std::int64_t stamp_ns = 0;
-    // 人工重定位注入的是完整先验位姿，此时不该做方向约束——用户明确要的就是这一帧的解。
+    // 人工种子指定全局方向。预热仍分析几何可观性，校正不投影到旧跟踪方向。
     bool relocalizing = false;
+    bool tracking_lidar = false;
     std::uint64_t external_epoch = 0;
     std::uint64_t relocalization_epoch = 0;
     std::uint64_t tf_fault_epoch = 0;
     std::uint64_t replay_epoch = 0;
+    std::uint64_t odometry_epoch = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto now_ns = synchronize_clock_locked();
@@ -1340,7 +1566,8 @@ void LocalizationNode::on_align_timer() {
             return;
         }
         stamp_ns = matched_cloud_->cloud.stamp_ns;
-        if (stamp_ns <= last_relocalize_request_ns_ || stamp_ns <= last_valid_ns_) {
+        if (stamp_ns <= last_relocalize_request_ns_ ||
+            stamp_ns <= trusted_correction_.metadata.sample.stamp_ns) {
             matched_cloud_.reset();
             return;
         }
@@ -1372,7 +1599,8 @@ void LocalizationNode::on_align_timer() {
             sample.source_points = source_size;
             constexpr const char* reason = "insufficient GICP input points";
             update_lidar_health_locked(sample, now_ns, reason);
-            last_registration_accepted_ = false;
+            reject_registration_locked(reason);
+            record_registration_attempt_locked(sample, target_size, {}, reason);
             if (!health_.ever_ok()) {
                 if (health_status_.state == diesel::localization::HealthState::kLost) {
                     record_initialization_failure_locked(health_status_.reason);
@@ -1386,13 +1614,16 @@ void LocalizationNode::on_align_timer() {
         relocalization_epoch = relocalization_epoch_;
         tf_fault_epoch = tf_fault_epoch_;
         replay_epoch = replay_epoch_;
+        odometry_epoch = odometry_continuity_epoch_;
         cloud = *matched_cloud.cloud.points;
         frame_profile = matched_cloud.cloud.profile;
         odom_to_base_at_cloud = matched_cloud.odom_to_base;
-        map_to_odom_origin = map_to_odom_.translation();
+        map_to_odom_origin = alignment_seed_.translation();
         relocalizing = pending_relocalization_.has_value();
+        tracking_lidar = health_.ever_ok() && trusted_correction_.metadata.source ==
+                                                  diesel::localization::PoseSource::kSentryLidar;
         // D78: 人工种子在请求时刻锚定，随后按云戳的里程计传播。
-        guess = map_to_odom_ * odom_to_base_at_cloud;
+        guess = alignment_seed_ * odom_to_base_at_cloud;
     }
 
     const auto profile_align_begin = std::chrono::steady_clock::now();
@@ -1402,9 +1633,10 @@ void LocalizationNode::on_align_timer() {
     const double align_ms =
         std::chrono::duration<double, std::milli>(profile_align_end - profile_align_begin).count();
     // D72：接纳使用降级质量边界；OK 边界、点数和可观性仍由健康监视器判定。
-    const bool usable_solution = result.converged &&
-                                 diesel::localization::is_finite(result.transform) &&
-                                 std::isfinite(result.fitness);
+    const bool usable_solution =
+        result.converged && diesel::localization::is_finite(result.transform) &&
+        diesel::localization::is_finite(result.transform * odom_to_base_at_cloud.inverse()) &&
+        std::isfinite(result.fitness);
     const bool usable_residual =
         std::isfinite(result.mean_residual_m) && result.mean_residual_m >= 0.0;
     const bool usable_ratio = std::isfinite(result.inlier_ratio) && result.inlier_ratio > 0.0 &&
@@ -1422,7 +1654,7 @@ void LocalizationNode::on_align_timer() {
     // 视野一裁就可能只剩两三个方向真有约束。这里在收敛位姿上建信息矩阵并做特征分解，
     // 后面只把修正量投影到可观子空间，不可观方向继续由里程计外推承担。
     diesel::localization_map::ObservabilityReport observability;
-    const bool observability_enabled = observability_ratio_threshold_ > 0.0 && !relocalizing &&
+    const bool observability_enabled = observability_ratio_threshold_ > 0.0 &&
                                        map_index_ != nullptr && map_normals_ != nullptr &&
                                        admissible;
     if (observability_enabled) {
@@ -1469,13 +1701,32 @@ void LocalizationNode::on_align_timer() {
     }
     if (external_epoch != external_correction_epoch_ ||
         relocalization_epoch != relocalization_epoch_ || tf_fault_epoch != tf_fault_epoch_ ||
-        replay_epoch != replay_epoch_) {
+        replay_epoch != replay_epoch_ || odometry_epoch != odometry_continuity_epoch_) {
         // 外部接管、人工重定位或 TF 故障之前启动的配准，不得改写校正、预热或质量。
         return;
     }
+    if (has_current_external_correction_ &&
+        health_.state() != diesel::localization::HealthState::kLost) {
+        // Return from external pose through LiDAR's own consecutive qualifying registrations.
+        has_current_external_correction_ = false;
+        health_.reset();
+    }
     diesel::localization::RegistrationSample sample;
     sample.stamp_ns = stamp_ns;
-    sample.valid = admissible;
+    const auto innovation = usable_solution
+                                ? diesel::localization::pose_motion(guess, result.transform)
+                                : diesel::localization::PoseMotion{};
+    const bool innovation_ok =
+        !tracking_lidar ||
+        (innovation.translation_m <= max_registration_innovation_.translation_m &&
+         innovation.rotation_rad <= max_registration_innovation_.rotation_rad);
+    const bool fresh = static_cast<double>(std::max(now_ns, last_odom_ns_) - stamp_ns) / 1e9 <=
+                       max_extrapolation_sec_;
+    const char* rejection = !admissible      ? "registration rejected"
+                            : !innovation_ok ? "registration innovation outside bounds"
+                            : !fresh         ? "registration measurement stale"
+                                             : nullptr;
+    sample.valid = rejection == nullptr;
     sample.mean_residual_m = result.mean_residual_m;
     sample.inlier_ratio = result.inlier_ratio;
     sample.fitness = result.fitness;
@@ -1486,14 +1737,28 @@ void LocalizationNode::on_align_timer() {
     const bool initializing = !health_.ever_ok();
     const auto previous_health_state = health_status_.state;
     std::optional<diesel::localization::RegistrationQuality> quality;
-    update_lidar_health_locked(sample, now_ns, "registration rejected",
+    update_lidar_health_locked(sample, now_ns, rejection ? rejection : "registration rejected",
                                initializing ? &quality : nullptr);
+    if (rejection) {
+        reject_registration_locked(rejection);
+        if (admissible) {
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                                 "%s: cloud_ns=%lld delta_m=%.4f delta_rad=%.4f", rejection,
+                                 static_cast<long long>(stamp_ns), innovation.translation_m,
+                                 innovation.rotation_rad);
+        }
+    }
+    record_registration_attempt_locked(sample, map_.cloud.size(), innovation,
+                                       rejection ? rejection
+                                       : quality && !quality->good()
+                                           ? "below warmup quality bounds"
+                                           : health_status_.reason.c_str());
     if (initializing) {
         initialization_registration_detail_.clear();
         const bool below_warmup_bounds = quality && !quality->good();
-        if (!admissible) {
+        if (rejection) {
             std::ostringstream detail;
-            detail << "registration rejected";
+            detail << rejection;
             if (!usable_solution) {
                 detail << ", no converged finite solution with finite fitness";
             } else {
@@ -1516,13 +1781,12 @@ void LocalizationNode::on_align_timer() {
             initialization_registration_detail_ =
                 startup_quality_failure(sample, *quality, health_config_);
         }
-        if (admissible && !observability_enabled) {
+        if (sample.valid && !observability_enabled) {
             if (!initialization_registration_detail_.empty()) {
                 initialization_registration_detail_ += ", ";
             }
             initialization_registration_detail_ +=
-                relocalizing ? "observability unassessed (manual seed)"
-                             : "observability unassessed (analysis unavailable or disabled)";
+                "observability unassessed (analysis unavailable or disabled)";
         }
         if (below_warmup_bounds &&
             previous_health_state == diesel::localization::HealthState::kInitializing &&
@@ -1530,7 +1794,7 @@ void LocalizationNode::on_align_timer() {
             RCLCPP_WARN(get_logger(), "%s, 预热 %d/%d: %s", health_status_.reason.c_str(),
                         health_.consecutive_good_frames(), health_config_.warmup_frames,
                         initialization_registration_detail_.c_str());
-        } else if (!admissible || below_warmup_bounds) {
+        } else if (rejection || below_warmup_bounds) {
             RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "预热 %d/%d: %s",
                                  health_.consecutive_good_frames(), health_config_.warmup_frames,
                                  initialization_registration_detail_.c_str());
@@ -1553,8 +1817,10 @@ void LocalizationNode::on_align_timer() {
 
     // LOST 粘滞：只有人工重定位 reset 后才重新接受配准结果。
     last_registration_accepted_ = false;
-    if (health_status_.state != diesel::localization::HealthState::kLost && admissible) {
-        if (observability_enabled) {
+    if (health_status_.state != diesel::localization::HealthState::kLost && sample.valid &&
+        (!initializing || (quality && quality->good()))) {
+        const bool project = observability_enabled && !relocalizing;
+        if (project) {
             // 只投影「配准相对 guess 的修正量」，不可观方向保持 guess 里的里程计外推
             // （decision.md D62）。父提交投影的是 `result.transform * map_to_base_⁻¹`，
             // 而 map_to_base_ 是上一轮的值，两者之差含整段里程计传播 D = O_prev⁻¹·O_cur，
@@ -1569,44 +1835,148 @@ void LocalizationNode::on_align_timer() {
             // 只平滑 map -> odom（D24）：量测由几何修正后的位姿换算而来，输出再与当前
             // 里程计合回 map -> base，所以 TF 频率与坐标系语义都不变。
             const Eigen::Isometry3d measurement = map_to_base_ * odom_to_base_at_cloud.inverse();
-            map_to_odom_ =
-                observability_enabled
-                    ? pose_filter_.update_in_basis(measurement, observability.eigenvectors,
-                                                   observability.observable, map_to_odom_origin)
-                    : pose_filter_.update(measurement);
-            map_to_base_ = map_to_odom_ * odom_to_base_at_cloud;
+            alignment_seed_ =
+                project ? pose_filter_.update_in_basis(measurement, observability.eigenvectors,
+                                                       observability.observable, map_to_odom_origin)
+                        : pose_filter_.update(measurement);
+            map_to_base_ = alignment_seed_ * odom_to_base_at_cloud;
         } else {
-            map_to_odom_ = map_to_base_ * odom_to_base_at_cloud.inverse();
+            alignment_seed_ = map_to_base_ * odom_to_base_at_cloud.inverse();
         }
-        // 校正值、其来源及质量、有效时间和配准 TF 戳在同一临界区提交（D73）。
-        accepted_correction_ =
+        if (!health_.ever_ok()) {
+            return; // Warmup candidates may seed the next attempt, never state or TF.
+        }
+        // 校正值、同戳里程计、来源和全部代际在同一临界区提交（D73/D96）。
+        CorrectionMetadata metadata =
             CorrectionMetadata{diesel::localization::PoseSource::kSentryLidar, sample};
         if (observability_enabled) {
-            accepted_correction_.observable = observability.observable;
-            accepted_correction_.unobservable_fraction =
-                observability.unobservable_axis_fractions();
+            metadata.observable = observability.observable;
+            metadata.unobservable_fraction = observability.unobservable_axis_fractions();
         }
+        trusted_correction_ = {
+            metadata, map_to_base_,  alignment_seed_,       odom_to_base_at_cloud,
+            now_ns,   replay_epoch_, relocalization_epoch_, odometry_continuity_epoch_};
         last_registration_accepted_ = true;
-        correction_tf_stamp_ns_ = stamp_ns;
-        last_valid_ns_ = stamp_ns;
+        consecutive_registration_rejections_ = 0;
+        registration_rejection_reason_.clear();
+        odometry_continuity_reason_.clear();
         has_current_external_correction_ = false;
         pending_relocalization_.reset();
     }
 }
 
+diesel::localization::PoseSource LocalizationNode::select_source_locked(std::int64_t now_ns) const {
+    return diesel::localization::select_pose_source(
+        policy_, lidar_available_locked(now_ns),
+        has_current_external_correction_ && external_stamp_is_fresh(last_external_ns_, now_ns));
+}
+
+LocalizationNode::OutputDecision
+LocalizationNode::output_decision_locked(std::int64_t now_ns) const {
+    using diesel::localization::HealthState;
+    using diesel::localization::PoseSource;
+    const auto& correction = trusted_correction_;
+    const auto source = select_source_locked(now_ns);
+    OutputDecision output{
+        health_status_.state, source, false, false, 0, correction.metadata.sample.stamp_ns,
+        health_status_.reason};
+    const auto invalidate = [&output](HealthState state, const std::string& reason) {
+        output.state = state;
+        output.reason = reason;
+    };
+    if (!has_map_) {
+        invalidate(HealthState::kLost,
+                   "map unavailable: " +
+                       (map_error_.empty() ? std::string("unknown") : map_error_));
+        return output;
+    }
+    const bool external = source == PoseSource::kExternalOdom;
+    if (!external && policy_ != diesel::localization::PoseSourcePolicy::kExternal &&
+        !lidar_backend_error_.empty()) {
+        invalidate(HealthState::kLost, lidar_backend_error_);
+        return output;
+    }
+    if (replay_waiting_for_external_after_forward_jump_) {
+        invalidate(HealthState::kLost,
+                   "external pose stale: node clock discontinuity or rate mismatch");
+        return output;
+    }
+    if (!has_odom_ && !external && replay_previous_odom_measurement_ns_ > 0 &&
+        tf_failure_reason_locked().empty()) {
+        invalidate(HealthState::kLost, "odometry stale: node clock discontinuity or rate mismatch");
+        return output;
+    }
+    if (health_status_.state == HealthState::kInitializing ||
+        health_status_.state == HealthState::kLost) {
+        return output;
+    }
+    if (correction.metadata.source == PoseSource::kExternalOdom && !external) {
+        invalidate(source == PoseSource::kSentryLidar ? HealthState::kInitializing
+                                                      : HealthState::kLost,
+                   source == PoseSource::kSentryLidar ? "waiting for trusted lidar correction"
+                                                      : "external pose stale");
+        return output;
+    }
+    const bool same_generation = correction.replay_epoch == replay_epoch_ &&
+                                 correction.relocalization_epoch == relocalization_epoch_;
+    if (!same_generation || output.correction_stamp_ns <= 0) {
+        invalidate(HealthState::kInitializing, "waiting for trusted correction");
+        return output;
+    }
+    const bool current_odometry = has_odom_ && last_odom_ns_ > odometry_segment_floor_ns_ &&
+                                  correction.odometry_epoch == odometry_continuity_epoch_ &&
+                                  odometry_tf_error_.empty() &&
+                                  !health_.odometry_stale(now_ns, last_odom_ns_);
+    if (external) {
+        output.pose_valid = true;
+        output.pose = correction.map_to_base;
+        output.pose_stamp_ns = output.correction_stamp_ns;
+        output.publish_tf = correction.odom_to_base.has_value() && current_odometry;
+        return output;
+    }
+    const std::string tf_error = tf_failure_reason_locked();
+    if (!tf_error.empty()) {
+        invalidate(HealthState::kLost, tf_error);
+    } else if (!current_odometry || !correction.odom_to_base) {
+        invalidate(HealthState::kLost, odometry_continuity_reason_.empty()
+                                           ? "waiting for fresh odometry"
+                                           : odometry_continuity_reason_);
+    } else if (health_.registration_timed_out(now_ns)) {
+        invalidate(HealthState::kLost, "no valid registration");
+    } else if (static_cast<double>(std::max(now_ns, last_odom_ns_) - output.correction_stamp_ns) /
+                   1e9 >
+               max_extrapolation_sec_) {
+        invalidate(HealthState::kDegraded, "trusted correction extrapolation expired");
+    } else if (consecutive_registration_rejections_ >= kConsecutiveRejectionsWithoutTrust) {
+        invalidate(HealthState::kDegraded,
+                   "consecutive untrusted registrations: " + registration_rejection_reason_);
+    } else if (!diesel::localization::within_motion_bounds(
+                   diesel::localization::pose_motion(*correction.odom_to_base, odom_to_base_),
+                   static_cast<double>(last_odom_ns_ - output.correction_stamp_ns) / 1e9,
+                   odometry_motion_config_)) {
+        invalidate(HealthState::kDegraded, "odometry outside trusted correction motion bounds");
+    } else {
+        output.source = PoseSource::kSentryLidar;
+        output.pose = correction.map_to_odom * odom_to_base_;
+        if (diesel::localization::is_finite(output.pose)) {
+            output.pose_valid = true;
+            output.publish_tf = true;
+            output.pose_stamp_ns = last_odom_ns_;
+        } else {
+            invalidate(HealthState::kLost, "non-finite corrected odometry");
+        }
+    }
+    return output;
+}
+
 void LocalizationNode::publish_state() {
     std::lock_guard<std::mutex> lock(mutex_);
     const std::int64_t now_ns = synchronize_clock_locked();
-    // 位姿源每拍重算（decision.md D38）：`select_pose_source()` 回答的是「此刻哪条源可用」，
-    // 不是「历史上谁接管过」。父提交只在收到外部位姿时改一次 active_source_，雷达恢复后
-    // 也翻不回来，`pose_source: auto` 于是退化成「谁先到谁永久接管」。
+    // Reassess health prerequisites at the current ROS time. The output gate itself is read-only.
     const bool lidar_available = lidar_available_locked(now_ns);
-    const bool external_available = external_stamp_is_fresh(last_external_ns_, now_ns);
     const std::string tf_error = tf_failure_reason_locked();
-    active_source_ =
-        diesel::localization::select_pose_source(policy_, lidar_available, external_available);
-    const bool check_lidar_health =
-        active_source_ != diesel::localization::PoseSource::kExternalOdom;
+    const auto source = select_source_locked(now_ns);
+    const bool check_lidar_health = source != diesel::localization::PoseSource::kExternalOdom;
     std::string startup_wait;
     if (!health_.ever_ok() && check_lidar_health) {
         if (policy_ == diesel::localization::PoseSourcePolicy::kExternal) {
@@ -1627,10 +1997,14 @@ void LocalizationNode::publish_state() {
             "map unavailable: " + (map_error_.empty() ? std::string("unknown") : map_error_),
             now_ns);
         prerequisite_reason = health_status_.reason;
-    } else if (active_source_ == diesel::localization::PoseSource::kUnknown &&
+    } else if (source == diesel::localization::PoseSource::kUnknown &&
                has_current_external_correction_) {
         expire_external_pose_locked(now_ns);
         prerequisite_reason = health_status_.reason;
+    } else if (!lidar_backend_error_.empty() && check_lidar_health &&
+               policy_ != diesel::localization::PoseSourcePolicy::kExternal) {
+        // Leave independent external warmup available when the LiDAR backend cannot start.
+        prerequisite_reason = lidar_backend_error_;
     } else if (check_lidar_health && !tf_error.empty()) {
         // D80：故障独立留存，未恢复路优先于断流；健康状态仍按首次成功前后区分恢复。
         health_status_ = health_.enter_lost(tf_error, now_ns);
@@ -1654,7 +2028,8 @@ void LocalizationNode::publish_state() {
     } else if (check_lidar_health && health_.registration_timed_out(now_ns)) {
         // 即使点云与里程计仍到达，无新配准结果时也必须检查接纳截止（D82）。
         health_status_ = health_.enter_lost("no valid registration", now_ns);
-    } else if (check_lidar_health && has_odom_ && !lidar_available) {
+    } else if (check_lidar_health && has_odom_ && !lidar_available &&
+               health_status_.reason != "point cloud timeout") {
         // 短点云断流先降级；实际配准拒绝与点云缺失分别报告（D82）。
         diesel::localization::RegistrationSample sample;
         sample.stamp_ns = now_ns;
@@ -1669,92 +2044,93 @@ void LocalizationNode::publish_state() {
         prerequisite_reason = "waiting for odometry at relocalization request";
     }
     update_initialization_diagnostics_locked(prerequisite_reason);
+    const auto output = output_decision_locked(now_ns);
 
     diesel::localization::Pose3D pose;
     pose.parent_frame = map_frame_;
     pose.child_frame = base_frame_;
-    pose.transform = active_source_ == diesel::localization::PoseSource::kExternalOdom
-                         ? map_to_base_
-                         : map_to_odom_ * odom_to_base_;
+    pose.transform = map_to_base_;
+    if (output.pose_valid) {
+        pose.transform = output.pose;
+    } else if (trusted_correction_.metadata.source ==
+               diesel::localization::PoseSource::kSentryLidar) {
+        pose.transform = trusted_correction_.map_to_base;
+    } else if (!pending_relocalization_ &&
+               output.source != diesel::localization::PoseSource::kExternalOdom) {
+        pose.transform = alignment_seed_ * odom_to_base_;
+    }
     if (has_odom_ && pending_relocalization_ && !pending_relocalization_->anchored) {
         // B1 的人工初值诊断仍可读；在请求时刻配对前只有种子，不作运动外推或可信 TF。
         pose.transform = pending_relocalization_->map_to_base_at_request;
     }
 
     diesel::localization::HealthStatus status = health_status_;
+    status.state = output.state;
+    status.reason = output.reason;
     if (!tf_error.empty() && prerequisite_reason == tf_error) {
         // 公共原因显示仍在故障的路；健康监视器保留首发原因及 LOST 粘滞。
         status.reason = tf_error;
-    } else if (status.state == diesel::localization::HealthState::kInitializing) {
+    } else if (health_status_.state == diesel::localization::HealthState::kInitializing &&
+               status.state == diesel::localization::HealthState::kInitializing) {
         status.reason = initialization_current_reason_;
     }
-    if (has_map_ && replay_waiting_for_external_after_forward_jump_) {
-        // 纯外部位姿模式要等到本段实际接纳外部输入，内部仍按启动契约预热。
-        status.state = diesel::localization::HealthState::kLost;
-        status.reason = "external pose stale: node clock discontinuity or rate mismatch";
-    } else if (has_map_ && tf_error.empty() && !has_odom_ && !external_available &&
-               replay_previous_odom_measurement_ns_ > 0) {
-        // 用户裁决：前跳后没有新段有效输入时，公开 F3 的确定故障归因。内部仍是新段
-        // 的启动状态，首个有效新段输入进入正常预热；没有旧校正或旧里程计可用。
-        status.state = diesel::localization::HealthState::kLost;
-        status.reason = "odometry stale: node clock discontinuity or rate mismatch";
-    }
-    status.age_sec = last_valid_ns_ > 0 ? static_cast<double>(now_ns - last_valid_ns_) / 1e9 : 0.0;
-    if (status.state == diesel::localization::HealthState::kLost) {
+    status.age_sec =
+        output.correction_stamp_ns > 0
+            ? static_cast<double>(std::max<std::int64_t>(0, now_ns - output.correction_stamp_ns)) /
+                  1e9
+            : 0.0;
+    if (!output.pose_valid) {
         status.confidence = 0.0;
     }
     // 协方差与位姿一起发（decision.md D43 / 审计 L7）。只有「这一拍真的有一帧带质量的配准、
     // 且位姿允许被下游消费」时才填实测值；外部位姿源与 INITIALIZING/LOST 都如实声明
     // 「不知道有多好」，而不是退回 0 方差假装绝对准确。
     PoseUncertainty uncertainty;
+    const auto& metadata = trusted_correction_.metadata;
     uncertainty.has_registration_quality =
-        active_source_ != diesel::localization::PoseSource::kExternalOdom &&
-        last_registration_accepted_ &&
-        accepted_correction_.source == diesel::localization::PoseSource::kSentryLidar &&
-        accepted_correction_.sample.valid && accepted_correction_.sample.has_registration_quality &&
-        (status.state == diesel::localization::HealthState::kOk ||
-         status.state == diesel::localization::HealthState::kDegraded);
-    uncertainty.mean_residual_m = accepted_correction_.sample.mean_residual_m;
-    uncertainty.inlier_ratio = accepted_correction_.sample.inlier_ratio;
-    uncertainty.unobservable_fraction = accepted_correction_.unobservable_fraction;
+        output.pose_valid && lidar_available && last_registration_accepted_ &&
+        metadata.source == diesel::localization::PoseSource::kSentryLidar && metadata.sample.valid;
+    uncertainty.mean_residual_m = metadata.sample.mean_residual_m;
+    uncertainty.inlier_ratio = metadata.sample.inlier_ratio;
+    uncertainty.unobservable_fraction = metadata.unobservable_fraction;
     uncertainty.unobservable_scale = unobservable_noise_scale_;
     if (using_sim_time_ && clock_jump_notifications_.load() != observed_clock_notifications_) {
         return; // 跳变开始后，下一拍必须先隔离旧代际。
     }
-    state_pub_->publish(to_msg_state(status, pose, active_source_, now_ns, uncertainty));
+    RCLCPP_DEBUG(get_logger(),
+                 "pose output: epoch=%llu request=%llu source=%s pose_ns=%lld odom_ns=%lld "
+                 "trusted_ns=%lld valid=%d tf=%d reason=%s",
+                 static_cast<unsigned long long>(replay_epoch_),
+                 static_cast<unsigned long long>(relocalization_epoch_),
+                 diesel::localization::to_string(output.source),
+                 static_cast<long long>(output.pose_stamp_ns),
+                 static_cast<long long>(last_odom_ns_),
+                 static_cast<long long>(output.correction_stamp_ns), output.pose_valid,
+                 output.publish_tf, status.reason.c_str());
+    if (!diesel::localization::is_finite(pose.transform)) {
+        pose.transform.setIdentity();
+    }
+    state_pub_->publish(
+        to_msg_state(status, pose, output.source, now_ns, uncertainty, output.pose_valid));
     last_state_published_ros_ns_ = now_ns;
     last_state_published_steady_ns_ = steady_now_ns();
+    last_state_pose_measurement_ns_ = output.pose_valid ? output.pose_stamp_ns : 0;
+    last_output_reason_ = status.reason;
 }
 
 void LocalizationNode::publish_tf() {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto now_ns = synchronize_clock_locked();
-    // 只放行 OK / DEGRADED（decision.md D36）：闸门原来写成「非 LOST」，等于把
-    // `INITIALIZING` 也算成可信——可那时还没有任何一帧配准证据，发出去的
-    // `map → odom` 只能是构造时那个恒等矩阵。README 健康契约要求「LOST 停发」，
-    // 而这里比它更紧：只有被配准证明过的状态才允许发布。
-    const diesel::localization::HealthState state = health_status_.state;
-    if ((state != diesel::localization::HealthState::kOk &&
-         state != diesel::localization::HealthState::kDegraded) ||
-        !has_map_ || !has_odom_ || correction_tf_stamp_ns_ == 0 || !odometry_tf_error_.empty() ||
-        (active_source_ != diesel::localization::PoseSource::kExternalOdom &&
-         !cloud_tf_error_.empty())) {
-        return;
-    }
-    if (accepted_correction_.source == diesel::localization::PoseSource::kExternalOdom) {
-        if (!external_stamp_is_fresh(correction_tf_stamp_ns_, now_ns)) {
-            return;
-        }
-    } else if (health_.registration_timed_out(now_ns)) {
-        // 发布定时器可能先于状态定时器在截止时刻执行，仍应立即停止旧校正 TF。
+    const auto output = output_decision_locked(now_ns);
+    if (!output.publish_tf) {
         return;
     }
     geometry_msgs::msg::TransformStamped message;
     // 使用当前校正值的量测戳，即接纳雷达云或具有同戳里程计的外部量测（D75）。
-    message.header.stamp = rclcpp::Time(correction_tf_stamp_ns_, RCL_ROS_TIME);
+    message.header.stamp = rclcpp::Time(output.correction_stamp_ns, RCL_ROS_TIME);
     message.header.frame_id = map_frame_;
     message.child_frame_id = odom_frame_;
-    const Eigen::Isometry3d& transform = map_to_odom_;
+    const Eigen::Isometry3d& transform = trusted_correction_.map_to_odom;
     message.transform.translation.x = transform.translation().x();
     message.transform.translation.y = transform.translation().y();
     message.transform.translation.z = transform.translation().z();
@@ -1769,7 +2145,7 @@ void LocalizationNode::publish_tf() {
     tf_broadcaster_->sendTransform(message);
     last_tf_published_ros_ns_ = now_ns;
     last_tf_published_steady_ns_ = steady_now_ns();
-    last_tf_measurement_ns_ = correction_tf_stamp_ns_;
+    last_tf_measurement_ns_ = output.correction_stamp_ns;
     ++tf_published_;
 }
 
@@ -1792,6 +2168,7 @@ LocalizationNode::Diagnostics LocalizationNode::diagnostics() {
     snapshot.last_cloud_processed_steady_ns = last_cloud_processed_steady_ns_;
     snapshot.last_state_published_ros_ns = last_state_published_ros_ns_;
     snapshot.last_state_published_steady_ns = last_state_published_steady_ns_;
+    snapshot.last_state_pose_measurement_ns = last_state_pose_measurement_ns_;
     snapshot.last_tf_published_ros_ns = last_tf_published_ros_ns_;
     snapshot.last_tf_published_steady_ns = last_tf_published_steady_ns_;
     snapshot.last_tf_measurement_ns = last_tf_measurement_ns_;
@@ -1808,8 +2185,12 @@ LocalizationNode::Diagnostics LocalizationNode::diagnostics() {
     snapshot.profile_window = profile_;
     snapshot.tf_published = tf_published_;
     snapshot.skipped_pcd_lines = skipped_pcd_lines_;
-    snapshot.accepted_correction = accepted_correction_;
+    snapshot.accepted_correction = trusted_correction_.metadata;
+    snapshot.correction_accepted_ros_ns = trusted_correction_.accepted_ns;
     snapshot.last_registration_accepted = last_registration_accepted_;
+    snapshot.registration_attempt = registration_attempt_;
+    snapshot.odometry_continuity_reason = odometry_continuity_reason_;
+    snapshot.output_reason = last_output_reason_;
     snapshot.initialization_first_failure = initialization_first_failure_;
     snapshot.initialization_registration_detail = initialization_registration_detail_;
     snapshot.initialization_current_reason = initialization_current_reason_;
@@ -1928,11 +2309,14 @@ void LocalizationNode::on_relocalize(
         initialization_current_reason_ = health_status_.reason;
         initialization_measurement_wait_.clear();
         initialization_registration_detail_.clear();
-        last_valid_ns_ = 0;
         last_external_ns_ = 0;
         has_current_external_correction_ = false;
-        accepted_correction_ = CorrectionMetadata{};
-        correction_tf_stamp_ns_ = 0;
+        trusted_correction_ = TrustedCorrection{};
+        registration_attempt_.reset();
+        consecutive_registration_rejections_ = 0;
+        registration_rejection_reason_.clear();
+        odometry_motion_window_.clear();
+        odometry_continuity_reason_.clear();
         last_registration_accepted_ = false;
         map_to_base_ = initial;
         // 清除上一代滤波历史。临时估计不参与配准/TF；同戳锚定时重新硬切到真实初始校正。
