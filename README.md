@@ -28,6 +28,10 @@ ros2 launch diesel_localization_bringup localization.launch.py \
   map_manifest:=/path/to/map/manifest.yaml
 ```
 
+Issue #31 调整了 C++ `LocalizationNode::Diagnostics` 的布局和 `to_msg_state()` 的签名。
+升级时在干净的 colcon 工作空间重编定位库及直接调用它的 C++ 包，运行时加载同一工作空间的安装环境。
+ROS 话题和服务的消息字段保持兼容。
+
 ## 无实车验证
 
 本仓**不内置**合成仿真与离线建图工具（2026-10-27 移出，见 `decision.md` D16）。
@@ -42,10 +46,8 @@ ros2 bag play <recorded_bag> --clock
 
 - 需要已知初值时，向 `/localization/relocalize` 注入 `map → base_frame`，观察状态机是否
   回到 `INITIALIZING` 并收敛到 `OK`。
-- 本仓 `localization.launch.py` 在 launch 仍运行且未请求关闭该进程时，对定位进程的退出
-  （包括退出码 0 的正常退出）延时 2 s 重启；launch 关闭或该进程收到关闭请求时不重启。进程退出期间没有定位状态发布，
-  下游必须检查新鲜度。新进程从无效定位状态开始，按所配置的位姿源契约恢复状态与 TF。
-  通过其他 launch 或直接执行节点的装配需自行负责进程重启。
+- 进程退出期间没有定位状态发布，下游必须检查新鲜度。新进程按配置的位姿源契约恢复状态与 TF。
+  本仓的重启规则见「接口」中的启动策略。其他装配入口自行管理定位进程的恢复。
 - 建图与地图验证在**本仓之外**完成；本仓只消费符合 `manifest.yaml` 契约的地图（见「地图」）。
 - CI 只断言「可构建 + 可执行文件安装位置 + launch 参数可解析 + `colcon test` 通过」，
   **不对定位精度作断言**——精度验收在两处：实车录制包，与下游仿真仓 `diesel_simulation`
@@ -297,7 +299,7 @@ header，调用方须确认地图原点、参考点和单位。有限非零四�
 | `odom_max_angular_speed_radps` | `12.6` | 连续性保护的车体最短弧角速度上界（rad/s） |
 | `odom_translation_slack_m` | `0.05` | 每项连续性判据外加的平移量测容差（m） |
 | `odom_rotation_slack_rad` | `0.12` | 每项连续性判据外加的转角量测容差（rad） |
-| `odom_motion_window_sec` | `0.4` | 积累计步和转角的滚动连续性窗口（s） |
+| `odom_motion_window_sec` | `0.4` | 累计路程和转角的滚动连续性窗口（s） |
 | `max_extrapolation_sec` | `0.5` | 雷达校正量测允许合成当前位姿的最长时间（s），同时要求输入新鲜且未失锁 |
 | `max_registration_translation_m` | `0.75` | 稳态配准相对预测的平移变化上界（m） |
 | `max_registration_rotation_rad` | `0.6` | 稳态配准相对预测的最短弧转角上界（rad） |
