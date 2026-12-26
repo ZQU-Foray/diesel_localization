@@ -39,7 +39,7 @@
 ├── contracts.sha256               msg/srv/action 接口指纹快照，CI `contract-lock` 依此校验
 ├── .github/
 │   └── workflows/
-│       └── ci.yml                 CI 作业定义（11 个：布局/门禁/lint/构建 ON/构建 OFF，清单以此文件为准）
+│       └── ci.yml                 定位专属门禁、公共 lint 与 ROS 2 构建入口（作业清单以此文件为准）
 │
 ├── scripts/                       CI 门禁脚本（仓级；仅标准库，不引入包依赖）
 │   └── ci/
