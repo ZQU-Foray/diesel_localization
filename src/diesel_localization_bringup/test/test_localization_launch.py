@@ -111,6 +111,29 @@ class LocalizationLaunchTest(unittest.TestCase):
                             actual_type = type(actual[parameter])
                             self.assertIs(actual_type, type(value), parameter)
 
+    def test_only_localization_process_respawns(self):
+        """检查实际 launch 传给两个 Node 的进程监管参数。"""
+        with patch.object(
+            Node, "__init__", autospec=True, side_effect=Node.__init__
+        ) as node_init:
+            result, received = self._run_launch("/diesel/test_robot")
+
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            set(received),
+            {
+                "/diesel/test_robot/diesel_map_server",
+                "/diesel/test_robot/diesel_localization",
+            },
+        )
+        processes = {
+            call.kwargs["executable"]: call.kwargs for call in node_init.call_args_list
+        }
+        self.assertEqual(node_init.call_count, 2)
+        self.assertTrue(processes["localization_node"]["respawn"])
+        self.assertEqual(processes["localization_node"]["respawn_delay"], 2.0)
+        self.assertFalse(processes["map_server_node"].get("respawn", False))
+
     def test_wrong_valid_role_is_traceable_to_actual_yaml(self):
         """结构合法但选错车型时，参数来源仍指向实际读取的 YAML。"""
         expected_role = "sentry.yaml"

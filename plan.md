@@ -416,12 +416,31 @@
     附带产出：`scripts/ci/test_guards.py` 自跑期间被强杀会把探针停在注入态（本仓 2026-12-06
     实测截断过一个 1124 行的测试文件），故自检改为注入前落锚点、启动时归还，见 `decision.md` D65。
 
+- [x] **Issue #18 GICP 稀疏点云故障本地集成**：
+  - [x] 后端输入防线与近邻数选项（D93），实现及回归用例已提交。
+  - [x] 节点参数、跳帧健康状态及重定位/TF 行为（D94），实现及回归用例已提交。
+  - [x] 本仓 launch 进程重启（D95），添加命名空间下的启动构造检查。
+  - [x] PR #29 复核：按 Humble 实现修正 D95 退出/关闭语义，补充最小点数查询的 API 注释；不改运行行为。
+  - [ ] PR #28 合入后同步 `dev`，确认 GitHub Actions 实际执行并通过，再继续合并流程。
+  - [x] 合并前记录（`6afdaae`）：OFF 全量 143 条目，0 失败；本仓 launch 真实进程检查 14/14 通过。
+    ON 全量四轮分别在 L1、L1、Issue #18 重定位用例、L6 各出现 1 条 gtest 失败，
+    后三轮失败窗口实测系统实时时钟前跳。
+  - [x] 基于合入 PR #27 的 `origin/dev`（`61bd20a`）完成集成，沿用 D70/D76/D78 及 A1 的参数加载。
+  - [x] 集成版 `92368ef` 本地验收：PCL ON 为 225 个 colcon 条目（205 个 gtest），
+    OFF 为 214 个 colcon 条目（195 个 gtest），两种构建的 colcon 结果均无错误、失败或跳过。
+    按名结果门禁 ON 通过 3 项，OFF 通过 2 项及按设计跳过 1 项 PCL 专项。
+    安装后的 ROS 启动入口、稀疏输入与重定位链路，以及命名空间下仅定位进程启用重启的构造检查均通过。
+    本轮未重新注入进程崩溃，Gazebo 与实车仍待验证。
+
 - [ ] **P2 可选**：ONNX Runtime CPU 全局重定位（默认 OFF）
   （`diesel_localization_relocalization` 目前是**骨架**：`PlaceLocalizer::estimate()`
   恒返回「ONNX 推理管线尚未实现」，节点对 `MODE_PLACE` 写死拒绝，也没有任何节点引用该库；
   开这个口子时先把推理后端与 `MODE_PLACE` 分支一起做）
 
 ## 当前 Agent State
+
+**NOW（2026-12-22）**：Issue #18 已针对合入 PR #27 的 `origin/dev` 完成本地集成验收，
+构建结果与验证范围见「Issue #18 GICP 稀疏点云故障本地集成」。
 
 - [x] 定位专属 CI 门禁接入已恢复（见 D18），[GitHub Actions 验收](https://github.com/ZQU-Foray/diesel_localization/actions/runs/51025678036)通过。
 - [x] 定位复核 C1：按云戳匹配里程计（D70/D71），返工提交已获独立本地验收 PASS。
@@ -455,6 +474,7 @@
 
 **初轮复核基准（2026-12-16）**为 `dev` @ `ec3da245e0e129b566ba43bf430cdea88eb616b3`。
 实施分支 `fix/localization-audit-20261216` 从更新后的 `dev` @ `5590fb1` 切出。
+
 **M13 / D62 已合并**：可观性投影的两处错——投影对象含整段里程计传播（P0-0）、
 力臂口径不一致（P0-1）——代码 + 单测 + 门禁 + 实链二进制 A/B 全部交付，PR #13 CI 10/10 全绿后合入。
 **M14 的 PR #14 已合入复核基准**，见 `decision.md` D63–D65。M0–M4、M7–M12 完成；

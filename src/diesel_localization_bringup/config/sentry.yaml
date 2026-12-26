@@ -22,6 +22,7 @@ diesel_localization:
     map_voxel_leaf_m: 0.25
     align_max_iterations: 10
     align_max_correspondence_m: 0.50
+    gicp_k_correspondences: 20
     residual_threshold_m: 0.30
     cluster_tolerance_m: 0.30
     min_cluster_size: 5

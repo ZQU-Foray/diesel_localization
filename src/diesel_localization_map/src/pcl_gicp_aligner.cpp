@@ -6,6 +6,7 @@
 #include <pcl/point_types.h>
 #include <pcl/registration/gicp.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -69,6 +70,7 @@ struct PclGicpAligner::Impl {
     const PointCloud* cached_target{nullptr};
     std::size_t cached_target_size{0};
     std::array<float, 4> cached_target_fingerprint{0.0F, 0.0F, 0.0F, 0.0F};
+    int cached_target_k{0};
     PclCloud::Ptr cached_target_pcl;
 };
 
@@ -81,13 +83,38 @@ void PclGicpAligner::set_options(const AlignOptions& options) {
     options_ = options;
 }
 
+std::size_t PclGicpAligner::minimum_input_points() const {
+    const int k = options_.gicp_k_correspondences;
+    return k >= AlignOptions::kMinGicpCorrespondences ? static_cast<std::size_t>(k) : 0;
+}
+
 AlignResult PclGicpAligner::align(const PointCloud& source, const PointCloud& target,
                                   const Eigen::Isometry3d& initial_guess) {
     AlignResult result;
     result.transform = initial_guess;
 
-    if (source.empty() || target.empty()) {
-        result.error = "配准输入点云为空";
+    // PCL GICP 在 source 与 target 上都要估计 k 近邻协方差（#18）。
+    // 直接调用本后端的点云也必须有限；上游 ROS/PCD 路径正常情况下已经过滤。
+    const int k = options_.gicp_k_correspondences;
+    const auto counts = [&]() {
+        return " (source=" + std::to_string(source.size()) +
+               " target=" + std::to_string(target.size()) + " k=" + std::to_string(k) + ")";
+    };
+    if (k < AlignOptions::kMinGicpCorrespondences) {
+        result.error = "GICP invalid correspondence randomness" + counts();
+        return result;
+    }
+    if (source.size() < static_cast<std::size_t>(k) ||
+        target.size() < static_cast<std::size_t>(k)) {
+        result.error = "GICP insufficient points" + counts();
+        return result;
+    }
+    const auto all_finite = [](const PointCloud& cloud) {
+        return std::all_of(cloud.points.begin(), cloud.points.end(),
+                           [](const Eigen::Vector3f& point) { return point.allFinite(); });
+    };
+    if (!all_finite(source) || !all_finite(target)) {
+        result.error = "GICP non-finite input points" + counts();
         return result;
     }
 
@@ -99,27 +126,28 @@ AlignResult PclGicpAligner::align(const PointCloud& source, const PointCloud& ta
     // 而 setInputSource() 会清 input_covariances_，所以逐帧换 source 是安全的——
     // 离线基准里 12 帧不同区域的位姿结果与「每帧新建」逐位相同，速度快 2.02 倍。
     auto& gicp = impl_->gicp;
-    // 参数每次配准都下发（审计 L14）：三个 setter 只是给成员赋值，代价不可测量，换来的是
+    // 参数每次配准都下发（审计 L14）：setter 只是给成员赋值，代价不可测量，换来的是
     // 「改参立即生效」——不再依赖「构造时配置一次」这种在 set_options() 面前会失效的隐式假设。
     gicp.setMaximumIterations(options_.max_iterations);
     gicp.setMaxCorrespondenceDistance(options_.max_correspondence_distance_m);
     gicp.setTransformationEpsilon(options_.transformation_epsilon_m);
-    // correspondence_randomness 保留 PCL 默认 20：没有实测数据支撑调参，
-    // 先不暴露成 ROS 参数，避免凭空多出一个没人验证过的旋钮（D21）。
+    gicp.setCorrespondenceRandomness(k);
 
-    // 缓存命中要求「地址 + 点数 + 内容指纹」三者全等：只比地址会把「同一个对象被整体
+    // 缓存命中要求「地址 + 点数 + 内容指纹 + k」全等：改 k 时协方差邻域也必须更新。
+    // 只比地址会把「同一个对象被整体
     // 换内容」当成没换图，于是对着旧靶标优化、拿新靶标算质量（审计 L14）。
     const std::array<float, 4> fingerprint = target_fingerprint(target);
-    const bool target_unchanged = impl_->cached_target_pcl != nullptr &&
-                                  impl_->cached_target == &target &&
-                                  impl_->cached_target_size == target.points.size() &&
-                                  impl_->cached_target_fingerprint == fingerprint;
+    const bool target_unchanged =
+        impl_->cached_target_pcl != nullptr && impl_->cached_target == &target &&
+        impl_->cached_target_size == target.points.size() &&
+        impl_->cached_target_fingerprint == fingerprint && impl_->cached_target_k == k;
     if (!target_unchanged) {
         impl_->cached_target_pcl = to_pcl(target);
         gicp.setInputTarget(impl_->cached_target_pcl);
         impl_->cached_target = &target;
         impl_->cached_target_size = target.points.size();
         impl_->cached_target_fingerprint = fingerprint;
+        impl_->cached_target_k = k;
     }
     gicp.setInputSource(source_pcl);
 

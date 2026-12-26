@@ -66,6 +66,12 @@ def _launch_nodes(context):
             name=name,
             output="screen",
             parameters=[_node_parameters(config, path, name), overrides],
+            # D95：仅定位进程退出后重启（含正常退出）；launch/进程关闭请求阻止重启。
+            **(
+                {"respawn": True, "respawn_delay": 2.0}
+                if executable == "localization_node"
+                else {}
+            ),
         )
         for executable, name in nodes
     ]

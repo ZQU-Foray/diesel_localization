@@ -130,6 +130,13 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
     align_options.max_iterations = declare_parameter<int>("align_max_iterations", 10);
     align_options.max_correspondence_distance_m =
         declare_parameter<double>("align_max_correspondence_m", 0.5);
+    const auto gicp_k = declare_parameter<std::int64_t>("gicp_k_correspondences", 20);
+    const bool gicp_k_valid =
+        gicp_k >= diesel::localization_map::AlignOptions::kMinGicpCorrespondences &&
+        gicp_k <= std::numeric_limits<int>::max();
+    if (gicp_k_valid) {
+        align_options.gicp_k_correspondences = static_cast<int>(gicp_k);
+    }
     max_correspondence_distance_m_ = align_options.max_correspondence_distance_m;
 
     // 视场裁切与可观测性（decision.md D23）。默认值必须让改造前后行为等价：
@@ -161,7 +168,8 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
     // 后端由编译期开关决定（decision.md D21）。启动时把实际后端打出来，
     // 免得出现「文档说 GICP、实际跑 ICP」这种只能在事后靠精度异常才发现的情况。
     // 注入后端只用于离线回放与节点级测试，日志必须明说，否则现场会误判成默认后端。
-    if (aligner) {
+    const bool injected_aligner = static_cast<bool>(aligner);
+    if (injected_aligner) {
         aligner_ = std::move(aligner);
         RCLCPP_INFO(get_logger(), "配准后端: 注入（测试） | node=%s config_source=%s",
                     node_name.c_str(), config_source_.c_str());
@@ -252,7 +260,15 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
 
     tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
-    load_map();
+    if (gicp_k_valid || injected_aligner || aligner_->minimum_input_points() == 0) {
+        load_map();
+    } else {
+        // 启动参数错误时继续发布无效状态，避免 launch 因固定配置错误反复重启。
+        const std::string error =
+            "gicp_k_correspondences out of range [3, INT_MAX]: " + std::to_string(gicp_k);
+        RCLCPP_ERROR(get_logger(), "%s", error.c_str());
+        mark_map_unavailable(error);
+    }
 
     // 回放任意回退、时钟源切换，或一次前跳达到现有失锁时限，都开启新代际（D90）。
     // post callback 可能持有 ROS 时钟锁，不能在其中访问节点状态锁或 now()。
@@ -1280,7 +1296,7 @@ void LocalizationNode::on_align_timer() {
     std::uint64_t replay_epoch = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        synchronize_clock_locked();
+        const auto now_ns = synchronize_clock_locked();
         match_pending_clouds_locked(std::chrono::steady_clock::now());
         if (!has_map_ || !matched_cloud_ || !cloud_tf_error_.empty() ||
             !odometry_tf_error_.empty()) {
@@ -1302,16 +1318,40 @@ void LocalizationNode::on_align_timer() {
             }
             return;
         }
+        // 只消费快照的已匹配帧，后续点云可以在慢配准期间继续匹配（D70）。
+        const auto matched_cloud = std::move(*matched_cloud_);
+        last_consumed_cloud_stamp_ns_ = stamp_ns;
+        matched_cloud_.reset();
+        const auto source_size = matched_cloud.cloud.points->size();
+        const auto target_size = map_.cloud.size();
+        const auto minimum_points = aligner_->minimum_input_points();
+        if (source_size < minimum_points || target_size < minimum_points) {
+            // D94：只更新健康状态，保留已接纳校正及待用的人工初值。
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                                 "配准点数不足，跳过本帧 (source=%zu target=%zu k=%zu)",
+                                 source_size, target_size, minimum_points);
+            diesel::localization::RegistrationSample sample;
+            sample.stamp_ns = stamp_ns;
+            sample.source_points = source_size;
+            constexpr const char* reason = "insufficient GICP input points";
+            update_lidar_health_locked(sample, now_ns, reason);
+            last_registration_accepted_ = false;
+            if (!health_.ever_ok()) {
+                if (health_status_.state == diesel::localization::HealthState::kLost) {
+                    record_initialization_failure_locked(health_status_.reason);
+                }
+                initialization_measurement_wait_ = reason;
+                record_initialization_failure_locked(reason);
+            }
+            return;
+        }
         external_epoch = external_correction_epoch_;
         relocalization_epoch = relocalization_epoch_;
         tf_fault_epoch = tf_fault_epoch_;
         replay_epoch = replay_epoch_;
-        cloud = *matched_cloud_->cloud.points;
-        frame_profile = matched_cloud_->cloud.profile;
-        odom_to_base_at_cloud = matched_cloud_->odom_to_base;
-        last_consumed_cloud_stamp_ns_ = stamp_ns;
-        // 只消费快照的已匹配帧，后续点云可以在慢配准期间继续匹配（D70）。
-        matched_cloud_.reset();
+        cloud = *matched_cloud.cloud.points;
+        frame_profile = matched_cloud.cloud.profile;
+        odom_to_base_at_cloud = matched_cloud.odom_to_base;
         map_to_odom_origin = map_to_odom_.translation();
         relocalizing = pending_relocalization_.has_value();
         // D78: 人工种子在请求时刻锚定，随后按云戳的里程计传播。

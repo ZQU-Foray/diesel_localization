@@ -88,12 +88,20 @@ REQUIRED_CASES = {
     "ObstacleClusteringUsesReceiveTimeNotSensorStamp": "附带(a)",
     # L17：未匹配残差占位值是具名常量
     "UnmatchedPointsReportTheDocumentedResidual": "L17",
+    # Issue #18：节点预检、健康状态及后端参数范围
+    "SparseSourceSkipsAlignmentAndPreservesTfAndRelocalization": "#18",
+    "SparseTargetSkipsAlignmentAfterMapDownsampling": "#18",
+    "InvalidGicpKDisablesOnlyDefaultGicpBackend": "#18",
 }
 
 # L14 只在 PCL 后端编译进来时存在（`DIESEL_WITH_PCL=ON`），因此单独断言。
 PCL_CASES = {
     "TargetCacheInvalidatesWhenContentChanges": "L14",
     "OptionsTakeEffectAfterSetOptions": "L14",
+    "RejectsSparseSourceAndTargetBeforeAlign": "#18",
+    "KChangesTakeEffectAndRebuildTargetCovariances": "#18",
+    "RejectsInvalidK": "#18",
+    "RejectsNonFiniteSourceAndCachedTarget": "#18",
 }
 
 

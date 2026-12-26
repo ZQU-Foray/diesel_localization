@@ -24,6 +24,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -510,6 +511,148 @@ bool drive_until_ok(NodeHarness& harness, std::chrono::milliseconds timeout,
         std::this_thread::sleep_for(20ms);
     }
     return false;
+}
+
+TEST(LocalizationNodeTest, SparseSourceSkipsAlignmentAndPreservesTfAndRelocalization) {
+    TempMapDir map(make_pcd_text(40));
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("align_rate_hz", 20.0);
+    overrides.emplace_back("lost_timeout_sec", 1.5);
+    overrides.emplace_back("lidar_timeout_sec", 2.0);
+    overrides.emplace_back("warmup_frames", 1);
+    overrides.emplace_back("recover_frames", 1);
+    auto align_log = std::make_shared<AlignCallLog>();
+    NodeHarness harness(overrides, 0ms, 2, false,
+                        std::make_unique<FixedDelayAligner>(0ms, align_log, 20));
+    SteadyRosClock clock(harness);
+    auto drive = [&](std::chrono::milliseconds duration, std::size_t points, double odom_x,
+                     float spacing = 0.5F) {
+        harness.drive(duration, 20ms, [&](std::int64_t) {
+            const auto stamp = harness.spy().now();
+            harness.publish_odom_at(odom_x, 0.0, stamp);
+            harness.publish_cloud_at(points, stamp, "base_footprint", spacing);
+        });
+    };
+
+    // 原始 38 点间隔 4 cm，经默认 10 cm 体素降采样后少于 20 点。
+    drive(500ms, 38, 0.0, 0.04F);
+    ASSERT_GT(harness.diagnostics().odom_processed, 0U);
+    EXPECT_EQ(harness.diagnostics().initialization_first_failure, "insufficient GICP input points");
+    EXPECT_EQ(harness.diagnostics().align_runs, 0U);
+    EXPECT_TRUE(align_log->source_sizes().empty());
+    EXPECT_FALSE(harness.last_state().pose_valid);
+
+    ASSERT_TRUE(drive_until_ok(harness, 3000ms, 40));
+    // 消费预热最后一帧并等 TF 出口追上，期间只维持里程计活性。
+    harness.drive(200ms, 20ms, [&](std::int64_t) { harness.publish_odom(0.0, 0.0); });
+    geometry_msgs::msg::TransformStamped before_tf;
+    ASSERT_TRUE(harness.lookup_map_to_odom(&before_tf));
+    const auto before = harness.diagnostics();
+    const auto good_runs = before.align_runs;
+    ASSERT_GT(good_runs, 0U);
+    ASSERT_TRUE(before.last_registration_accepted);
+    drive(300ms, 38, 0.0, 0.04F);
+    EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_DEGRADED);
+    EXPECT_EQ(harness.last_state().reason, "insufficient GICP input points");
+    const auto after = harness.diagnostics();
+    EXPECT_EQ(after.align_runs, good_runs);
+    EXPECT_FALSE(after.last_registration_accepted);
+    EXPECT_EQ(after.accepted_correction.sample.stamp_ns,
+              before.accepted_correction.sample.stamp_ns);
+    EXPECT_EQ(align_log->source_sizes().size(), good_runs);
+    geometry_msgs::msg::TransformStamped after_tf;
+    ASSERT_TRUE(harness.lookup_map_to_odom(&after_tf));
+    EXPECT_EQ(after_tf.header.stamp, before_tf.header.stamp);
+    EXPECT_DOUBLE_EQ(after_tf.transform.translation.x, before_tf.transform.translation.x);
+
+    ASSERT_TRUE(drive_until_ok(harness, 1000ms, 40));
+    // 断续稀疏允许恢复；持续稀疏则进入既有 LOST，且已经成功过的 LOST 是粘滞的。
+    drive(2000ms, 38, 0.0, 0.04F);
+    ASSERT_EQ(harness.last_state().state, LocalizationState::STATE_LOST);
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    const auto tf_at_lost = harness.diagnostics().tf_published;
+    drive(400ms, 40, 0.0);
+    EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_LOST);
+    EXPECT_EQ(harness.diagnostics().tf_published, tf_at_lost);
+    // 不让重定位请求与上一阶段尚未消费的有效帧竞争。
+    harness.drive(150ms, 20ms, [&](std::int64_t) { harness.publish_odom(0.0, 0.0); });
+    harness.publish_odom(0.0, 0.0);
+
+    using Relocalize = diesel_localization_ros::srv::Relocalize;
+    auto client = harness.spy().create_client<Relocalize>("/localization/relocalize");
+    ASSERT_TRUE(client->wait_for_service(2s));
+    auto request = std::make_shared<Relocalize::Request>();
+    request->mode = Relocalize::Request::MODE_GEOMETRIC;
+    request->initial_pose.pose.position.x = 5.0;
+    request->initial_pose.pose.orientation.w = 1.0;
+    auto response = client->async_send_request(request);
+    ASSERT_EQ(response.wait_for(2s), std::future_status::ready);
+    ASSERT_TRUE(response.get()->accepted);
+    // 先为人工初值提供包围请求时刻的静止里程计，再移动 1 m。
+    // 稀疏的配对帧不能消费初值，后续有效帧沿用 D78 的传播结果 x=5+1。
+    const auto runs_before_sparse = harness.diagnostics().align_runs;
+    drive(150ms, 38, 0.0, 0.04F);
+    drive(300ms, 38, 1.0, 0.04F);
+    EXPECT_EQ(harness.diagnostics().align_runs, runs_before_sparse);
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    drive(500ms, 40, 1.0);
+    ASSERT_EQ(harness.last_state().state, LocalizationState::STATE_OK);
+    EXPECT_NEAR(harness.last_state().x, 6.0, 0.01);
+}
+
+TEST(LocalizationNodeTest, SparseTargetSkipsAlignmentAfterMapDownsampling) {
+    TempMapDir map(make_pcd_text(38));
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("map_voxel_leaf_m", 1.0);
+    overrides.emplace_back("align_rate_hz", 20.0);
+    overrides.emplace_back("lost_timeout_sec", 0.4);
+    auto align_log = std::make_shared<AlignCallLog>();
+    NodeHarness harness(overrides, 0ms, 2, false,
+                        std::make_unique<FixedDelayAligner>(0ms, align_log, 20));
+    SteadyRosClock clock(harness);
+    harness.drive(1200ms, 20ms, [&](std::int64_t) {
+        const auto stamp = harness.spy().now();
+        harness.publish_odom_at(0.0, 0.0, stamp);
+        harness.publish_cloud_at(40, stamp);
+    });
+    EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_LOST);
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    EXPECT_EQ(harness.diagnostics().align_runs, 0U);
+    EXPECT_TRUE(align_log->source_sizes().empty());
+    EXPECT_EQ(harness.diagnostics().tf_published, 0U);
+}
+
+TEST(LocalizationNodeTest, InvalidGicpKDisablesOnlyDefaultGicpBackend) {
+    TempMapDir map(make_pcd_text(40));
+    const auto default_aligner = diesel::localization_map::make_aligner({});
+    const bool requires_gicp_k = default_aligner->minimum_input_points() != 0;
+    for (const std::int64_t invalid :
+         {std::int64_t{2}, static_cast<std::int64_t>(std::numeric_limits<int>::max()) + 1}) {
+        auto overrides = map_overrides(map);
+        overrides.emplace_back("gicp_k_correspondences", invalid);
+        NodeHarness harness(overrides, 0ms, 2, false, nullptr, "", true);
+        SteadyRosClock clock(harness);
+        ASSERT_TRUE(harness.wait_until([&]() { return harness.state_count() > 3; }, 3000ms));
+        if (requires_gicp_k) {
+            EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_LOST);
+            EXPECT_NE(harness.last_state().reason.find("gicp_k_correspondences"),
+                      std::string::npos);
+            EXPECT_NE(harness.last_state().reason.find(std::to_string(invalid)), std::string::npos);
+            EXPECT_FALSE(harness.last_state().pose_valid);
+            EXPECT_EQ(harness.diagnostics().align_runs, 0U);
+            EXPECT_EQ(harness.diagnostics().tf_published, 0U);
+        } else {
+            EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_INITIALIZING);
+            EXPECT_EQ(harness.last_state().reason.find("gicp_k_correspondences"),
+                      std::string::npos);
+        }
+    }
+
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("gicp_k_correspondences", 2);
+    NodeHarness injected(overrides, 0ms);
+    SteadyRosClock clock(injected);
+    EXPECT_TRUE(drive_until_ok(injected, 3000ms));
 }
 
 /// 一份 ascii PCD：声明 4 行，其中 1 行是 `nan` 点（PCD 里常见的无效回波占位）。

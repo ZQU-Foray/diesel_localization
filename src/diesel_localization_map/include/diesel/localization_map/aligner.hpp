@@ -28,6 +28,10 @@ struct AlignOptions {
     /// 迭代预算烧在噪声上、最后报「未收敛」（审计 L11）。1e-3 rad（0.057°）与 5 Hz
     /// 配准、厘米级残差的精度要求相称。PCL 的 GICP 后端用自己的收敛判据，不读本字段。
     double transformation_epsilon_rad{1e-3};
+    /// GICP 协方差估计的近邻点数；默认沿用 PCL，内置 ICP 不读取此字段。
+    /// 本项目至少要求三个非共线点才可能定义局部平面。
+    static constexpr int kMinGicpCorrespondences = 3;
+    int gicp_k_correspondences{20};
 };
 
 struct AlignResult {
@@ -45,6 +49,11 @@ struct AlignResult {
 class Aligner {
   public:
     virtual ~Aligner() = default;
+
+    /// 输入两侧的算法最小点数提示；0 表示未提供额外点数下界。
+    /// 本查询不校验后端选项，不能据此判断配置有效；`align()` 仍负责拒绝非法输入。
+    /// 内置 ICP 沿用默认实现，不声明额外点数下界。
+    virtual std::size_t minimum_input_points() const { return 0; }
 
     virtual AlignResult align(const PointCloud& source, const PointCloud& target,
                               const Eigen::Isometry3d& initial_guess) = 0;

@@ -167,8 +167,11 @@ class AlignCallLog {
 
 class FixedDelayAligner : public Aligner {
   public:
-    FixedDelayAligner(std::chrono::microseconds delay, std::shared_ptr<AlignCallLog> log)
-        : delay_(delay), log_(std::move(log)) {}
+    FixedDelayAligner(std::chrono::microseconds delay, std::shared_ptr<AlignCallLog> log,
+                      std::size_t minimum_points = 0)
+        : delay_(delay), log_(std::move(log)), minimum_points_(minimum_points) {}
+
+    std::size_t minimum_input_points() const override { return minimum_points_; }
 
     AlignResult align(const PointCloud& source, const PointCloud& /*target*/,
                       const Eigen::Isometry3d& initial_guess) override {
@@ -189,6 +192,7 @@ class FixedDelayAligner : public Aligner {
   private:
     std::chrono::microseconds delay_;
     std::shared_ptr<AlignCallLog> log_;
+    std::size_t minimum_points_;
 };
 
 /// 用 CPU 把配准时长「烧」出来，而不是 `sleep`。
@@ -247,7 +251,7 @@ struct StateRecord {
 
 inline sensor_msgs::msg::PointCloud2 make_cloud_msg(const std::string& frame,
                                                     const builtin_interfaces::msg::Time& stamp,
-                                                    std::size_t count) {
+                                                    std::size_t count, float spacing = 0.5F) {
     sensor_msgs::msg::PointCloud2 message;
     message.header.frame_id = frame;
     message.header.stamp = stamp;
@@ -269,7 +273,7 @@ inline sensor_msgs::msg::PointCloud2 make_cloud_msg(const std::string& frame,
     message.data.resize(message.row_step);
     auto* values = reinterpret_cast<float*>(message.data.data());
     for (std::size_t index = 0; index < count; ++index) {
-        values[3 * index] = 0.5F * static_cast<float>(index);
+        values[3 * index] = spacing * static_cast<float>(index);
         values[3 * index + 1] = 0.0F;
         values[3 * index + 2] = 0.0F;
     }
@@ -313,14 +317,16 @@ class NodeHarness {
     NodeHarness(std::vector<rclcpp::Parameter> overrides, std::chrono::microseconds align_delay,
                 std::size_t threads = 0, bool busy_align = false,
                 std::unique_ptr<Aligner> injected_aligner = nullptr,
-                const std::string& parameter_file = "") {
+                const std::string& parameter_file = "", bool use_default_backend = false) {
         auto options = rclcpp::NodeOptions();
         if (!parameter_file.empty()) {
             options.arguments({"--ros-args", "--params-file", parameter_file});
         }
         options.parameter_overrides(overrides);
         align_log_ = std::make_shared<AlignCallLog>();
-        if (injected_aligner) {
+        if (use_default_backend) {
+            node_ = std::make_unique<LocalizationNode>(options);
+        } else if (injected_aligner) {
             node_ = std::make_unique<LocalizationNode>(options, std::move(injected_aligner));
         } else if (busy_align) {
             node_ = std::make_unique<LocalizationNode>(
@@ -403,9 +409,9 @@ class NodeHarness {
     }
 
     void publish_cloud_at(std::size_t count, const rclcpp::Time& stamp,
-                          const std::string& frame = "base_footprint") {
+                          const std::string& frame = "base_footprint", float spacing = 0.5F) {
         last_cloud_stamp_ns_.store(stamp.nanoseconds(), std::memory_order_relaxed);
-        const auto message = make_cloud_msg(frame, stamp, count);
+        const auto message = make_cloud_msg(frame, stamp, count, spacing);
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (!cloud_pub_) {
             cloud_pub_ = spy_->create_publisher<sensor_msgs::msg::PointCloud2>(
