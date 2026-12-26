@@ -176,7 +176,8 @@ CI 的 `dir-layout` 作业按同一规则校验。
 就丢这一帧，不会拿单位阵冒充。
 
 `/localization/external_pose` 是 `map → base_frame` 的量测，与配准结果同类：`pose_source`
-为 `external` 时采用有效外部量测；为 `auto` 时**只在雷达位姿断流超过 `lidar_timeout_sec` 期间**采用，
+为 `external` 时采用有效外部量测；为 `auto` 时在雷达点云断流超过 `lidar_timeout_sec`、雷达后端不可用或
+已建立的雷达定位进入 `LOST` 时采用，
 雷达恢复后位姿源自动翻回雷达（`decision.md` D38）。外部位姿没有可测的配准质量，
 所以它不参与残差/内点率判据，健康状态只判它是否新鲜。注意它由本体/外部位姿模块提供，
 不是本仓发布的。纯外部位姿模式不订阅里程计，只提供 `state`/`pose`；`auto` 接管时只有取得
@@ -430,6 +431,8 @@ C++ 诊断和默认关闭的逐帧 DEBUG 记录发布及量测时间、回放代
 每帧只计一次预热或恢复。当前外部校正过期且无其他可用来源时，下一次状态发布进入
 `LOST`，来源为 `UNKNOWN`，`pose_valid=false`、`confidence=0`，并保留上次量测时间用于诊断。
 启动期断流后重新连续预热，曾成功进入 `OK` 的节点按下文 `LOST` 恢复策略处理（`decision.md` D69）。
+`auto` 从健康的外部来源返回雷达时，从首个能配对的新雷达量测起重新预热。外部位姿可以独立接管，
+已经失锁的雷达路径仍须显式重定位或开启新回放代际。
 
 地图不可用是 `LOST` 的另一条成因：`map_manifest` 未设置、sha256 校验失败、点数超限或
 加载异常，都会把状态锁进 `LOST`，reason 以 `map unavailable:` 开头。此时 `map → odom`

@@ -92,6 +92,7 @@ class LocalizationNode : public rclcpp::Node {
         std::int64_t trusted_stamp_ns{0};
         std::size_t target_points{0};
         diesel::localization::PoseMotion innovation;
+        bool observability_assessed{false};
         std::string reason;
     };
 
@@ -219,7 +220,7 @@ class LocalizationNode : public rclcpp::Node {
     void record_registration_attempt_locked(const diesel::localization::RegistrationSample& sample,
                                             std::size_t target_points,
                                             const diesel::localization::PoseMotion& innovation,
-                                            const char* reason);
+                                            bool observability_assessed, const char* reason);
     void reject_registration_locked(const char* reason);
 
     // 参数
@@ -274,7 +275,8 @@ class LocalizationNode : public rclcpp::Node {
                            std::int64_t query_stamp_ns, std::uint64_t replay_epoch);
     /// 合并尚未恢复的两路故障，调用方须持有 mutex_。
     std::string tf_failure_reason_locked() const;
-    /// 雷达位姿是否还新鲜（`lidar_timeout_sec` 内收到过点云）。调用方须持有 `mutex_`。
+    /// 雷达路径在仲裁时可用，要求后端就绪、未失锁且 `lidar_timeout_sec` 内有云。
+    /// 调用方须持有 `mutex_`。
     bool lidar_available_locked(std::int64_t now_ns) const;
     /// 外部位姿量测戳在节点时钟的当前有效窗口内（decision.md D69）。
     bool external_stamp_is_fresh(std::int64_t stamp_ns, std::int64_t now_ns) const;
@@ -422,6 +424,8 @@ class LocalizationNode : public rclcpp::Node {
     std::int64_t last_external_ns_{0};
     /// 当前校正来自外部位姿，且其过期尚未计入健康状态。
     bool has_current_external_correction_{false};
+    /// Established LiDAR loss survives independent external handover until a new generation.
+    std::string lidar_loss_before_external_;
     diesel::localization::HealthStatus health_status_;
     std::string initialization_first_failure_;
     std::string initialization_current_reason_;
