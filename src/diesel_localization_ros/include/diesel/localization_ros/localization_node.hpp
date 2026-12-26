@@ -147,6 +147,8 @@ class LocalizationNode : public rclcpp::Node {
         /// 初始化的现行等待原因、首次实际故障及状态机预热进度（D79）。
         std::string initialization_current_reason;
         std::string initialization_first_failure;
+        /// 最近一次启动或重定位预热的量测资格诊断，进入 OK 或初始化 LOST 后保留。
+        std::string initialization_registration_detail;
         int initialization_good_frames{0};
         int initialization_required_frames{0};
         /// 当前独立输入路的 TF 故障；空表示该路没有待恢复的查询失败（D80）。
@@ -165,9 +167,10 @@ class LocalizationNode : public rclcpp::Node {
     bool odometry_at_locked(std::int64_t stamp_ns, Eigen::Isometry3d* pose) const;
     void match_pending_clouds_locked(std::chrono::steady_clock::time_point now);
     /// D76：在状态锁内基于最新有效里程计及独立到达/处理证据判活。
-    void update_lidar_health_locked(const diesel::localization::RegistrationSample& sample,
-                                    std::int64_t now_ns,
-                                    const char* invalid_reason = "registration rejected");
+    void update_lidar_health_locked(
+        const diesel::localization::RegistrationSample& sample, std::int64_t now_ns,
+        const char* invalid_reason = "registration rejected",
+        std::optional<diesel::localization::RegistrationQuality>* assessed_quality = nullptr);
     /// 只在启动期保存首次实际失效，之后不因诊断细化而覆盖。
     void record_initialization_failure_locked(const std::string& reason);
     void update_initialization_diagnostics_locked(const std::string& prerequisite_reason);
@@ -369,6 +372,7 @@ class LocalizationNode : public rclcpp::Node {
     std::string initialization_first_failure_;
     std::string initialization_current_reason_;
     std::string initialization_measurement_wait_;
+    std::string initialization_registration_detail_;
     /// 接纳校正元数据只在传感器校正更新时提交，拒绝帧保留该快照（D73）。
     CorrectionMetadata accepted_correction_;
     /// 最近的配准是否真正提交校正。拒绝时仍按 D72 发布未知协方差。

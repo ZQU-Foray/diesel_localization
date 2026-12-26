@@ -278,7 +278,7 @@ header，调用方须确认地图原点、参考点和单位。有限非零四�
 | `lost_timeout_sec` | `1.0` | 无有效配准超过该时长进入 `LOST`（s） |
 | `odom_timeout_sec` | `0.5` | 里程计断流超过该时长进入 `LOST`（s） |
 | `lidar_timeout_sec` | `0.2` | 点云断流超过该时长即视为无有效配准（s） |
-| `warmup_frames` | `3` | `INITIALIZING → OK` 所需连续好帧数 |
+| `warmup_frames` | `3` | `INITIALIZING → OK` 所需连续合格帧数（见「健康契约」） |
 | `recover_frames` | `3` | `DEGRADED → OK` 所需连续好帧数 |
 | `align_max_iterations` | `10` | 配准后端（默认 PCL GICP）最大迭代次数 |
 | `align_max_correspondence_m` | `0.5` | 配准后端最大对应点距离（m） |
@@ -364,14 +364,17 @@ ascii 段里字段数不足的行、以及 x/y/z 为 NaN/inf 的点会被跳过�
 
 | 状态 | 条件（持续去抖） | `pose_valid` | 下游行为 |
 |---|---|---|---|
-| `INITIALIZING` | 启动/重定位后，尚未连续 `warmup_frames` 帧有效配准 | `false` | 不得用于决策，等待 |
-| `OK` | 平均残差 ≤ `ok_mean_residual_m` 且内点率 ≥ `ok_inlier_ratio` | `true` | 正常消费 |
+| `INITIALIZING` | 启动/重定位后，尚未连续收到 `warmup_frames` 帧合格量测 | `false` | 不得用于决策，等待 |
+| `OK` | 量测达到下文的健康质量条件 | `true` | 正常消费 |
 | `DEGRADED` | 残差或内点率超出 OK 边界但在 `degraded_*` 内、配准拒绝，或点云断流 > `lidar_timeout_sec` 且雷达路径仍需定位；质量降级目标 ≤ 200 ms 公告，断云按生效时限与状态周期检查 | `true` | 降级消费，规划减速 |
 | `LOST` | 连续 `lost_timeout_sec` 无有效配准，或雷达路径 odom 断流 > `odom_timeout_sec`，以及下述其他明确故障 | `false` | 停止消费，显式失效 |
 
 配准量测接纳要求后端已收敛，位姿、fitness、平均残差及内点率均有限，残差非负、内点率在有效比例范围，
 并满足 `degraded_mean_residual_m` 与 `degraded_inlier_ratio` 的边界（等于阈值允许接纳）。
-满足降级边界但未达到 OK 条件时，允许按可观方向更新位姿及 EKF，健康仍按现有去抖规则降级。
+满足接纳边界的雷达帧还需同时满足平均残差 ≤ `ok_mean_residual_m`、内点率 ≥ `ok_inlier_ratio`、
+配准源点数 ≥ `min_source_points` 及不可观自由度数 ≤ `max_unobservable_dofs`，才累计连续预热。
+未达预热质量的接纳帧清零连续计数；仍按健康状态的既有规则更新可观方向上的校正及 EKF。
+可观测性关闭、首帧人工种子按约定跳过方向约束或使用外部位姿时，诊断记录可观测性未评估。
 拒绝的量测不进入位姿及 EKF 量测更新，不刷新最近有效配准时间或配准校正的 TF 戳。
 健康监视器将拒绝帧作为无有效配准处理；短时 `DEGRADED` 仍可消费上一可信校正与里程计合成的位姿，
 置信度为 0、该帧协方差按未知质量填写，长期无有效量测按 `LOST` 契约处理。
@@ -410,7 +413,11 @@ ascii 段里字段数不足的行、以及 x/y/z 为 NaN/inf 的点会被跳过�
 `lost_timeout_sec` 等待，超时明确进入 `LOST`。启动期的里程计/TF 失效清除此前预热计数；
 首次成功前仍可由连续 `warmup_frames` 帧合格量测恢复。`INITIALIZING` 报告当前等待原因或
 预热进度，`LOST` 原因沿用健康/F3 约定。C++ 诊断补充首次启动失效原因、当前等待原因和
-实际连续合格帧数/要求帧数；人工复位清除上一轮诊断。地图缺失时外部位姿同样不能建立有效校正。
+实际连续合格帧数/要求帧数；启动质量警告同步给出进度，区分配准拒绝和满足接纳边界但未达预热条件，
+并标出失败判据的量测值及阈值。该诊断记录最近一次启动或重定位预热期间的量测资格信息，
+外部位姿预热时标明可观性未评估；进入 `OK` 或初始化超时进入 `LOST` 后保留供排查。
+人工重定位和回放切段清除上一轮诊断。
+地图缺失时外部位姿同样不能建立有效校正。
 未初始化期间 `pose_valid=false`，不广播 `map → odom`（D79）。
 
 点云与里程计子帧的外参 TF 故障独立记录，只由对应路的有效输入（含与 `base_frame` 同帧）清除。

@@ -64,6 +64,18 @@ struct HealthStatus {
     std::string reason;
 };
 
+/// 已通过量测接纳检查的样本用于健康判定的质量结果。
+struct RegistrationQuality {
+    bool residual_ok{true};
+    bool inlier_ok{true};
+    bool points_ok{true};
+    bool observable_ok{true};
+    bool degraded_ok{true};
+
+    /// 是否满足预热所需的残差、内点率、点数及可观性条件。
+    bool good() const { return residual_ok && inlier_ok && points_ok && observable_ok; }
+};
+
 /// 由里程计接收端独立提供的时序证据（秒，D76）。缺值表示未观测到该项证据。
 struct OdometryTiming {
     /// 单调时钟上的最近一次回调到达年龄；+inf 表示已观测但从未进入回调。
@@ -84,6 +96,12 @@ class HealthMonitor {
     HealthStatus update(const RegistrationSample& sample, Timestamp now_ns, Timestamp last_odom_ns,
                         double odom_backlog_sec = 0.0, const OdometryTiming& timing = {},
                         const char* invalid_reason = "registration rejected");
+
+    /// 同 update，`assessed_quality` 可选，记录此次更新实际使用的质量判据。未判定时为空。
+    HealthStatus update_with_quality(const RegistrationSample& sample, Timestamp now_ns,
+                                     Timestamp last_odom_ns, double odom_backlog_sec,
+                                     const OdometryTiming& timing, const char* invalid_reason,
+                                     std::optional<RegistrationQuality>* assessed_quality);
 
     /// 用与 update 相同的量测年龄判据检查里程计，包括超容差的未来戳。
     bool odometry_stale(Timestamp now_ns, Timestamp last_odom_ns) const;

@@ -61,7 +61,7 @@
 │   │   ├── cmake/diesel_localization_coreConfig.cmake.in
 │   │   ├── include/diesel/localization/
 │   │   │   ├── geometry.hpp           SE(3)/yaw/坐标变换
-│   │   │   ├── health.hpp             健康状态机、初始化进度、里程计时序证据与位姿源仲裁
+│   │   │   ├── health.hpp             健康状态机、初始化进度与质量诊断、里程计时序证据与位姿源仲裁
 │   │   │   ├── manifest.hpp           地图 manifest 解析/校验
 │   │   │   ├── pose.hpp               Pose3D / RegistrationSample 等值类型
 │   │   │   ├── pose_ekf.hpp           融合层 6 维误差状态 EKF
