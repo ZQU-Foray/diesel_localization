@@ -113,6 +113,15 @@ class LocalizationNode : public rclcpp::Node {
         Eigen::Vector3d planar_constraint_fractions{Eigen::Vector3d::Zero()};
         Eigen::Vector3d unapplied_planar_innovation{Eigen::Vector3d::Zero()};
         bool projection_limited{false};
+        std::array<double, diesel::localization_map::kDofCount> vehicle_spectrum{};
+        std::array<double, diesel::localization_map::kDofCount> spatial_sigma_m{};
+        std::array<std::size_t, diesel::localization_map::kDofCount> supporting_regions{};
+        double spatial_residual_noise_m{0.0};
+        double vehicle_planar_fraction{0.0};
+        std::optional<Eigen::Isometry3d> vehicle_projected;
+        std::array<bool, diesel::localization_map::kDofCount> spatially_verified{};
+        std::int64_t verification_history_ns{0};
+        std::int64_t verification_anchor_ns{0};
         Eigen::Matrix3d weak_projector_odom{Eigen::Matrix3d::Zero()};
         double minimum_planar_fraction{0.0};
         std::string constraint{"unassessed"};
@@ -478,11 +487,10 @@ class LocalizationNode : public rclcpp::Node {
         Eigen::Matrix3d translation_exposure{Eigen::Matrix3d::Zero()};
         Eigen::Matrix3d rotation_exposure{Eigen::Matrix3d::Zero()};
         Eigen::Matrix3d time_exposure{Eigen::Matrix3d::Zero()};
-        Eigen::Vector3d pending_weak_motion{Eigen::Vector3d::Zero()};
+        Eigen::Vector3d weak_noise_residue{Eigen::Vector3d::Zero()};
         Eigen::Vector3d net_weak_motion{Eigen::Vector3d::Zero()};
         diesel::localization::PoseMotion directional_motion;
         double directional_motion_sec{0.0};
-        double pending_travel{0.0};
         Eigen::Isometry3d checkpoint{Eigen::Isometry3d::Identity()};
         std::int64_t checkpoint_ns{0};
         std::int64_t last_motion_ns{0};
@@ -492,6 +500,18 @@ class LocalizationNode : public rclcpp::Node {
         bool budget_exhausted{false};
     };
     PlanarTrust planar_trust_;
+    struct SpatialVerification {
+        std::array<std::uint64_t, 5> generation;
+        std::int64_t stamp_ns{0};
+        Eigen::Isometry3d map_to_base{Eigen::Isometry3d::Identity()};
+        Eigen::Isometry3d map_to_odom{Eigen::Isometry3d::Identity()};
+        Eigen::Matrix<double, 6, 6> observed{Eigen::Matrix<double, 6, 6>::Zero()};
+    };
+    std::optional<SpatialVerification> spatial_verification_;
+    SpatialVerification
+    verify_spatial_modes_locked(diesel::localization_map::ObservabilityReport& geometry,
+                                const Eigen::Isometry3d& raw, const Eigen::Isometry3d& odometry,
+                                std::int64_t stamp_ns, RegistrationTrace& trace) const;
     void advance_weak_motion_locked(std::int64_t stamp_ns, const Eigen::Isometry3d& odometry);
     void update_planar_exposure_locked();
     diesel::localization::PoseMotion net_weak_motion_locked() const;
@@ -534,6 +554,7 @@ class LocalizationNode : public rclcpp::Node {
         std::uint64_t relocalization_epoch{0};
         std::uint64_t odometry_epoch{0};
         std::int64_t independent_stamp_ns{0};
+        std::optional<Eigen::Isometry3d> independent_map_to_odom;
     };
     /// Rejected or unfinished work cannot modify the last trusted measurement snapshot.
     TrustedCorrection trusted_correction_;

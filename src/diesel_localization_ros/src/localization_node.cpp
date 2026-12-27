@@ -1162,37 +1162,42 @@ void LocalizationNode::advance_weak_motion_locked(std::int64_t stamp_ns,
         diesel::localization::yaw_of(odometry) - diesel::localization::yaw_of(trust.checkpoint));
     const Eigen::Vector3d planar(displacement.x(), displacement.y(),
                                  weak_geometry_heading_reference_m_ * heading);
-    // Project every increment before applying the displacement deadband. A later change in
-    // geometry cannot charge movement that was already constrained in the older frame.
-    trust.pending_weak_motion += trust.weak * planar;
-    trust.pending_travel += planar.norm();
+    const Eigen::Vector3d weak_step = trust.weak * planar;
+    trust.net_weak_motion += weak_step;
+    trust.weak_noise_residue += weak_step;
     trust.checkpoint = odometry;
     trust.checkpoint_ns = stamp_ns;
-    const double translation = trust.pending_weak_motion.head<2>().norm();
-    const double rotation =
-        std::abs(trust.pending_weak_motion.z()) / weak_geometry_heading_reference_m_;
-    const double translation_noise = odometry_motion_config_.translation_slack_m / 2.0;
-    const double rotation_noise = odometry_motion_config_.rotation_slack_rad / 2.0;
-    if (translation <= translation_noise && rotation <= rotation_noise) {
+
+    // Retain a quantization band around the accepted displacement. A reversal traverses
+    // that band before adding length. The independent net drift limit stays unfiltered.
+    Eigen::Vector3d residue = trust.weak_noise_residue;
+    const double radius = odometry_motion_config_.translation_slack_m / 2.0;
+    const double horizontal = residue.head<2>().norm();
+    if (horizontal > radius) {
+        residue.head<2>() *= radius / horizontal;
+    }
+    const double heading_margin =
+        odometry_motion_config_.rotation_slack_rad * weak_geometry_heading_reference_m_ / 2.0;
+    residue.z() = std::clamp(residue.z(), -heading_margin, heading_margin);
+    const Eigen::Vector3d motion = trust.weak_noise_residue - residue;
+    trust.weak_noise_residue = residue;
+    if (motion.squaredNorm() <= std::numeric_limits<double>::epsilon()) {
         const auto net = net_weak_motion_locked();
         trust.budget_exhausted |= net.translation_m > weak_geometry_motion_limit_.translation_m ||
                                   net.rotation_rad > weak_geometry_motion_limit_.rotation_rad;
         return;
     }
-    const Eigen::Vector3d direction = trust.pending_weak_motion.normalized();
+    const double translation = motion.head<2>().norm();
+    const double rotation = std::abs(motion.z()) / weak_geometry_heading_reference_m_;
+    const Eigen::Vector3d direction = motion.normalized();
     const Eigen::Matrix3d exposure = direction * direction.transpose();
     trust.translation_exposure += translation * exposure;
     trust.rotation_exposure += rotation * exposure;
-    // A stationary wait followed by movement should only be charged for the active interval.
     const double elapsed = static_cast<double>(stamp_ns - trust.last_motion_ns) / 1e9;
-    const double weak_share =
-        std::clamp(trust.pending_weak_motion.norm() / trust.pending_travel, 0.0, 1.0);
+    const double weak_share = motion.norm() / std::max(planar.norm(), motion.norm());
     trust.time_exposure +=
         std::min(elapsed, odometry_motion_window_sec_ / 2.0) * weak_share * exposure;
     trust.last_motion_ns = stamp_ns;
-    trust.net_weak_motion += trust.pending_weak_motion;
-    trust.pending_weak_motion.setZero();
-    trust.pending_travel = 0.0;
     update_planar_exposure_locked();
     const auto net = net_weak_motion_locked();
     trust.budget_exhausted |= std::max(trust.directional_motion.translation_m, net.translation_m) >
@@ -1216,8 +1221,7 @@ void LocalizationNode::update_planar_exposure_locked() {
 }
 
 diesel::localization::PoseMotion LocalizationNode::net_weak_motion_locked() const {
-    const Eigen::Vector3d motion =
-        planar_trust_.net_weak_motion + planar_trust_.pending_weak_motion;
+    const Eigen::Vector3d& motion = planar_trust_.net_weak_motion;
     return {motion.head<2>().norm(), std::abs(motion.z()) / weak_geometry_heading_reference_m_};
 }
 
@@ -1232,6 +1236,79 @@ bool LocalizationNode::has_consecutive_geometry_locked(std::int64_t stamp_ns, bo
                            elapsed <= 2.0 * odometry_motion_window_sec_;
     previous_stamp_ns = sufficient ? stamp_ns : 0;
     return confirmed;
+}
+
+LocalizationNode::SpatialVerification LocalizationNode::verify_spatial_modes_locked(
+    diesel::localization_map::ObservabilityReport& geometry, const Eigen::Isometry3d& raw,
+    const Eigen::Isometry3d& odometry, std::int64_t stamp_ns, RegistrationTrace& trace) const {
+    using diesel::localization::pose_motion;
+    using diesel::localization::within_motion_bounds;
+    SpatialVerification current;
+    current.generation = {replay_epoch_, relocalization_epoch_, odometry_continuity_epoch_,
+                          tf_fault_epoch_, external_correction_epoch_};
+    current.stamp_ns = stamp_ns;
+    current.map_to_base = raw;
+    // Require spatial support for three-sigma uncertainty within the independent motion
+    // budget. Multiple neighbourhoods avoid accepting a single dense surface patch.
+    constexpr double kVerificationSigma = 3.0;
+    constexpr std::size_t kMinimumSupportingRegions = 4;
+    const double maximum_sigma = weak_geometry_motion_limit_.translation_m / kVerificationSigma;
+    std::array<bool, diesel::localization_map::kDofCount> spatially_supported{};
+    for (std::size_t mode = 0; mode < spatially_supported.size(); ++mode) {
+        spatially_supported[mode] =
+            geometry.supporting_regions[mode] >= kMinimumSupportingRegions &&
+            geometry.supported_sigma_m(mode) <= maximum_sigma;
+        if (spatially_supported[mode]) {
+            const auto direction = geometry.eigenvectors.col(mode);
+            current.observed.noalias() += direction * direction.transpose();
+        }
+    }
+    const auto& previous = spatial_verification_;
+    if (!previous || previous->generation != current.generation) {
+        return current;
+    }
+    const double elapsed = static_cast<double>(stamp_ns - previous->stamp_ns) / 1e9;
+    if (elapsed <= 0.0 || elapsed > 2.0 * odometry_motion_window_sec_ ||
+        !within_motion_bounds(pose_motion(previous->map_to_base, raw), elapsed,
+                              odometry_motion_config_)) {
+        return current;
+    }
+    trace.verification_history_ns = previous->stamp_ns;
+    const bool anchor_is_current =
+        trusted_correction_.independent_map_to_odom &&
+        trusted_correction_.replay_epoch == replay_epoch_ &&
+        trusted_correction_.relocalization_epoch == relocalization_epoch_ &&
+        trusted_correction_.odometry_epoch == odometry_continuity_epoch_;
+    const Eigen::Isometry3d& anchor =
+        anchor_is_current ? *trusted_correction_.independent_map_to_odom : previous->map_to_odom;
+    if (anchor_is_current) {
+        trace.verification_anchor_ns = trusted_correction_.independent_stamp_ns;
+    }
+    const auto from_anchor = pose_motion(anchor * odometry, raw);
+    const auto consecutive = pose_motion(previous->map_to_odom * odometry, raw);
+    if (from_anchor.translation_m > weak_geometry_motion_limit_.translation_m ||
+        from_anchor.rotation_rad > weak_geometry_motion_limit_.rotation_rad ||
+        consecutive.translation_m > weak_geometry_motion_limit_.translation_m / 2.0 ||
+        consecutive.rotation_rad > weak_geometry_motion_limit_.rotation_rad / 2.0) {
+        return current;
+    }
+    auto modes = geometry.observable;
+    for (std::size_t mode = 0; mode < modes.size(); ++mode) {
+        if (!spatially_supported[mode]) {
+            continue;
+        }
+        auto direction = geometry.eigenvectors.col(mode).eval();
+        const Eigen::Vector3d omega = direction.tail<3>() / geometry.rotation_reference_m;
+        direction.head<3>() += omega.cross(previous->map_to_base.translation() - raw.translation());
+        direction.normalize();
+        const double prior_support = direction.dot(previous->observed * direction);
+        if (prior_support >= planar_observability_min_fraction_) {
+            trace.spatially_verified[mode] = !modes[mode];
+            modes[mode] = true;
+        }
+    }
+    diesel::localization_map::set_observable_modes(geometry, modes);
+    return current;
 }
 
 bool LocalizationNode::update_planar_trust_locked(
@@ -1323,7 +1400,7 @@ bool LocalizationNode::update_planar_trust_locked(
         trust.translation_exposure = remaining * trust.translation_exposure * remaining;
         trust.rotation_exposure = remaining * trust.rotation_exposure * remaining;
         trust.time_exposure = remaining * trust.time_exposure * remaining;
-        trust.pending_weak_motion = remaining * trust.pending_weak_motion;
+        trust.weak_noise_residue = remaining * trust.weak_noise_residue;
         trust.net_weak_motion = remaining * trust.net_weak_motion;
         update_planar_exposure_locked();
     }
@@ -1336,8 +1413,7 @@ bool LocalizationNode::update_planar_trust_locked(
         trust.checkpoint = odometry;
         trust.checkpoint_ns = stamp_ns;
         trust.last_motion_ns = stamp_ns;
-        trust.pending_weak_motion.setZero();
-        trust.pending_travel = 0.0;
+        trust.weak_noise_residue.setZero();
     }
     return !trust.weak_geometry;
 }
@@ -1685,6 +1761,7 @@ void LocalizationNode::match_external_correction_locked(std::int64_t now_ns) {
         trusted_correction_.map_to_odom = correction;
         trusted_correction_.odom_to_base = odom_at_external;
         trusted_correction_.odometry_epoch = odometry_continuity_epoch_;
+        trusted_correction_.independent_map_to_odom = correction;
         alignment_seed_ = correction;
         pose_filter_.reset(correction);
     }
@@ -1840,6 +1917,7 @@ void LocalizationNode::record_registration_attempt_locked(
 
 void LocalizationNode::reject_registration_locked(const char* reason) {
     planar_trust_.recovery_evidence_ns = 0;
+    spatial_verification_.reset();
     if (std::string_view(reason) != "weak geometry motion budget exhausted") {
         planar_trust_.constraints.clear();
     }
@@ -1907,8 +1985,29 @@ void LocalizationNode::record_registration_trace_locked(RegistrationTrace trace,
     print_pose("raw", trace.raw);
     print_pose("projection_reference", trace.projection_reference);
     print_pose("projected", trace.projected);
+    print_pose("vehicle_projected", trace.vehicle_projected);
     print_pose("filtered", trace.filtered);
     print_pose("committed", trace.committed);
+    stream << " vehicle_planar_min=" << trace.vehicle_planar_fraction
+           << " spatial_residual_noise_m=" << trace.spatial_residual_noise_m
+           << " vehicle_spectrum=[";
+    for (const double value : trace.vehicle_spectrum) {
+        stream << value << ',';
+    }
+    stream << "] spatial_sigma_m=[";
+    for (const double value : trace.spatial_sigma_m) {
+        stream << value << ',';
+    }
+    stream << "] supporting_regions=[";
+    for (const auto value : trace.supporting_regions) {
+        stream << value << ',';
+    }
+    stream << "] verification_history_ns=" << trace.verification_history_ns
+           << " verification_anchor_ns=" << trace.verification_anchor_ns << " spatially_verified=[";
+    for (const bool verified : trace.spatially_verified) {
+        stream << verified << ',';
+    }
+    stream << ']';
     stream << " short_motion=" << trace.short_motion.translation_m << ','
            << trace.short_motion.rotation_rad << " long_motion=" << trace.long_motion.translation_m
            << ',' << trace.long_motion.rotation_rad
@@ -1951,10 +2050,6 @@ void LocalizationNode::on_align_timer() {
     // 量测换算必须用「那一刻」的里程计。父提交在第二次加锁时才读 odom_to_base_，
     // 拿的是配准结束（100–200 ms 后）的值，于是每一次配准都把 v·Δ 记进 map → odom。
     Eigen::Isometry3d odom_to_base_at_cloud = Eigen::Isometry3d::Identity();
-    // 被修正的量是 `map → odom`（EKF 状态），不是 `map → base`（测量端）：旋转力臂要绕
-    // 前者的原点算，否则「绕本体转」与「绕里程计原点转」相差 |o_base - o_odom| 米，
-    // 掩码会给出与下游对不上的结论（审计 L15）。同样在放锁前快照。
-    Eigen::Vector3d map_to_odom_origin = Eigen::Vector3d::Zero();
     std::int64_t stamp_ns = 0;
     // 人工种子指定全局方向。预热仍分析几何可观性，校正不投影到旧跟踪方向。
     bool relocalizing = false;
@@ -2051,7 +2146,6 @@ void LocalizationNode::on_align_timer() {
         cloud = *matched_cloud.cloud.points;
         frame_profile = matched_cloud.cloud.profile;
         odom_to_base_at_cloud = matched_cloud.odom_to_base;
-        map_to_odom_origin = alignment_seed_.translation();
         relocalizing = pending_relocalization_.has_value();
         if (pending_relocalization_) {
             relocalization_reference =
@@ -2088,78 +2182,22 @@ void LocalizationNode::on_align_timer() {
                              result.inlier_ratio, result.mean_residual_m, result.error.c_str());
     }
 
-    // 可观测性分析（decision.md D23）：配准「收敛」不等于「被约束住」，
-    // 视野一裁就可能只剩两三个方向真有约束。这里在收敛位姿上建信息矩阵并做特征分解，
-    // 后面只把修正量投影到可观子空间，不可观方向继续由里程计外推承担。
+    // Use one physical eigensystem at the registered base for both geometry and correction.
     diesel::localization_map::ObservabilityReport observability;
-    diesel::localization_map::PlanarObservability geometry;
     const bool observability_enabled = observability_ratio_threshold_ > 0.0 &&
                                        map_index_ != nullptr && map_normals_ != nullptr &&
                                        admissible;
     if (observability_enabled) {
-        observability = diesel::localization_map::analyze_observability(
+        observability = diesel::localization_map::analyze_vehicle_observability(
             cloud, result.transform, *map_index_, *map_normals_, max_correspondence_distance_m_,
-            observability_ratio_threshold_, &map_to_odom_origin);
-        geometry = diesel::localization_map::planar_observability(
-            observability, result.transform, map_to_odom_origin, observability_ratio_threshold_,
-            planar_observability_min_fraction_, weak_geometry_heading_reference_m_);
-        if (observability.degenerate()) {
-            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
-                                 "配准退化: %d/6 个方向不可观 (condition=%.1f 点面约束=%zu)",
-                                 observability.unobservable_count, observability.condition_number,
-                                 observability.inlier_count);
-        }
+            observability_ratio_threshold_, weak_geometry_heading_reference_m_, true);
     }
-    const bool nominally_sufficient =
-        !observability_enabled || geometry.minimum_fraction >= planar_observability_min_fraction_;
-    const bool project = observability_enabled && (!relocalizing || !nominally_sufficient);
-    // D62: project only the registration correction, preserving the guess and its odometry.
-    // During explicit warmup, the search guess may have followed a locally consistent raw
-    // candidate. Keep the independently supplied seed as the reference for weak corrections.
-    const Eigen::Isometry3d& projection_reference =
-        relocalization_reference ? *relocalization_reference : guess;
-    const Eigen::Isometry3d candidate =
-        project ? diesel::localization_map::project_registration_correction(
-                      projection_reference, result.transform, observability, map_to_odom_origin)
-                : result.transform;
-    Eigen::Vector3d unapplied_planar = Eigen::Vector3d::Zero();
-    bool projection_limited = false;
-    if (project && diesel::localization::is_finite(candidate)) {
-        const double raw_heading = diesel::localization::yaw_of(result.transform);
-        const Eigen::Vector3d unapplied = result.transform.translation() - candidate.translation();
-        unapplied_planar.head<2>() = Eigen::Rotation2Dd(-raw_heading) * unapplied.head<2>();
-        unapplied_planar.z() =
-            diesel::localization::wrap_angle(raw_heading - diesel::localization::yaw_of(candidate));
-        projection_limited =
-            unapplied_planar.head<2>().norm() > odometry_motion_config_.translation_slack_m ||
-            std::abs(unapplied_planar.z()) > odometry_motion_config_.rotation_slack_rad;
-        if (projection_limited) {
-            Eigen::Vector3d direction = unapplied_planar;
-            direction.z() *= weak_geometry_heading_reference_m_;
-            diesel::localization_map::include_unapplied_planar_direction(geometry, direction);
-        }
-    }
-    const bool sufficient_geometry = nominally_sufficient && !projection_limited;
     if (registration_trace_enabled_) {
         trace.guess = guess;
         if (diesel::localization::is_finite(result.transform)) {
             trace.raw = result.transform;
         }
-        if (observability_enabled) {
-            trace.projection_reference = projection_reference;
-            trace.projected = candidate;
-            std::copy_n(observability.normalized_eigenvalues.data(), trace.spectrum.size(),
-                        trace.spectrum.begin());
-            trace.planar_constraint_fractions = geometry.constrained_fraction;
-            trace.minimum_planar_fraction = geometry.minimum_fraction;
-            trace.projection_limited = projection_limited;
-            trace.unapplied_planar_innovation = unapplied_planar;
-            trace.weak_dofs = observability.unobservable_count;
-        }
         trace.align_ms = align_ms;
-        trace.constraint = !observability_enabled ? "unassessed"
-                           : sufficient_geometry  ? "sufficient"
-                                                  : "weak";
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -2207,7 +2245,6 @@ void LocalizationNode::on_align_timer() {
     sample.fitness = result.fitness;
     sample.source_points = cloud.size();
     sample.condition_number = observability_enabled ? observability.condition_number : 0.0;
-    sample.unobservable_count = observability_enabled ? observability.unobservable_count : 0;
     const auto innovation = usable_solution
                                 ? diesel::localization::pose_motion(guess, result.transform)
                                 : diesel::localization::PoseMotion{};
@@ -2221,9 +2258,6 @@ void LocalizationNode::on_align_timer() {
                             : !innovation_ok ? "registration innovation outside bounds"
                             : !fresh         ? "registration measurement stale"
                                              : nullptr;
-    if (!rejection && !diesel::localization::is_finite(candidate)) {
-        rejection = "projected registration candidate not finite";
-    }
     if (!rejection && observability_enabled && observability.inlier_count == 0) {
         rejection = "registration without geometric constraints";
     }
@@ -2231,10 +2265,118 @@ void LocalizationNode::on_align_timer() {
         cloud.size() >= health_config_.min_source_points &&
         result.mean_residual_m <= health_config_.ok_mean_residual_m &&
         result.inlier_ratio >= health_config_.ok_inlier_ratio;
+    const int single_frame_weak_dofs = observability.unobservable_count;
+    std::optional<SpatialVerification> proposed_evidence;
+    if (!rejection && observability_enabled && registration_quality_ok) {
+        proposed_evidence = verify_spatial_modes_locked(observability, result.transform,
+                                                        odom_to_base_at_cloud, stamp_ns, trace);
+    }
+
+    auto geometry = observability_enabled
+                        ? diesel::localization_map::planar_observability(
+                              observability, result.transform, planar_observability_min_fraction_)
+                        : diesel::localization_map::PlanarObservability{};
+    const bool nominally_sufficient =
+        !observability_enabled || geometry.minimum_fraction >= planar_observability_min_fraction_;
+    const bool project = observability_enabled && (!relocalizing || !nominally_sufficient);
+    // Project only the registration innovation relative to guess (D62). For an explicit
+    // weak seed, keep the propagated request as the reference whilst refining the search.
+    const Eigen::Isometry3d& projection_reference =
+        relocalization_reference ? *relocalization_reference : guess;
+    const Eigen::Isometry3d candidate =
+        project ? diesel::localization_map::project_registration_correction(
+                      projection_reference, result.transform, observability)
+                : result.transform;
+
+    if (!rejection && !diesel::localization::is_finite(candidate)) {
+        rejection = "projected registration candidate not finite";
+    }
+    Eigen::Isometry3d filtered = candidate;
+    std::optional<diesel::localization::PoseEkf> proposed_filter;
+    if (!rejection && pose_filter_.enabled()) {
+        proposed_filter = pose_filter_;
+        const Eigen::Isometry3d measurement = candidate * odom_to_base_at_cloud.inverse();
+        const auto& correction =
+            project ? proposed_filter->update_in_basis(
+                          measurement, observability.eigenvectors, observability.observable,
+                          observability.reference_point, observability.rotation_reference_m)
+                    : proposed_filter->update(measurement);
+        filtered = correction * odom_to_base_at_cloud;
+    }
+    if (!rejection && !diesel::localization::is_finite(filtered)) {
+        rejection = "filtered registration candidate not finite";
+    }
+    Eigen::Vector3d unapplied_planar = Eigen::Vector3d::Zero();
+    bool projection_limited = false;
+    if (project && !rejection) {
+        // Rechecked low-energy modes can provide trust only through the actual correction.
+        // Established strongly observed modes retain the ordinary filtered update semantics.
+        const double raw_heading = diesel::localization::yaw_of(result.transform);
+        Eigen::Vector3d unapplied = result.transform.translation() - candidate.translation();
+        double unapplied_heading =
+            diesel::localization::wrap_angle(raw_heading - diesel::localization::yaw_of(candidate));
+        if (proposed_filter &&
+            std::any_of(trace.spatially_verified.begin(), trace.spatially_verified.end(),
+                        [](bool verified) { return verified; })) {
+            auto verified = observability;
+            diesel::localization_map::set_observable_modes(verified, trace.spatially_verified);
+            const auto pending = diesel::localization_map::project_registration_correction(
+                filtered, candidate, verified);
+            unapplied += pending.translation() - filtered.translation();
+            unapplied_heading += diesel::localization::wrap_angle(
+                diesel::localization::yaw_of(pending) - diesel::localization::yaw_of(filtered));
+        }
+        unapplied_planar.head<2>() = Eigen::Rotation2Dd(-raw_heading) * unapplied.head<2>();
+        unapplied_planar.z() = diesel::localization::wrap_angle(unapplied_heading);
+        projection_limited =
+            unapplied_planar.head<2>().norm() > odometry_motion_config_.translation_slack_m ||
+            std::abs(unapplied_planar.z()) > odometry_motion_config_.rotation_slack_rad;
+        if (projection_limited) {
+            Eigen::Vector3d direction = unapplied_planar;
+            direction.z() *= weak_geometry_heading_reference_m_;
+            diesel::localization_map::include_unapplied_planar_direction(geometry, direction);
+        }
+    }
+    const bool sufficient_geometry = nominally_sufficient && !projection_limited;
+    if (observability_enabled) {
+        // Do not let support for unrelated modes lower startup's six-dimensional quality gate
+        // while the vehicle's planar pose still lacks independent constraints.
+        sample.unobservable_count = !health_.ever_ok() && !sufficient_geometry
+                                        ? single_frame_weak_dofs
+                                        : observability.unobservable_count;
+    }
+    if (observability_enabled && observability.degenerate()) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                             "配准退化: %d/6 个方向不可观 (condition=%.1f 点面约束=%zu)",
+                             observability.unobservable_count, observability.condition_number,
+                             observability.inlier_count);
+    }
+    if (registration_trace_enabled_) {
+        trace.constraint = !observability_enabled ? "unassessed"
+                           : sufficient_geometry  ? "sufficient"
+                                                  : "weak";
+        if (observability_enabled) {
+            trace.projection_reference = projection_reference;
+            trace.projected = candidate;
+            trace.vehicle_projected = candidate;
+            std::copy_n(observability.normalized_eigenvalues.data(), trace.spectrum.size(),
+                        trace.spectrum.begin());
+            trace.vehicle_spectrum = trace.spectrum;
+            std::copy_n(observability.supported_sigma_m.data(), trace.spatial_sigma_m.size(),
+                        trace.spatial_sigma_m.begin());
+            trace.supporting_regions = observability.supporting_regions;
+            trace.spatial_residual_noise_m = observability.residual_noise_m;
+            trace.vehicle_planar_fraction = geometry.minimum_fraction;
+            trace.planar_constraint_fractions = geometry.constrained_fraction;
+            trace.minimum_planar_fraction = geometry.minimum_fraction;
+            trace.projection_limited = projection_limited;
+            trace.unapplied_planar_innovation = unapplied_planar;
+            trace.weak_dofs = observability.unobservable_count;
+        }
+    }
     const bool warmup_quality_ok =
         registration_quality_ok &&
-        (!observability_enabled ||
-         observability.unobservable_count <= health_config_.max_unobservable_dofs);
+        sample.unobservable_count <= health_config_.max_unobservable_dofs;
     const bool qualifies_independent = warmup_quality_ok && sufficient_geometry;
     if (external_return_requires_geometry_) {
         if (!has_consecutive_geometry_locked(stamp_ns, !rejection && qualifies_independent,
@@ -2274,7 +2416,8 @@ void LocalizationNode::on_align_timer() {
         }
     }
     bool trust_refreshed = false;
-    if (!rejection && observability_enabled &&
+    if (!rejection && observability_enabled && !health_.odometry_stale(now_ns, last_odom_ns_) &&
+        !health_.registration_timed_out(now_ns) &&
         (initializing || health_.state() != diesel::localization::HealthState::kLost)) {
         if (initializing && !warmup_quality_ok) {
             planar_trust_ = {};
@@ -2384,6 +2527,7 @@ void LocalizationNode::on_align_timer() {
 
     // LOST 粘滞：只有人工重定位 reset 后才重新接受配准结果。
     last_registration_accepted_ = false;
+    spatial_verification_.reset();
     if (health_status_.state != diesel::localization::HealthState::kLost && sample.valid &&
         (!initializing || (quality && quality->good()))) {
         if (initializing && !first_warmup_correction_) {
@@ -2392,18 +2536,16 @@ void LocalizationNode::on_align_timer() {
         if (pending_relocalization_) {
             relocalization_seed_assurance_ = "seed locally consistent; global ambiguity unverified";
         }
-        map_to_base_ = candidate;
-        if (pose_filter_.enabled()) {
-            // 只平滑 map -> odom（D24）：量测由几何修正后的位姿换算而来，输出再与当前
-            // 里程计合回 map -> base，所以 TF 频率与坐标系语义都不变。
-            const Eigen::Isometry3d measurement = map_to_base_ * odom_to_base_at_cloud.inverse();
-            alignment_seed_ =
-                project ? pose_filter_.update_in_basis(measurement, observability.eigenvectors,
-                                                       observability.observable, map_to_odom_origin)
-                        : pose_filter_.update(measurement);
-            map_to_base_ = alignment_seed_ * odom_to_base_at_cloud;
+        map_to_base_ = filtered;
+        if (proposed_filter) {
+            pose_filter_ = *proposed_filter;
+            alignment_seed_ = pose_filter_.estimate();
         } else {
             alignment_seed_ = map_to_base_ * odom_to_base_at_cloud.inverse();
+        }
+        if (proposed_evidence && warmup_quality_ok && !projection_limited) {
+            proposed_evidence->map_to_odom = alignment_seed_;
+            spatial_verification_ = std::move(proposed_evidence);
         }
         if (registration_trace_enabled_) {
             trace.filtered = map_to_base_;
@@ -2426,10 +2568,19 @@ void LocalizationNode::on_align_timer() {
         }
         const std::int64_t independent_stamp =
             trust_refreshed ? stamp_ns : trusted_correction_.independent_stamp_ns;
-        trusted_correction_ = {
-            metadata,         map_to_base_,  alignment_seed_,       odom_to_base_at_cloud,
-            now_ns,           replay_epoch_, relocalization_epoch_, odometry_continuity_epoch_,
-            independent_stamp};
+        const auto independent_anchor = trust_refreshed
+                                            ? std::optional<Eigen::Isometry3d>(alignment_seed_)
+                                            : trusted_correction_.independent_map_to_odom;
+        trusted_correction_ = {metadata,
+                               map_to_base_,
+                               alignment_seed_,
+                               odom_to_base_at_cloud,
+                               now_ns,
+                               replay_epoch_,
+                               relocalization_epoch_,
+                               odometry_continuity_epoch_,
+                               independent_stamp,
+                               independent_anchor};
         last_registration_accepted_ = true;
         consecutive_registration_rejections_ = 0;
         registration_rejection_reason_.clear();
