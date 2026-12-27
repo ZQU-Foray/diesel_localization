@@ -1237,7 +1237,7 @@ bool LocalizationNode::has_consecutive_geometry_locked(std::int64_t stamp_ns, bo
 bool LocalizationNode::update_planar_trust_locked(
     const diesel::localization_map::PlanarObservability& geometry,
     const Eigen::Isometry3d& odometry, std::int64_t stamp_ns, double map_heading,
-    bool usable_evidence) {
+    bool usable_evidence, bool qualifies_independent) {
     auto& trust = planar_trust_;
     const double odom_heading = diesel::localization::yaw_of(odometry);
     Eigen::Matrix3d directions_to_odom = Eigen::Matrix3d::Identity();
@@ -1262,7 +1262,7 @@ bool LocalizationNode::update_planar_trust_locked(
     }
     advance_weak_motion_locked(last_odom_ns_, odom_to_base_);
     if (trust.budget_exhausted) {
-        if (!has_consecutive_geometry_locked(stamp_ns, usable_evidence && !frame_is_weak,
+        if (!has_consecutive_geometry_locked(stamp_ns, qualifies_independent,
                                              trust.recovery_evidence_ns)) {
             return false;
         }
@@ -1272,8 +1272,6 @@ bool LocalizationNode::update_planar_trust_locked(
         trust.last_motion_ns = stamp_ns;
         return true;
     }
-    trust.weak = weak_in_odom;
-
     const auto within_constraint_window = [&](const auto& sample) {
         return static_cast<double>(stamp_ns - sample.stamp_ns) / 1e9 <=
                2.0 * odometry_motion_window_sec_;
@@ -1282,8 +1280,17 @@ bool LocalizationNode::update_planar_trust_locked(
         trust.constraints.pop_front();
     }
     if (!usable_evidence) {
+        // A numerically strong but poor-quality frame is no reason to stop charging movement
+        // in directions that lacked reliable constraints before it.
+        if (frame_is_weak) {
+            trust.weak = weak_in_odom;
+        }
         return false;
     }
+    if (!frame_is_weak && !qualifies_independent) {
+        return false;
+    }
+    trust.weak = weak_in_odom;
     // Bound memory and do not count nearly simultaneous frames as independent evidence.
     constexpr double kConstraintSampleIntervalSec = 0.05;
     const double spacing_sec =
@@ -2250,9 +2257,10 @@ void LocalizationNode::on_align_timer() {
         if (initializing && !warmup_quality_ok) {
             planar_trust_ = {};
         } else {
-            trust_refreshed = update_planar_trust_locked(
-                geometry, odom_to_base_at_cloud, stamp_ns,
-                diesel::localization::yaw_of(result.transform), registration_quality_ok);
+            trust_refreshed =
+                update_planar_trust_locked(geometry, odom_to_base_at_cloud, stamp_ns,
+                                           diesel::localization::yaw_of(result.transform),
+                                           registration_quality_ok, qualifies_independent);
         }
         if (weak_motion_exhausted_locked()) {
             if (qualifies_independent) {

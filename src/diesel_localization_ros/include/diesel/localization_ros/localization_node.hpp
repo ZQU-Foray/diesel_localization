@@ -498,7 +498,8 @@ class LocalizationNode : public rclcpp::Node {
                                          std::int64_t& previous_stamp_ns) const;
     bool update_planar_trust_locked(const diesel::localization_map::PlanarObservability& geometry,
                                     const Eigen::Isometry3d& odometry, std::int64_t stamp_ns,
-                                    double map_heading, bool usable_evidence);
+                                    double map_heading, bool usable_evidence,
+                                    bool qualifies_independent);
     std::int64_t last_consumed_cloud_stamp_ns_{0};
     std::int64_t expired_unpaired_cloud_stamp_ns_{0};
     Eigen::Isometry3d odom_to_base_{Eigen::Isometry3d::Identity()};
