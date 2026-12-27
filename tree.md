@@ -109,7 +109,7 @@
 │   │   └── test/
 │   │       ├── test_grid_map.cpp
 │   │       ├── test_icp.cpp
-│   │       ├── test_observability.cpp
+│   │       ├── test_observability.cpp  点面特征空间、车体平面约束与共同航向尺度
 │   │       ├── test_pcd_loader.cpp
 │   │       ├── test_pcl_gicp.cpp      GICP 配准、稀疏及非有限点云、缓存与参数回归（仅 ON 时注册）
 │   │       ├── test_point_cloud.cpp
