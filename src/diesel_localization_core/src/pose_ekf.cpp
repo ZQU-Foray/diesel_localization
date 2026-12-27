@@ -155,13 +155,14 @@ const Eigen::Isometry3d&
 PoseEkf::update_in_basis(const Eigen::Isometry3d& measurement,
                          const Eigen::Matrix<double, kPoseDofCount, kPoseDofCount>& directions,
                          const std::array<bool, kPoseDofCount>& observable,
-                         const Eigen::Vector3d& lever_origin) {
+                         const Eigen::Vector3d& lever_origin, double rotation_reference_m) {
     if (!config_.enabled ||
         std::all_of(observable.begin(), observable.end(), [](bool v) { return v; })) {
         return update(measurement);
     }
     if (!is_finite(measurement) || !is_finite(estimate_) || !directions.allFinite() ||
-        !lever_origin.allFinite()) {
+        !lever_origin.allFinite() || !std::isfinite(rotation_reference_m) ||
+        rotation_reference_m <= 0.0) {
         return estimate_;
     }
 
@@ -176,8 +177,12 @@ PoseEkf::update_in_basis(const Eigen::Isometry3d& measurement,
     to_lever.topRightCorner<3, 3>() = -cross;
     Matrix6 from_lever = Matrix6::Identity();
     from_lever.topRightCorner<3, 3>() = cross;
-    const Matrix6 to_basis = directions.transpose() * to_lever;
-    const Matrix6 from_basis = from_lever * directions;
+    Matrix6 to_metric = Matrix6::Identity();
+    to_metric.bottomRightCorner<3, 3>() *= rotation_reference_m;
+    const Matrix6 to_basis = directions.transpose() * to_metric * to_lever;
+    to_metric.setIdentity();
+    to_metric.bottomRightCorner<3, 3>() /= rotation_reference_m;
+    const Matrix6 from_basis = from_lever * to_metric * directions;
     const Matrix6 prior = to_basis * covariance_ * to_basis.transpose();
 
     Vector6 variance;

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 
 namespace diesel::localization_map {
 
@@ -144,24 +145,107 @@ double NormalCache::coverage() const {
     return static_cast<double>(count) / static_cast<double>(valid_.size());
 }
 
-ObservabilityReport analyze_observability(const PointCloud& source,
+namespace {
+
+using Matrix6 = Eigen::Matrix<double, kDofCount, kDofCount>;
+using Vector6 = Eigen::Matrix<double, kDofCount, 1>;
+
+struct PointPlaneMatch {
+    Vector6 jacobian;
+    double residual;
+    Eigen::Vector3d target;
+};
+
+void assess_spatial_modes(const std::vector<PointPlaneMatch>& matches, double region_size_m,
+                          ObservabilityReport& report) {
+    std::vector<double> deviations;
+    deviations.reserve(matches.size());
+    for (const auto& match : matches) {
+        deviations.push_back(std::abs(match.residual));
+    }
+    const auto middle = deviations.begin() + deviations.size() / 2;
+    std::nth_element(deviations.begin(), middle, deviations.end());
+    // Convert the median absolute residual of a centred normal distribution to sigma.
+    report.residual_noise_m = std::max(std::sqrt(kMinResidualVariance), 1.4826 * *middle);
+    constexpr double kHuberCutoffSigma = 1.5;
+    const double cutoff = kHuberCutoffSigma * report.residual_noise_m;
+    struct Region {
+        Matrix6 information{Matrix6::Zero()};
+        std::size_t count{0};
+    };
+    std::map<std::array<double, 3>, Region> regions;
+    for (const auto& match : matches) {
+        const Eigen::Array3d cell = (match.target.array() / region_size_m).floor();
+        auto& region = regions[{cell.x(), cell.y(), cell.z()}];
+        const double weight =
+            std::abs(match.residual) <= cutoff ? 1.0 : cutoff / std::abs(match.residual);
+        region.information.noalias() += weight * match.jacobian * match.jacobian.transpose();
+        ++region.count;
+    }
+    // A densely sampled wall patch must not outweigh differently oriented neighbouring patches.
+    Matrix6 information = Matrix6::Zero();
+    Eigen::Matrix<double, kDofCount, 1> maximum_region = Vector6::Zero();
+    for (auto& entry : regions) {
+        auto& region = entry.second;
+        region.information /= static_cast<double>(region.count);
+        information += region.information;
+        const Vector6 contribution =
+            (report.eigenvectors.transpose() * region.information * report.eigenvectors).diagonal();
+        maximum_region = maximum_region.cwiseMax(contribution);
+    }
+    const Eigen::SelfAdjointEigenSolver<Matrix6> spatial(information);
+    if (spatial.info() != Eigen::Success) {
+        return;
+    }
+    const double tolerance =
+        std::sqrt(std::numeric_limits<double>::epsilon()) * spatial.eigenvalues().maxCoeff();
+    for (int mode = 0; mode < static_cast<int>(kDofCount); ++mode) {
+        const Vector6 direction = report.eigenvectors.col(mode);
+        const Vector6 component = spatial.eigenvectors().transpose() * direction;
+        double variance = 0.0;
+        for (int axis = 0; axis < static_cast<int>(kDofCount); ++axis) {
+            const double value = spatial.eigenvalues()(axis);
+            const double share = component(axis) * component(axis);
+            if (value > tolerance) {
+                variance += share / value;
+            } else if (share > std::sqrt(std::numeric_limits<double>::epsilon())) {
+                variance = std::numeric_limits<double>::infinity();
+                break;
+            }
+        }
+        if (std::isfinite(variance)) {
+            report.supported_sigma_m(mode) = report.residual_noise_m * std::sqrt(variance);
+        }
+        // Only count patches contributing materially to this mode, independently of point count.
+        constexpr double kMaterialPatchFraction = 0.1;
+        for (const auto& entry : regions) {
+            if (maximum_region(mode) > tolerance &&
+                direction.dot(entry.second.information * direction) >=
+                    kMaterialPatchFraction * maximum_region(mode)) {
+                ++report.supporting_regions[mode];
+            }
+        }
+    }
+}
+
+ObservabilityReport compute_observability(const PointCloud& source,
                                           const Eigen::Isometry3d& transform,
                                           const PointCloudIndex& index, const NormalCache& normals,
                                           double max_correspondence_distance_m,
                                           double eigenvalue_ratio_threshold,
-                                          const Eigen::Vector3d* lever_origin) {
+                                          const Eigen::Vector3d& lever, double rotation_reference_m,
+                                          bool assess_spatial_support) {
     ObservabilityReport report;
+    report.reference_point = lever;
+    report.rotation_reference_m = rotation_reference_m;
     if (source.empty()) {
         return report;
     }
 
     // 第一遍收集雅可比与点面残差：σ² 要由这一帧的残差统计得出，所以必须分两遍。
     // 力臂原点：默认绕本体转；调用方要修正外部位姿时必须传它的原点（审计 L15）。
-    const Eigen::Vector3d lever = lever_origin != nullptr ? *lever_origin : transform.translation();
-    std::vector<Eigen::Matrix<double, kDofCount, 1>> jacobians;
-    std::vector<double> residuals;
-    jacobians.reserve(source.points.size());
-    residuals.reserve(source.points.size());
+    std::vector<PointPlaneMatch> matches;
+    matches.reserve(source.points.size());
 
     for (const Eigen::Vector3f& point : source.points) {
         const Eigen::Vector3d moved = transform * point.cast<double>();
@@ -184,27 +268,26 @@ ObservabilityReport analyze_observability(const PointCloud& source,
         // 力臂相对 `lever` 的平移，使旋转自由度代表「绕 lever 的旋转」——
         // 与下游被修正量的语义一致。若用 map 原点做力臂，机器人离原点越远，
         // 同一个旋转在投影里就会被放大成巨大的平移。
-        jacobian.tail<3>() = (moved - lever).cross(normal);
-        jacobians.push_back(jacobian);
-        residuals.push_back(residual);
+        jacobian.tail<3>() = (moved - lever).cross(normal) / rotation_reference_m;
+        matches.push_back({jacobian, residual, target_point});
     }
 
-    if (jacobians.empty()) {
+    if (matches.empty()) {
         // 没有一对有效点面约束：6 个方向全不可观（unobservable_count 保持默认值 6）。
         return report;
     }
 
     double squared_sum = 0.0;
-    for (const double residual : residuals) {
-        squared_sum += residual * residual;
+    for (const auto& match : matches) {
+        squared_sum += match.residual * match.residual;
     }
     const double variance =
-        std::max(squared_sum / static_cast<double>(residuals.size()), kMinResidualVariance);
+        std::max(squared_sum / static_cast<double>(matches.size()), kMinResidualVariance);
 
-    for (const auto& jacobian : jacobians) {
-        report.information += (jacobian * jacobian.transpose()) / variance;
+    for (const auto& match : matches) {
+        report.information.noalias() += (match.jacobian * match.jacobian.transpose()) / variance;
     }
-    report.inlier_count = jacobians.size();
+    report.inlier_count = matches.size();
 
     const Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, kDofCount, kDofCount>> solver(
         report.information);
@@ -223,15 +306,43 @@ ObservabilityReport analyze_observability(const PointCloud& source,
     const double smallest = std::max(report.eigenvalues.minCoeff(), 0.0);
     report.condition_number = smallest > 0.0 ? largest / smallest : kInfiniteConditionNumber;
 
-    report.unobservable_count = 0;
+    std::array<bool, kDofCount> modes{};
     for (std::size_t i = 0; i < kDofCount; ++i) {
-        const bool observable = report.normalized_eigenvalues(i) >= eigenvalue_ratio_threshold;
-        report.observable[i] = observable;
-        if (!observable) {
-            ++report.unobservable_count;
-        }
+        modes[i] = report.normalized_eigenvalues(i) >= eigenvalue_ratio_threshold;
+    }
+    set_observable_modes(report, modes);
+    if (assess_spatial_support && max_correspondence_distance_m > 0.0) {
+        assess_spatial_modes(matches, max_correspondence_distance_m, report);
     }
     return report;
+}
+
+} // namespace
+
+ObservabilityReport analyze_observability(const PointCloud& source,
+                                          const Eigen::Isometry3d& transform,
+                                          const PointCloudIndex& index, const NormalCache& normals,
+                                          double max_correspondence_distance_m,
+                                          double eigenvalue_ratio_threshold,
+                                          const Eigen::Vector3d* lever_origin) {
+    const Eigen::Vector3d lever = lever_origin != nullptr ? *lever_origin : transform.translation();
+    return compute_observability(source, transform, index, normals, max_correspondence_distance_m,
+                                 eigenvalue_ratio_threshold, lever, 1.0, false);
+}
+
+ObservabilityReport
+analyze_vehicle_observability(const PointCloud& source, const Eigen::Isometry3d& registered,
+                              const PointCloudIndex& index, const NormalCache& normals,
+                              double correspondence_distance_m, double eigenvalue_ratio_threshold,
+                              double rotation_reference_m, bool assess_spatial_support) {
+    return compute_observability(source, registered, index, normals, correspondence_distance_m,
+                                 eigenvalue_ratio_threshold, registered.translation(),
+                                 rotation_reference_m, assess_spatial_support);
+}
+
+void set_observable_modes(ObservabilityReport& report, std::array<bool, kDofCount> modes) {
+    report.observable = modes;
+    report.unobservable_count = static_cast<int>(std::count(modes.begin(), modes.end(), false));
 }
 
 std::array<double, kDofCount> ObservabilityReport::unobservable_axis_fractions() const {
@@ -246,6 +357,50 @@ std::array<double, kDofCount> ObservabilityReport::unobservable_axis_fractions()
         fractions[axis] = std::clamp(fractions[axis], 0.0, 1.0);
     }
     return fractions;
+}
+
+namespace {
+
+Eigen::Matrix<double, kDofCount, 3> planar_axes(const Eigen::Isometry3d& map_to_base) {
+    Eigen::Matrix<double, kDofCount, 3> directions = Eigen::Matrix<double, kDofCount, 3>::Zero();
+    const double heading = diesel::localization::yaw_of(map_to_base);
+    directions.col(0).head<2>() << std::cos(heading), std::sin(heading);
+    directions.col(1).head<2>() << -std::sin(heading), std::cos(heading);
+    directions(5, 2) = 1.0;
+    return directions;
+}
+
+PlanarObservability classify_planar_weak(const Eigen::Matrix3d& weak,
+                                         double minimum_constraint_fraction) {
+    PlanarObservability result;
+    result.constrained_fraction =
+        (Eigen::Vector3d::Ones() - weak.diagonal()).cwiseMax(0.0).cwiseMin(1.0);
+    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solver(weak);
+    result.minimum_fraction = std::clamp(1.0 - solver.eigenvalues().maxCoeff(), 0.0, 1.0);
+    result.weak.setZero();
+    for (int mode = 0; mode < 3; ++mode) {
+        if (1.0 - solver.eigenvalues()(mode) < minimum_constraint_fraction) {
+            const Eigen::Vector3d direction = solver.eigenvectors().col(mode);
+            result.weak.noalias() += direction * direction.transpose();
+        }
+    }
+    return result;
+}
+
+} // namespace
+
+PlanarObservability planar_observability(const ObservabilityReport& report,
+                                         const Eigen::Isometry3d& map_to_base,
+                                         double minimum_constraint_fraction) {
+    const auto axes = planar_axes(map_to_base);
+    Eigen::Matrix3d weak = Eigen::Matrix3d::Zero();
+    for (std::size_t mode = 0; mode < kDofCount; ++mode) {
+        if (!report.observable[mode]) {
+            const Eigen::Vector3d direction = axes.transpose() * report.eigenvectors.col(mode);
+            weak.noalias() += direction * direction.transpose();
+        }
+    }
+    return classify_planar_weak(weak, minimum_constraint_fraction);
 }
 
 PlanarObservability
@@ -293,30 +448,15 @@ planar_observability(const ObservabilityReport& report, const Eigen::Isometry3d&
     if (common_solver.info() != Eigen::Success) {
         return result;
     }
-    Eigen::Matrix<double, kDofCount, 3> directions = Eigen::Matrix<double, kDofCount, 3>::Zero();
-    const double heading = diesel::localization::yaw_of(map_to_base);
-    directions.col(0).head<2>() << std::cos(heading), std::sin(heading);
-    directions.col(1).head<2>() << -std::sin(heading), std::cos(heading);
-    directions(5, 2) = 1.0;
-    result.weak.setZero();
+    const auto directions = planar_axes(map_to_base);
+    Eigen::Matrix3d weak = Eigen::Matrix3d::Zero();
     for (int mode = static_cast<int>(kDofCount) - weak_modes; mode < static_cast<int>(kDofCount);
          ++mode) {
         const Eigen::Vector3d direction =
             directions.transpose() * common_solver.eigenvectors().col(mode);
-        result.weak.noalias() += direction * direction.transpose();
+        weak.noalias() += direction * direction.transpose();
     }
-    result.constrained_fraction =
-        (Eigen::Vector3d::Ones() - result.weak.diagonal()).cwiseMax(0.0).cwiseMin(1.0);
-    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> planar_solver(result.weak);
-    result.minimum_fraction = std::clamp(1.0 - planar_solver.eigenvalues().maxCoeff(), 0.0, 1.0);
-    result.weak.setZero();
-    for (int mode = 0; mode < 3; ++mode) {
-        if (1.0 - planar_solver.eigenvalues()(mode) < minimum_constraint_fraction) {
-            const Eigen::Vector3d direction = planar_solver.eigenvectors().col(mode);
-            result.weak.noalias() += direction * direction.transpose();
-        }
-    }
-    return result;
+    return classify_planar_weak(weak, minimum_constraint_fraction);
 }
 
 void include_unapplied_planar_direction(PlanarObservability& geometry,
@@ -384,6 +524,19 @@ Eigen::Isometry3d project_registration_correction(const Eigen::Isometry3d& guess
     Eigen::Matrix<double, kDofCount, 1> back = projected;
     back.head<3>() -= projected.tail<3>().cross(lever_origin);
     return from_twist(back) * guess;
+}
+
+Eigen::Isometry3d project_registration_correction(const Eigen::Isometry3d& guess,
+                                                  const Eigen::Isometry3d& registered,
+                                                  const ObservabilityReport& report) {
+    const Eigen::Translation3d centre(report.reference_point);
+    const Eigen::Isometry3d local_correction =
+        centre.inverse() * registered * guess.inverse() * centre;
+    Vector6 motion = to_twist(local_correction);
+    motion.tail<3>() *= report.rotation_reference_m;
+    motion = project_delta_to_observable(motion, report);
+    motion.tail<3>() /= report.rotation_reference_m;
+    return centre * from_twist(motion) * centre.inverse() * guess;
 }
 
 } // namespace diesel::localization_map

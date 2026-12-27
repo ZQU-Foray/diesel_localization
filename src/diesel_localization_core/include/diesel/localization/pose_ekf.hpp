@@ -68,11 +68,12 @@ class PoseEkf {
 
     /// 按几何信息矩阵的正交特征基更新；弱方向增益上限沿特征方向执行（D89）。
     /// lever_origin 与配准投影使用同一 map 系旋转原点。位姿及内部协方差转换回原误差坐标。
+    /// rotation_reference_m 为特征空间中每弧度的等效米。
     const Eigen::Isometry3d&
     update_in_basis(const Eigen::Isometry3d& measurement,
                     const Eigen::Matrix<double, kPoseDofCount, kPoseDofCount>& directions,
                     const std::array<bool, kPoseDofCount>& observable,
-                    const Eigen::Vector3d& lever_origin);
+                    const Eigen::Vector3d& lever_origin, double rotation_reference_m = 1.0);
 
     const Eigen::Isometry3d& estimate() const { return estimate_; }
 
