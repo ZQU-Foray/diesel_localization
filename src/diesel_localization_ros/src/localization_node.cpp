@@ -2543,7 +2543,10 @@ void LocalizationNode::on_align_timer() {
         } else {
             alignment_seed_ = map_to_base_ * odom_to_base_at_cloud.inverse();
         }
-        if (proposed_evidence && warmup_quality_ok && !projection_limited) {
+        if (proposed_evidence && warmup_quality_ok) {
+            // Accepted frames may corroborate the next scan's spatial directions even
+            // when some of their own raw innovation was projected out. The comparison
+            // reference is the applied correction; this history never refreshes an anchor.
             proposed_evidence->map_to_odom = alignment_seed_;
             spatial_verification_ = std::move(proposed_evidence);
         }
