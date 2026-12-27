@@ -253,6 +253,28 @@ TEST(Observability, PlanarMixedModeKeepsItsPhysicalDirectionAcrossHeadingScales)
     }
 }
 
+TEST(Observability, UnappliedPlanarInnovationCannotRetainStrongEvidenceInThatDirection) {
+    PlanarObservability geometry;
+    geometry.weak.setZero();
+    geometry.constrained_fraction.setOnes();
+    geometry.minimum_fraction = 1.0;
+
+    // 20 cm of an admitted raw correction disappears in D62 projection even
+    // though the independent planar eigensystem initially classifies x as strong.
+    include_unapplied_planar_direction(geometry, Eigen::Vector3d(0.20, 0.0, 0.0));
+    EXPECT_EQ(geometry.minimum_fraction, 0.0);
+    EXPECT_TRUE(geometry.constrained_fraction.isApprox(Eigen::Vector3d(0.0, 1.0, 1.0)));
+    EXPECT_TRUE((geometry.weak * Eigen::Vector3d::UnitX()).isApprox(Eigen::Vector3d::UnitX()));
+
+    include_unapplied_planar_direction(geometry, Eigen::Vector3d(0.1, 0.1, 0.0));
+    EXPECT_TRUE(geometry.constrained_fraction.isApprox(Eigen::Vector3d(0.0, 0.0, 1.0)));
+    EXPECT_TRUE((geometry.weak * Eigen::Vector3d::UnitY()).isApprox(Eigen::Vector3d::UnitY()));
+    EXPECT_TRUE((geometry.weak * geometry.weak).isApprox(geometry.weak));
+    const auto both_weak = geometry.weak;
+    include_unapplied_planar_direction(geometry, Eigen::Vector3d(-0.1, 0.1, 0.0));
+    EXPECT_TRUE(geometry.weak.isApprox(both_weak));
+}
+
 TEST(Observability, GroundOnlyRejectsPlanarTranslation) {
     const PointCloud ground = make_ground();
     const NormalCache normals(ground, 0.3, 6);
