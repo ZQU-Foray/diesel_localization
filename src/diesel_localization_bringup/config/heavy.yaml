@@ -42,6 +42,13 @@ diesel_localization:
     odom_translation_slack_m: 0.05
     odom_rotation_slack_rad: 0.12
     odom_motion_window_sec: 0.4
+    odom_max_linear_acceleration_mps2: 10.0
+    odom_max_angular_acceleration_radps2: 40.0
+    weak_geometry_max_translation_m: 0.35
+    weak_geometry_max_rotation_rad: 0.35
+    weak_geometry_max_motion_sec: 1.0
+    planar_observability_min_fraction: 0.5
+    registration_trace_enabled: false
     max_extrapolation_sec: 0.5
     max_registration_translation_m: 0.75
     max_registration_rotation_rad: 0.6

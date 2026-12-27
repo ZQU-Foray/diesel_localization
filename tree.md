@@ -89,7 +89,7 @@
 │   │   │   ├── alignment_metrics.hpp  共享配准质量口径 + 体素近邻索引
 │   │   │   ├── grid_map.hpp           PGM 读取 + 2D 占据栅格查询
 │   │   │   ├── icp_aligner.hpp        内置点到点 ICP 后端（PCL 关闭时的兜底）
-│   │   │   ├── observability.hpp      点面残差可观测性 + 目标点云法向缓存
+│   │   │   ├── observability.hpp      点面残差可观测性、车体平面约束、目标点云法向缓存
 │   │   │   ├── pcd_loader.hpp         PCD（ascii/binary）读取
 │   │   │   ├── pcl_gicp_aligner.hpp   PCL GICP 后端（默认，仅 ON 时编译）
 │   │   │   ├── point_cloud.hpp        PointCloud 容器/体素降采样/变换
@@ -129,7 +129,7 @@
 │   │   ├── include/diesel/localization_ros/
 │   │   │   ├── adapters.hpp           点云/里程计/外部位姿校验与转换
 │   │   │   ├── conversion.hpp         ROS ↔ core/map 类型转换
-│   │   │   ├── localization_node.hpp  主节点、输入配对、连续性窗口、可信校正与发布诊断
+│   │   │   ├── localization_node.hpp  主节点、输入配对、运动窗口、弱方向预算、校正与逐帧诊断
 │   │   │   └── map_server_node.hpp    地图服务节点
 │   │   ├── src/
 │   │   │   ├── adapters.cpp                  ROS 输入头、点云布局/字节序与位姿校验转换

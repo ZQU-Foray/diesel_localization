@@ -96,6 +96,43 @@ class LocalizationNode : public rclcpp::Node {
         std::string reason;
     };
 
+    /// Optional trajectory of a consumed cloud through the candidate and commit stages (D98).
+    struct RegistrationTrace {
+        std::int64_t cloud_stamp_ns{0};
+        std::uint64_t replay_epoch{0};
+        std::uint64_t relocalization_epoch{0};
+        std::uint64_t odometry_epoch{0};
+        std::uint64_t external_epoch{0};
+        std::optional<Eigen::Isometry3d> guess;
+        std::optional<Eigen::Isometry3d> raw;
+        std::optional<Eigen::Isometry3d> projection_reference;
+        std::optional<Eigen::Isometry3d> projected;
+        std::optional<Eigen::Isometry3d> filtered;
+        std::optional<Eigen::Isometry3d> committed;
+        std::array<double, diesel::localization_map::kDofCount> spectrum{};
+        Eigen::Vector3d planar_constraint_fractions{Eigen::Vector3d::Zero()};
+        Eigen::Matrix3d weak_projector_odom{Eigen::Matrix3d::Zero()};
+        double minimum_planar_fraction{0.0};
+        std::string constraint{"unassessed"};
+        std::string reason;
+        std::string seed_assurance;
+        double align_ms{0.0};
+        std::size_t source_points{0};
+        std::size_t target_points{0};
+        int weak_dofs{0};
+        std::int64_t independent_stamp_ns{0};
+        std::int64_t correction_stamp_ns{0};
+        bool trust_refreshed{false};
+        diesel::localization::PoseMotion short_motion;
+        diesel::localization::PoseMotion long_motion;
+        diesel::localization::PoseMotion speed_change;
+        diesel::localization::PoseMotion weak_motion;
+        double weak_motion_sec{0.0};
+        diesel::localization::PoseMotion weak_directional_motion;
+        double weak_directional_motion_sec{0.0};
+        diesel::localization::PoseMotion weak_net_motion;
+    };
+
     /// 只汇总已经执行的配准尝试，所有字段使用相同分母 samples。
     struct ProfileTotals {
         CloudProfile cloud;
@@ -160,6 +197,9 @@ class LocalizationNode : public rclcpp::Node {
         std::int64_t correction_accepted_ros_ns{0};
         bool last_registration_accepted{false};
         std::optional<RegistrationDiagnostic> registration_attempt;
+        std::optional<RegistrationTrace> registration_trace;
+        std::int64_t independent_correction_stamp_ns{0};
+        std::string relocalization_seed_assurance;
         std::string odometry_continuity_reason;
         std::string output_reason;
         /// 初始化的现行等待原因、首次实际故障及状态机预热进度（D79）。
@@ -222,6 +262,9 @@ class LocalizationNode : public rclcpp::Node {
                                             const diesel::localization::PoseMotion& innovation,
                                             bool observability_assessed, const char* reason);
     void reject_registration_locked(const char* reason);
+    void record_registration_trace_locked(RegistrationTrace trace, const char* reason);
+    bool map_supports_seed(const Eigen::Isometry3d& pose) const;
+    void start_lidar_warmup_locked();
 
     // 参数
     std::string map_manifest_;
@@ -247,6 +290,12 @@ class LocalizationNode : public rclcpp::Node {
     double max_correspondence_distance_m_{0.5};
     diesel::localization::OdometryMotionConfig odometry_motion_config_;
     double odometry_motion_window_sec_{0.0};
+    diesel::localization::PoseMotion odometry_max_acceleration_;
+    diesel::localization::PoseMotion weak_geometry_motion_limit_;
+    double weak_geometry_heading_reference_m_{0.0};
+    double weak_geometry_time_limit_sec_{0.0};
+    double planar_observability_min_fraction_{0.0};
+    bool registration_trace_enabled_{false};
     double max_extrapolation_sec_{0.0};
     diesel::localization::PoseMotion max_registration_innovation_;
 
@@ -318,6 +367,7 @@ class LocalizationNode : public rclcpp::Node {
     std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
 
     diesel::localization_map::PriorMap map_;
+    Eigen::AlignedBox2d map_seed_bounds_;
     bool has_map_{false};
     /// 地图不可用的原因（空 = 地图正常）。非空时健康状态被锁在 `LOST`，
     /// `map → odom` 一帧都不发：没有地图就没有配准，任何位姿都是无源的（decision.md D36）。
@@ -399,6 +449,9 @@ class LocalizationNode : public rclcpp::Node {
         diesel::localization::PoseMotion accumulated;
     };
     std::deque<OdometryMotionSample> odometry_motion_window_;
+    diesel::localization::PoseMotion short_odometry_motion_;
+    diesel::localization::PoseMotion long_odometry_motion_;
+    diesel::localization::PoseMotion odometry_speed_change_;
     std::uint64_t odometry_continuity_epoch_{0};
     /// Exclusive lower bound for interpolation in the current continuous segment.
     std::int64_t odometry_segment_floor_ns_{0};
@@ -412,6 +465,36 @@ class LocalizationNode : public rclcpp::Node {
     void record_odometry_processing_locked(std::int64_t stamp_ns, std::int64_t arrival_ns,
                                            std::int64_t now_ns);
     bool cloud_stamp_usable_locked(std::int64_t stamp_ns) const;
+    struct PlanarTrust {
+        struct Constraint {
+            std::int64_t stamp_ns;
+            Eigen::Matrix3d observed;
+        };
+        std::deque<Constraint> constraints;
+        /// Motion and evidence are expressed on the fixed odometry XY and heading axes.
+        Eigen::Matrix3d weak{Eigen::Matrix3d::Zero()};
+        Eigen::Matrix3d translation_exposure{Eigen::Matrix3d::Zero()};
+        Eigen::Matrix3d rotation_exposure{Eigen::Matrix3d::Zero()};
+        Eigen::Matrix3d time_exposure{Eigen::Matrix3d::Zero()};
+        Eigen::Vector3d pending_weak_motion{Eigen::Vector3d::Zero()};
+        Eigen::Vector3d net_weak_motion{Eigen::Vector3d::Zero()};
+        diesel::localization::PoseMotion directional_motion;
+        double directional_motion_sec{0.0};
+        double pending_travel{0.0};
+        Eigen::Isometry3d checkpoint{Eigen::Isometry3d::Identity()};
+        std::int64_t checkpoint_ns{0};
+        std::int64_t last_motion_ns{0};
+        double map_from_odom_heading{0.0};
+        bool weak_geometry{false};
+    };
+    PlanarTrust planar_trust_;
+    void advance_weak_motion_locked(std::int64_t stamp_ns, const Eigen::Isometry3d& odometry);
+    void update_planar_exposure_locked();
+    diesel::localization::PoseMotion net_weak_motion_locked() const;
+    bool weak_motion_exhausted_locked() const;
+    bool update_planar_trust_locked(const diesel::localization_map::PlanarObservability& geometry,
+                                    const Eigen::Isometry3d& odometry, std::int64_t stamp_ns,
+                                    double map_heading, bool usable_evidence);
     std::int64_t last_consumed_cloud_stamp_ns_{0};
     std::int64_t expired_unpaired_cloud_stamp_ns_{0};
     Eigen::Isometry3d odom_to_base_{Eigen::Isometry3d::Identity()};
@@ -424,6 +507,8 @@ class LocalizationNode : public rclcpp::Node {
     std::int64_t last_external_ns_{0};
     /// 当前校正来自外部位姿，且其过期尚未计入健康状态。
     bool has_current_external_correction_{false};
+    /// Weak-budget handover waits for independent geometry before restarting LiDAR warmup.
+    bool external_return_requires_geometry_{false};
     /// Established LiDAR loss survives independent external handover until a new generation.
     std::string lidar_loss_before_external_;
     diesel::localization::HealthStatus health_status_;
@@ -440,10 +525,12 @@ class LocalizationNode : public rclcpp::Node {
         std::uint64_t replay_epoch{0};
         std::uint64_t relocalization_epoch{0};
         std::uint64_t odometry_epoch{0};
+        std::int64_t independent_stamp_ns{0};
     };
     /// Rejected or unfinished work cannot modify the last trusted measurement snapshot.
     TrustedCorrection trusted_correction_;
     std::optional<RegistrationDiagnostic> registration_attempt_;
+    std::optional<RegistrationTrace> registration_trace_;
     unsigned consecutive_registration_rejections_{0};
     std::string registration_rejection_reason_;
     /// 最近的配准是否真正提交校正。拒绝时仍按 D72 发布未知协方差。
@@ -452,12 +539,15 @@ class LocalizationNode : public rclcpp::Node {
     double unobservable_noise_scale_{1.0};
     struct PendingRelocalization {
         Eigen::Isometry3d map_to_base_at_request;
+        Eigen::Isometry3d map_to_odom_at_request{Eigen::Isometry3d::Identity()};
         bool anchored{false};
     };
     /// 均由 mutex_ 保护；请求戳是节点时钟，与量测戳须具有共同时间基准。
     std::optional<PendingRelocalization> pending_relocalization_;
     std::int64_t last_relocalize_request_ns_{0};
     std::uint64_t relocalization_epoch_{0};
+    std::optional<Eigen::Isometry3d> first_warmup_correction_;
+    std::string relocalization_seed_assurance_;
 
     /// Diagnostics 的计数成员。`odom_received_` 用原子量：它要在持有 `mutex_` 之前累加，
     /// 否则「进入次数」就等价于「处理次数」，区分不出排队与丢弃。其余计数都在 `mutex_` 内更新。
