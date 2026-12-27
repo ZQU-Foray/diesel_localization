@@ -4748,8 +4748,8 @@ TEST(LocalizationNodeTest, Issue31RoundTwoDiscardedProjectionCannotRefreshIndepe
     auto aligner = std::make_unique<RegistrationResultAligner>();
     auto* registration = aligner.get();
     auto overrides = round_two_observability();
-    // The legacy six-axis ratios at a distant lever may be weak even when
-    // the re-centered vehicle-plane geometry is independently observable.
+    // A full wall scene initializes the node. At the measurement under test
+    // the robot sees only the corridor walls, so X is physically unobservable.
     overrides[1] = rclcpp::Parameter("max_unobservable_dofs", 6);
     overrides.emplace_back("registration_trace_enabled", true);
     constexpr double kOdometryOffsetM = 40.0;
@@ -4770,12 +4770,14 @@ TEST(LocalizationNodeTest, Issue31RoundTwoDiscardedProjectionCannotRefreshIndepe
     ASSERT_EQ(independent, replay.stamp(3200).nanoseconds());
 
     // Match the approx. 0.20 m unapplied horizontal innovation from the
-    // recorded wrap run at ROS 5.256 s, with known geometry and no extra odom step.
+    // recorded wrap run at ROS 5.256 s, with no extra odom step.
     constexpr double kMeasuredCorrectionM = 0.20;
     const Eigen::Vector3d aligned_at_base{kOdometryOffsetM + kMeasuredCorrectionM, 0.0, 0.0};
-    auto source = walls;
-    for (auto& point : source) {
-        point -= aligned_at_base.cast<float>();
+    std::vector<Eigen::Vector3f> source;
+    for (const auto& point : walls) {
+        if (std::abs(point.y()) > 3.0F) {
+            source.push_back(point - aligned_at_base.cast<float>());
+        }
     }
     ASSERT_NO_FATAL_FAILURE(replay.clock(3300));
     ASSERT_NO_FATAL_FAILURE(replay.send_odom(3300, kOdometryOffsetM));
@@ -4792,6 +4794,278 @@ TEST(LocalizationNodeTest, Issue31RoundTwoDiscardedProjectionCannotRefreshIndepe
     EXPECT_EQ(trace->constraint, "weak");
     EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_DEGRADED);
     EXPECT_TRUE(harness.last_state().pose_valid);
+}
+
+TEST(LocalizationNodeTest, Issue31RoundThreeFarOriginKeepsStrongVehicleCorrection) {
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* registration = aligner.get();
+    auto overrides = round_two_observability();
+    overrides[1] = rclcpp::Parameter("max_unobservable_dofs", 6);
+    overrides.emplace_back("registration_trace_enabled", true);
+    // Same full wall geometry and 40 m odometry origin that motivated the D62
+    // incident. Translating the origin cannot remove a physical constraint.
+    constexpr double kOdometryOffsetM = 40.0;
+    constexpr double kMeasuredCorrectionM = 0.20;
+    auto walls = round_two_walls();
+    for (auto& point : walls) {
+        point.x() += static_cast<float>(kOdometryOffsetM);
+    }
+    C2ReplayScenario replay(false, std::move(aligner), nullptr, d2_pcd(walls), overrides);
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    const Eigen::Vector3d odom_at_base{kOdometryOffsetM, 0.0, 0.0};
+    for (int stamp : {3000, 3100, 3200}) {
+        ASSERT_NO_FATAL_FAILURE(
+            round_two_motion_frame(replay, *registration, stamp, odom_at_base, walls));
+    }
+    ASSERT_TRUE(harness.last_state().pose_valid) << harness.last_state().reason;
+
+    const Eigen::Vector3d aligned_at_base{kOdometryOffsetM + kMeasuredCorrectionM, 0.0, 0.0};
+    auto source = walls;
+    for (auto& point : source) {
+        point -= aligned_at_base.cast<float>();
+    }
+    ASSERT_NO_FATAL_FAILURE(replay.clock(3300));
+    ASSERT_NO_FATAL_FAILURE(replay.send_odom(3300, kOdometryOffsetM));
+    registration->set_result(round_two_scan(aligned_at_base));
+    ASSERT_NO_FATAL_FAILURE(round_two_observe_scan(replay, 3300, source));
+
+    const auto trace = harness.diagnostics().registration_trace;
+    ASSERT_TRUE(trace);
+    ASSERT_TRUE(trace->raw && trace->projected && trace->committed);
+    // 5 mm exceeds the fixture's float-conversion error at 40 m by three orders of magnitude.
+    EXPECT_NEAR(trace->raw->translation().x() - trace->projected->translation().x(), 0.0, 0.005);
+    EXPECT_FALSE(trace->projection_limited);
+    EXPECT_EQ(trace->constraint, "sufficient");
+    EXPECT_TRUE(harness.last_state().pose_valid);
+}
+
+TEST(LocalizationNodeTest, Issue31RoundThreeRecordedStaticJitterDoesNotExhaustWeakBudget) {
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* registration = aligner.get();
+    C2ReplayScenario replay(false, std::move(aligner), nullptr, round_two_map(),
+                            round_two_observability());
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    const auto walls = round_two_walls();
+    const auto floor = d3_ground(12, 12);
+    for (int stamp : {3000, 3100, 3200}) {
+        ASSERT_NO_FATAL_FAILURE(
+            round_two_motion_frame(replay, *registration, stamp, Eigen::Vector3d::Zero(), walls));
+    }
+    ASSERT_TRUE(harness.last_state().pose_valid);
+    const auto independent = harness.diagnostics().independent_correction_stamp_ns;
+
+    struct RelativePose {
+        int elapsed_ms;
+        Eigen::Vector3d translation;
+    };
+    // Round 2 official static yaw-zero 0.25 m run, ROS 10.268 s through 12.394 s.
+    // PointLIO xyz is re-centered on the first sample that produced a valid pose.
+    // The Gazebo base stays fixed at (11.0, 1.5) within 2e-9 m. A floor-only scan
+    // isolates odometry accounting from any independent horizontal correction.
+    const RelativePose jitter[] = {
+        {105, {0.020647, 0.042802, 0.000252}},    {204, {0.022064, 0.033098, -0.001088}},
+        {305, {0.003598, -0.022758, -0.015498}},  {404, {0.010382, 0.005407, -0.008272}},
+        {510, {0.024754, 0.052509, 0.003760}},    {608, {0.020774, 0.041125, 0.000210}},
+        {709, {0.006387, -0.014454, -0.001276}},  {808, {0.008442, -0.002941, -0.002979}},
+        {914, {0.020529, 0.036478, -0.002270}},   {1013, {0.014914, 0.034340, -0.009673}},
+        {1113, {0.007057, -0.011722, -0.003371}}, {1212, {0.002646, -0.014737, -0.002100}},
+        {1318, {0.007489, 0.010614, 0.004172}},   {1417, {0.013894, 0.023963, -0.004178}},
+        {1518, {0.017292, 0.020920, 0.000060}},   {1618, {0.006311, -0.009835, 0.000475}},
+        {1722, {0.010265, 0.007627, -0.002135}},  {1823, {0.011010, 0.015647, -0.003559}},
+        {1920, {0.011882, 0.013708, -0.003173}},  {2026, {0.015724, 0.021775, 0.004564}},
+        {2125, {0.016615, 0.031065, -0.006645}},
+    };
+    for (const auto& sample : jitter) {
+        SCOPED_TRACE(sample.elapsed_ms);
+        ASSERT_NO_FATAL_FAILURE(round_two_motion_frame(
+            replay, *registration, 3200 + sample.elapsed_ms, sample.translation, floor));
+        EXPECT_TRUE(harness.last_state().pose_valid) << harness.last_state().reason;
+        EXPECT_EQ(harness.diagnostics().independent_correction_stamp_ns, independent);
+    }
+    EXPECT_FALSE(harness.has_lost());
+}
+
+TEST(LocalizationNodeTest, Issue31RoundThreeMarginalCorrectionRequiresTwoFreshSupportedScans) {
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* registration = aligner.get();
+    auto overrides = round_two_observability();
+    overrides.emplace_back("registration_trace_enabled", true);
+    // Keep the source fresh while separately testing expiration of the 0.8 s evidence window.
+    overrides.emplace_back("lidar_timeout_sec", 1.2);
+    overrides.emplace_back("lost_timeout_sec", 2.0);
+    C2ReplayScenario replay(false, std::move(aligner), nullptr, round_two_map(), overrides);
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    const auto walls = round_two_walls();
+    auto supported = d3_ground(12, 12);
+    for (const auto& point : walls) {
+        if (std::abs(point.y()) > 3.0F ||
+            (std::abs(point.x()) > 3.0F && (std::abs(point.y()) == 1.5F || point.y() == 0.0F) &&
+             (std::abs(point.z()) == 1.0F || point.z() == 0.0F))) {
+            supported.push_back(point);
+        }
+    }
+    for (int stamp : {3000, 3100, 3200}) {
+        ASSERT_NO_FATAL_FAILURE(
+            round_two_motion_frame(replay, *registration, stamp, Eigen::Vector3d::Zero(), walls));
+    }
+    ASSERT_TRUE(harness.last_state().pose_valid);
+    const auto original_anchor = harness.diagnostics().independent_correction_stamp_ns;
+    ASSERT_EQ(original_anchor, replay.stamp(3200).nanoseconds());
+
+    // The only X-constraining points inhabit distinct known map regions with few
+    // points per region. They have low relative eigenvalue but a finite absolute scale.
+    constexpr double kInnovationM = 0.03;
+    for (auto& point : supported) {
+        point.x() -= static_cast<float>(kInnovationM);
+    }
+    auto frame = [&](int stamp, bool converged) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(stamp));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(stamp, 0.0));
+        auto result = round_two_scan({kInnovationM, 0.0, 0.0});
+        result.converged = converged;
+        registration->set_result(result);
+        ASSERT_NO_FATAL_FAILURE(round_two_observe_scan(replay, stamp, supported));
+        const auto trace = harness.diagnostics().registration_trace;
+        if (trace && trace->projected) {
+            std::printf("ISSUE31_ROUND3_EVIDENCE stamp_ms=%d geometry=%s planar=%.3f,%.3f,%.3f "
+                        "projected_x=%.4f independent_ns=%lld reason=%s\n",
+                        stamp, trace->constraint.c_str(), trace->planar_constraint_fractions.x(),
+                        trace->planar_constraint_fractions.y(),
+                        trace->planar_constraint_fractions.z(), trace->projected->translation().x(),
+                        static_cast<long long>(trace->independent_stamp_ns), trace->reason.c_str());
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(frame(3300, false));
+    ASSERT_NO_FATAL_FAILURE(frame(3400, true));
+    EXPECT_EQ(harness.diagnostics().independent_correction_stamp_ns, original_anchor);
+    replay.cloud_points(3400, supported);
+    ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+    EXPECT_EQ(harness.diagnostics().independent_correction_stamp_ns, original_anchor);
+
+    ASSERT_NO_FATAL_FAILURE(frame(3500, true));
+    const auto trace = harness.diagnostics().registration_trace;
+    ASSERT_TRUE(trace && trace->raw && trace->projected && trace->committed);
+    EXPECT_EQ(trace->constraint, "sufficient");
+    EXPECT_NEAR(trace->projected->translation().x(), trace->raw->translation().x(), 0.005);
+    EXPECT_NEAR(trace->committed->translation().x(), kInnovationM, 0.005);
+    // The marginal component is now measured. The full-plane recovery history
+    // still requires a subsequent sufficient scan before replacing the anchor.
+    EXPECT_EQ(harness.diagnostics().independent_correction_stamp_ns, original_anchor);
+    ASSERT_NO_FATAL_FAILURE(frame(3600, true));
+    const auto fresh_anchor = harness.diagnostics().independent_correction_stamp_ns;
+    EXPECT_EQ(fresh_anchor, replay.stamp(3600).nanoseconds());
+
+    for (int stamp = 3700; stamp <= 4400; stamp += 100) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(stamp));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(stamp, 0.0));
+    }
+    ASSERT_NO_FATAL_FAILURE(frame(4500, true));
+    EXPECT_EQ(harness.diagnostics().independent_correction_stamp_ns, fresh_anchor);
+    ASSERT_NO_FATAL_FAILURE(frame(4600, true));
+    EXPECT_EQ(harness.diagnostics().independent_correction_stamp_ns, fresh_anchor);
+    ASSERT_NO_FATAL_FAILURE(frame(4700, true));
+    EXPECT_EQ(harness.diagnostics().independent_correction_stamp_ns,
+              replay.stamp(4700).nanoseconds());
+    EXPECT_TRUE(harness.last_state().pose_valid);
+}
+
+TEST(LocalizationNodeTest, Issue31RoundThreeUnconstrainedSmallInnovationsNeverRefreshEvidence) {
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* registration = aligner.get();
+    auto overrides = round_two_observability();
+    overrides.emplace_back("registration_trace_enabled", true);
+    C2ReplayScenario replay(false, std::move(aligner), nullptr, round_two_map(), overrides);
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    const auto walls = round_two_walls();
+    for (int stamp : {3000, 3100, 3200}) {
+        ASSERT_NO_FATAL_FAILURE(
+            round_two_motion_frame(replay, *registration, stamp, Eigen::Vector3d::Zero(), walls));
+    }
+    const auto independent = harness.diagnostics().independent_correction_stamp_ns;
+    ASSERT_EQ(independent, replay.stamp(3200).nanoseconds());
+    auto floor = d3_ground(12, 12);
+    constexpr double kInnovationM = 0.03;
+    for (auto& point : floor) {
+        point.x() -= static_cast<float>(kInnovationM);
+    }
+    for (int stamp : {3300, 3400, 3500, 3600}) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(stamp));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(stamp, 0.0));
+        registration->set_result(round_two_scan({kInnovationM, 0.0, 0.0}));
+        ASSERT_NO_FATAL_FAILURE(round_two_observe_scan(replay, stamp, floor));
+        EXPECT_EQ(harness.diagnostics().independent_correction_stamp_ns, independent);
+        EXPECT_TRUE(harness.last_state().pose_valid);
+        EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_DEGRADED);
+    }
+    // Short weak intervals can recover in the same LiDAR source once the map
+    // actually constrains the vehicle again, with no explicit reseed.
+    for (int stamp : {3700, 3800, 3900}) {
+        ASSERT_NO_FATAL_FAILURE(
+            round_two_motion_frame(replay, *registration, stamp, Eigen::Vector3d::Zero(), walls));
+        EXPECT_TRUE(harness.last_state().pose_valid);
+        EXPECT_EQ(harness.last_state().source, LocalizationState::SOURCE_SENTRY_LIDAR);
+    }
+    EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_OK);
+    EXPECT_EQ(harness.diagnostics().independent_correction_stamp_ns,
+              replay.stamp(3900).nanoseconds());
+}
+
+TEST(LocalizationNodeTest, Issue31RoundThreeDeficientSeedCannotWarmUpFromRepeatedStrip) {
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* registration = aligner.get();
+    C2ReplayScenario replay(false, std::move(aligner), nullptr, round_two_map(),
+                            round_two_observability());
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    ASSERT_NO_FATAL_FAILURE(replay.clock(3000));
+    ASSERT_NO_FATAL_FAILURE(replay.send_odom(3000, 0.0));
+    using Relocalize = diesel_localization_ros::srv::Relocalize;
+    auto client = harness.spy().create_client<Relocalize>("/localization/relocalize");
+    ASSERT_TRUE(harness.wait_until([&] { return client->service_is_ready(); }, 700ms));
+    // The official 225 degree staged pose can repeatedly see a floor strip,
+    // with adequate point count yet only two strongly constrained directions.
+    constexpr double kYaw = -2.356194490192345;
+    auto request = std::make_shared<Relocalize::Request>();
+    request->mode = Relocalize::Request::MODE_GEOMETRIC;
+    request->initial_pose.pose.orientation.z = std::sin(kYaw / 2.0);
+    request->initial_pose.pose.orientation.w = std::cos(kYaw / 2.0);
+    auto response = client->async_send_request(request);
+    ASSERT_EQ(response.wait_for(700ms), std::future_status::ready);
+    ASSERT_TRUE(response.get()->accepted);
+    auto result = round_two_scan(Eigen::Vector3d::Zero());
+    result.transform.linear() =
+        Eigen::AngleAxisd(kYaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    auto frame = [&](int stamp, std::vector<Eigen::Vector3f> points) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(stamp));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(stamp, 0.0));
+        const Eigen::Matrix3f inverse = result.transform.linear().transpose().cast<float>();
+        for (auto& point : points) {
+            point = inverse * point;
+        }
+        registration->set_result(result);
+        ASSERT_NO_FATAL_FAILURE(round_two_observe_scan(replay, stamp, points));
+    };
+    const auto strip = d3_ground(24, 1);
+    for (int stamp : {3100, 3200, 3300, 3400}) {
+        ASSERT_NO_FATAL_FAILURE(frame(stamp, strip));
+        const auto diag = harness.diagnostics();
+        ASSERT_TRUE(diag.registration_attempt);
+        EXPECT_GE(diag.registration_attempt->sample.source_points, 100U);
+        EXPECT_GE(diag.registration_attempt->sample.unobservable_count, 4);
+        EXPECT_EQ(diag.initialization_good_frames, 0);
+        EXPECT_FALSE(harness.last_state().pose_valid);
+        EXPECT_EQ(diag.tf_published, 0U);
+    }
+    const auto walls = round_two_walls();
+    for (int stamp : {3500, 3600, 3700}) {
+        ASSERT_NO_FATAL_FAILURE(frame(stamp, walls));
+    }
+    EXPECT_TRUE(harness.last_state().pose_valid) << harness.last_state().reason;
+    EXPECT_GT(harness.diagnostics().tf_published, 0U);
 }
 
 TEST(LocalizationNodeTest, Issue31RoundTwoRelocalizationRequiresConsistentLocalCandidates) {
