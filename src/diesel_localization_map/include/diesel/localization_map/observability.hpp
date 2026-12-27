@@ -106,6 +106,22 @@ struct ObservabilityReport {
     std::array<double, kDofCount> unobservable_axis_fractions() const;
 };
 
+/// Effective weak subspace on vehicle forward, lateral and heading directions.
+/// The three projected axes can individually look usable while a linear combination is weak.
+struct PlanarObservability {
+    Eigen::Matrix3d weak{Eigen::Matrix3d::Identity()};
+    Eigen::Vector3d constrained_fraction{Eigen::Vector3d::Zero()};
+    double minimum_fraction{0.0};
+};
+
+/// Recenter the six-dimensional information at the vehicle, normalize the rotation lever scale,
+/// and restrict its weak eigenspace to the vehicle's planar directions.
+/// `heading_reference_m` expresses heading perturbations in a common scale (m/rad) across frames.
+PlanarObservability
+planar_observability(const ObservabilityReport& report, const Eigen::Isometry3d& map_to_base,
+                     const Eigen::Vector3d& lever_origin, double eigenvalue_ratio_threshold,
+                     double minimum_constraint_fraction, double heading_reference_m = 1.0);
+
 /// 条件数上限的哨兵值：最小特征值为 0（即某个方向完全没有约束）时用它代替 inf，
 /// 免得下游拿 inf 做比较得到 NaN。
 inline constexpr double kInfiniteConditionNumber = 1e12;

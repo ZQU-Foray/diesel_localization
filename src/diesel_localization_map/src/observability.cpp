@@ -2,6 +2,8 @@
 
 #include "diesel/localization_map/observability.hpp"
 
+#include "diesel/localization/geometry.hpp"
+
 #include <Eigen/Eigenvalues>
 
 #include <algorithm>
@@ -243,6 +245,77 @@ std::array<double, kDofCount> ObservabilityReport::unobservable_axis_fractions()
         fractions[axis] = std::clamp(fractions[axis], 0.0, 1.0);
     }
     return fractions;
+}
+
+PlanarObservability
+planar_observability(const ObservabilityReport& report, const Eigen::Isometry3d& map_to_base,
+                     const Eigen::Vector3d& lever_origin, double eigenvalue_ratio_threshold,
+                     double minimum_constraint_fraction, double heading_reference_m) {
+    PlanarObservability result;
+    using Matrix6d = Eigen::Matrix<double, kDofCount, kDofCount>;
+    Matrix6d at_base = Matrix6d::Identity();
+    const Eigen::Vector3d offset = map_to_base.translation() - lever_origin;
+    for (int axis = 0; axis < 3; ++axis) {
+        // A unit angular perturbation at the base induces this translation at the old lever.
+        at_base.block<3, 1>(0, axis + 3) = offset.cross(Eigen::Vector3d::Unit(axis));
+    }
+    const Matrix6d centered = at_base.transpose() * report.information * at_base;
+    const double translation_information = centered.topLeftCorner<3, 3>().trace();
+    const double rotation_information = centered.bottomRightCorner<3, 3>().trace();
+    if (!(translation_information > 0.0) || !centered.allFinite()) {
+        return result;
+    }
+    // At least a one-metre lever keeps tiny rotational constraints from being amplified.
+    const double lever_scale =
+        std::sqrt(std::max(1.0, rotation_information / translation_information));
+    Matrix6d scale = Matrix6d::Identity();
+    scale.bottomRightCorner<3, 3>() /= lever_scale;
+    const Matrix6d normalized = scale * centered * scale;
+    const Eigen::SelfAdjointEigenSolver<Matrix6d> solver(normalized);
+    if (solver.info() != Eigen::Success || !(solver.eigenvalues().maxCoeff() > 0.0)) {
+        return result;
+    }
+    const double cutoff = eigenvalue_ratio_threshold * solver.eigenvalues().maxCoeff();
+    Matrix6d common_weak = Matrix6d::Zero();
+    int weak_modes = 0;
+    for (int mode = 0; mode < static_cast<int>(kDofCount); ++mode) {
+        if (solver.eigenvalues()(mode) < cutoff) {
+            auto direction = solver.eigenvectors().col(mode).eval();
+            direction.tail<3>() *= heading_reference_m / lever_scale;
+            common_weak.noalias() += direction * direction.transpose();
+            ++weak_modes;
+        }
+    }
+    // Scaling changes how modes overlap. Restore an orthonormal basis of the same physical
+    // weak subspace before projecting it on planar directions.
+    const Eigen::SelfAdjointEigenSolver<Matrix6d> common_solver(common_weak);
+    if (common_solver.info() != Eigen::Success) {
+        return result;
+    }
+    Eigen::Matrix<double, kDofCount, 3> directions = Eigen::Matrix<double, kDofCount, 3>::Zero();
+    const double heading = diesel::localization::yaw_of(map_to_base);
+    directions.col(0).head<2>() << std::cos(heading), std::sin(heading);
+    directions.col(1).head<2>() << -std::sin(heading), std::cos(heading);
+    directions(5, 2) = 1.0;
+    result.weak.setZero();
+    for (int mode = static_cast<int>(kDofCount) - weak_modes; mode < static_cast<int>(kDofCount);
+         ++mode) {
+        const Eigen::Vector3d direction =
+            directions.transpose() * common_solver.eigenvectors().col(mode);
+        result.weak.noalias() += direction * direction.transpose();
+    }
+    result.constrained_fraction =
+        (Eigen::Vector3d::Ones() - result.weak.diagonal()).cwiseMax(0.0).cwiseMin(1.0);
+    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> planar_solver(result.weak);
+    result.minimum_fraction = std::clamp(1.0 - planar_solver.eigenvalues().maxCoeff(), 0.0, 1.0);
+    result.weak.setZero();
+    for (int mode = 0; mode < 3; ++mode) {
+        if (1.0 - planar_solver.eigenvalues()(mode) < minimum_constraint_fraction) {
+            const Eigen::Vector3d direction = planar_solver.eigenvectors().col(mode);
+            result.weak.noalias() += direction * direction.transpose();
+        }
+    }
+    return result;
 }
 
 Eigen::Matrix<double, kDofCount, 1>
