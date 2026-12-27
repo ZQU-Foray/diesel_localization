@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace diesel::localization_map {
 
@@ -316,6 +317,19 @@ planar_observability(const ObservabilityReport& report, const Eigen::Isometry3d&
         }
     }
     return result;
+}
+
+void include_unapplied_planar_direction(PlanarObservability& geometry,
+                                        const Eigen::Vector3d& direction) {
+    const Eigen::Vector3d remaining = direction - geometry.weak * direction;
+    // Leave the rank unchanged if the direction is already in the weak span to roundoff.
+    if (remaining.norm() > std::sqrt(std::numeric_limits<double>::epsilon()) * direction.norm()) {
+        const Eigen::Vector3d basis = remaining.normalized();
+        geometry.weak.noalias() += basis * basis.transpose();
+    }
+    geometry.constrained_fraction =
+        (Eigen::Vector3d::Ones() - geometry.weak.diagonal()).cwiseMax(0.0).cwiseMin(1.0);
+    geometry.minimum_fraction = 0.0;
 }
 
 Eigen::Matrix<double, kDofCount, 1>

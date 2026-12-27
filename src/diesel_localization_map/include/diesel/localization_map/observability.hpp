@@ -122,6 +122,11 @@ planar_observability(const ObservabilityReport& report, const Eigen::Isometry3d&
                      const Eigen::Vector3d& lever_origin, double eigenvalue_ratio_threshold,
                      double minimum_constraint_fraction, double heading_reference_m = 1.0);
 
+/// Mark a direction whose measured innovation was materially removed by correction projection.
+/// The finite nonzero direction uses the same vehicle axes and common metre scale as `weak`.
+void include_unapplied_planar_direction(PlanarObservability& geometry,
+                                        const Eigen::Vector3d& direction);
+
 /// 条件数上限的哨兵值：最小特征值为 0（即某个方向完全没有约束）时用它代替 inf，
 /// 免得下游拿 inf 做比较得到 NaN。
 inline constexpr double kInfiniteConditionNumber = 1e12;

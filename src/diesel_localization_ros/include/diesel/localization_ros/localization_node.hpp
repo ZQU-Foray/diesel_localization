@@ -111,6 +111,8 @@ class LocalizationNode : public rclcpp::Node {
         std::optional<Eigen::Isometry3d> committed;
         std::array<double, diesel::localization_map::kDofCount> spectrum{};
         Eigen::Vector3d planar_constraint_fractions{Eigen::Vector3d::Zero()};
+        Eigen::Vector3d unapplied_planar_innovation{Eigen::Vector3d::Zero()};
+        bool projection_limited{false};
         Eigen::Matrix3d weak_projector_odom{Eigen::Matrix3d::Zero()};
         double minimum_planar_fraction{0.0};
         std::string constraint{"unassessed"};

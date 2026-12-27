@@ -1882,7 +1882,9 @@ void LocalizationNode::record_registration_trace_locked(RegistrationTrace trace,
         stream << value << ',';
     }
     stream << "] planar_fraction=[" << trace.planar_constraint_fractions.transpose()
-           << "] planar_min=" << trace.minimum_planar_fraction << " constraint=" << trace.constraint
+           << "] planar_min=" << trace.minimum_planar_fraction
+           << " projection_limited=" << trace.projection_limited << " unapplied_planar=["
+           << trace.unapplied_planar_innovation.transpose() << "] constraint=" << trace.constraint
            << " weak_projector_odom=[";
     for (int row = 0; row < trace.weak_projector_odom.rows(); ++row) {
         for (int col = 0; col < trace.weak_projector_odom.cols(); ++col) {
@@ -2108,9 +2110,9 @@ void LocalizationNode::on_align_timer() {
                                  observability.inlier_count);
         }
     }
-    const bool sufficient_geometry =
+    const bool nominally_sufficient =
         !observability_enabled || geometry.minimum_fraction >= planar_observability_min_fraction_;
-    const bool project = observability_enabled && (!relocalizing || !sufficient_geometry);
+    const bool project = observability_enabled && (!relocalizing || !nominally_sufficient);
     // D62: project only the registration correction, preserving the guess and its odometry.
     // During explicit warmup, the search guess may have followed a locally consistent raw
     // candidate. Keep the independently supplied seed as the reference for weak corrections.
@@ -2120,6 +2122,24 @@ void LocalizationNode::on_align_timer() {
         project ? diesel::localization_map::project_registration_correction(
                       projection_reference, result.transform, observability, map_to_odom_origin)
                 : result.transform;
+    Eigen::Vector3d unapplied_planar = Eigen::Vector3d::Zero();
+    bool projection_limited = false;
+    if (project && diesel::localization::is_finite(candidate)) {
+        const double raw_heading = diesel::localization::yaw_of(result.transform);
+        const Eigen::Vector3d unapplied = result.transform.translation() - candidate.translation();
+        unapplied_planar.head<2>() = Eigen::Rotation2Dd(-raw_heading) * unapplied.head<2>();
+        unapplied_planar.z() =
+            diesel::localization::wrap_angle(raw_heading - diesel::localization::yaw_of(candidate));
+        projection_limited =
+            unapplied_planar.head<2>().norm() > odometry_motion_config_.translation_slack_m ||
+            std::abs(unapplied_planar.z()) > odometry_motion_config_.rotation_slack_rad;
+        if (projection_limited) {
+            Eigen::Vector3d direction = unapplied_planar;
+            direction.z() *= weak_geometry_heading_reference_m_;
+            diesel::localization_map::include_unapplied_planar_direction(geometry, direction);
+        }
+    }
+    const bool sufficient_geometry = nominally_sufficient && !projection_limited;
     if (registration_trace_enabled_) {
         trace.guess = guess;
         if (diesel::localization::is_finite(result.transform)) {
@@ -2132,6 +2152,8 @@ void LocalizationNode::on_align_timer() {
                         trace.spectrum.begin());
             trace.planar_constraint_fractions = geometry.constrained_fraction;
             trace.minimum_planar_fraction = geometry.minimum_fraction;
+            trace.projection_limited = projection_limited;
+            trace.unapplied_planar_innovation = unapplied_planar;
             trace.weak_dofs = observability.unobservable_count;
         }
         trace.align_ms = align_ms;
