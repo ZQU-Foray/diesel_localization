@@ -1303,17 +1303,17 @@ bool LocalizationNode::update_planar_trust_locked(
     for (const auto& sample : trust.constraints) {
         observed_sum += sample.observed;
     }
-    // One frame can contribute at most one unit to a mode. The latest frame must also support
-    // a recovered mode, so stale constraints cannot clear newly incurred weak exposure.
+    // Restrict the evidence to the latest observed subspace before finding sustained modes.
+    // Testing the overlap of the original modes could remove a component of current weak motion.
     constexpr double kIndependentEvidence = 1.5;
-    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solver(observed_sum);
+    const Eigen::Matrix3d current_evidence = observed * observed_sum * observed;
+    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solver(current_evidence);
     Eigen::Matrix3d remaining = Eigen::Matrix3d::Identity();
     unsigned recovered_modes = 0;
     if (solver.info() == Eigen::Success) {
         for (int mode = 0; mode < 3; ++mode) {
             const Eigen::Vector3d direction = solver.eigenvectors().col(mode);
-            if (solver.eigenvalues()(mode) >= kIndependentEvidence &&
-                direction.dot(observed * direction) >= planar_observability_min_fraction_) {
+            if (solver.eigenvalues()(mode) >= kIndependentEvidence) {
                 remaining.noalias() -= direction * direction.transpose();
                 ++recovered_modes;
             }
