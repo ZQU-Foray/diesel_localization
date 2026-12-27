@@ -606,6 +606,7 @@ void LocalizationNode::reset_replay_epoch_locked(std::int64_t now_ns, bool forwa
     last_external_ns_ = 0;
     has_current_external_correction_ = false;
     external_return_requires_geometry_ = false;
+    external_return_evidence_ns_ = 0;
     lidar_loss_before_external_.clear();
     trusted_correction_ = TrustedCorrection{};
     registration_attempt_.reset();
@@ -757,6 +758,8 @@ void LocalizationNode::record_tf_failure(std::string& route_error, const std::st
     // 不能让故障之前的配准在恢复之后提交，也不能跨故障累积启动预热。
     first_warmup_correction_.reset();
     planar_trust_.constraints.clear();
+    planar_trust_.recovery_evidence_ns = 0;
+    external_return_evidence_ns_ = 0;
     if (!health_.ever_ok()) {
         planar_trust_ = {};
     }
@@ -992,6 +995,7 @@ void LocalizationNode::break_odometry_continuity_locked(std::int64_t stamp_ns, s
                                                         const char* reason,
                                                         bool first_sample_usable) {
     ++odometry_continuity_epoch_;
+    external_return_evidence_ns_ = 0;
     odometry_segment_floor_ns_ = first_sample_usable ? stamp_ns - 1 : stamp_ns;
     odometry_continuity_reason_ = reason;
     odometry_motion_window_.clear();
@@ -1170,6 +1174,9 @@ void LocalizationNode::advance_weak_motion_locked(std::int64_t stamp_ns,
     const double translation_noise = odometry_motion_config_.translation_slack_m / 2.0;
     const double rotation_noise = odometry_motion_config_.rotation_slack_rad / 2.0;
     if (translation <= translation_noise && rotation <= rotation_noise) {
+        const auto net = net_weak_motion_locked();
+        trust.budget_exhausted |= net.translation_m > weak_geometry_motion_limit_.translation_m ||
+                                  net.rotation_rad > weak_geometry_motion_limit_.rotation_rad;
         return;
     }
     const Eigen::Vector3d direction = trust.pending_weak_motion.normalized();
@@ -1187,6 +1194,12 @@ void LocalizationNode::advance_weak_motion_locked(std::int64_t stamp_ns,
     trust.pending_weak_motion.setZero();
     trust.pending_travel = 0.0;
     update_planar_exposure_locked();
+    const auto net = net_weak_motion_locked();
+    trust.budget_exhausted |= std::max(trust.directional_motion.translation_m, net.translation_m) >
+                                  weak_geometry_motion_limit_.translation_m ||
+                              std::max(trust.directional_motion.rotation_rad, net.rotation_rad) >
+                                  weak_geometry_motion_limit_.rotation_rad ||
+                              trust.directional_motion_sec > weak_geometry_time_limit_sec_;
 }
 
 void LocalizationNode::update_planar_exposure_locked() {
@@ -1209,13 +1222,16 @@ diesel::localization::PoseMotion LocalizationNode::net_weak_motion_locked() cons
 }
 
 bool LocalizationNode::weak_motion_exhausted_locked() const {
-    const auto& trust = planar_trust_;
-    const auto net = net_weak_motion_locked();
-    return std::max(trust.directional_motion.translation_m, net.translation_m) >
-               weak_geometry_motion_limit_.translation_m ||
-           std::max(trust.directional_motion.rotation_rad, net.rotation_rad) >
-               weak_geometry_motion_limit_.rotation_rad ||
-           trust.directional_motion_sec > weak_geometry_time_limit_sec_;
+    return planar_trust_.budget_exhausted;
+}
+
+bool LocalizationNode::has_consecutive_geometry_locked(std::int64_t stamp_ns, bool sufficient,
+                                                       std::int64_t& previous_stamp_ns) const {
+    const double elapsed = static_cast<double>(stamp_ns - previous_stamp_ns) / 1e9;
+    const bool confirmed = sufficient && previous_stamp_ns > 0 && elapsed > 0.0 &&
+                           elapsed <= 2.0 * odometry_motion_window_sec_;
+    previous_stamp_ns = sufficient ? stamp_ns : 0;
+    return confirmed;
 }
 
 bool LocalizationNode::update_planar_trust_locked(
@@ -1245,6 +1261,17 @@ bool LocalizationNode::update_planar_trust_locked(
         trust.weak_geometry = frame_is_weak;
     }
     advance_weak_motion_locked(last_odom_ns_, odom_to_base_);
+    if (trust.budget_exhausted) {
+        if (!has_consecutive_geometry_locked(stamp_ns, usable_evidence && !frame_is_weak,
+                                             trust.recovery_evidence_ns)) {
+            return false;
+        }
+        trust = {};
+        trust.checkpoint = odometry;
+        trust.checkpoint_ns = stamp_ns;
+        trust.last_motion_ns = stamp_ns;
+        return true;
+    }
     trust.weak = weak_in_odom;
 
     const auto within_constraint_window = [&](const auto& sample) {
@@ -1805,6 +1832,7 @@ void LocalizationNode::record_registration_attempt_locked(
 }
 
 void LocalizationNode::reject_registration_locked(const char* reason) {
+    planar_trust_.recovery_evidence_ns = 0;
     if (std::string_view(reason) != "weak geometry motion budget exhausted") {
         planar_trust_.constraints.clear();
     }
@@ -1893,6 +1921,7 @@ void LocalizationNode::record_registration_trace_locked(RegistrationTrace trace,
 void LocalizationNode::start_lidar_warmup_locked() {
     has_current_external_correction_ = false;
     external_return_requires_geometry_ = false;
+    external_return_evidence_ns_ = 0;
     health_.reset();
     health_status_ = diesel::localization::HealthStatus{};
     initialization_first_failure_.clear();
@@ -1989,6 +2018,8 @@ void LocalizationNode::on_align_timer() {
             trace.constraint = "rejected";
             record_registration_trace_locked(std::move(trace), reason);
             if (external_return_requires_geometry_) {
+                external_return_evidence_ns_ = 0;
+                record_registration_attempt_locked(sample, target_size, {}, false, reason);
                 return;
             }
             update_lidar_health_locked(sample, now_ns, reason);
@@ -2142,6 +2173,12 @@ void LocalizationNode::on_align_timer() {
     }
     diesel::localization::RegistrationSample sample;
     sample.stamp_ns = stamp_ns;
+    sample.mean_residual_m = result.mean_residual_m;
+    sample.inlier_ratio = result.inlier_ratio;
+    sample.fitness = result.fitness;
+    sample.source_points = cloud.size();
+    sample.condition_number = observability_enabled ? observability.condition_number : 0.0;
+    sample.unobservable_count = observability_enabled ? observability.unobservable_count : 0;
     const auto innovation = usable_solution
                                 ? diesel::localization::pose_motion(guess, result.transform)
                                 : diesel::localization::PoseMotion{};
@@ -2171,10 +2208,16 @@ void LocalizationNode::on_align_timer() {
          observability.unobservable_count <= health_config_.max_unobservable_dofs);
     const bool qualifies_independent = warmup_quality_ok && sufficient_geometry;
     if (external_return_requires_geometry_) {
-        if (rejection || !qualifies_independent) {
-            trace.constraint = rejection ? "rejected" : "weak";
-            record_registration_trace_locked(
-                std::move(trace), rejection ? rejection : "waiting for independent lidar geometry");
+        if (!has_consecutive_geometry_locked(stamp_ns, !rejection && qualifies_independent,
+                                             external_return_evidence_ns_)) {
+            constexpr const char* waiting = "waiting for consecutive independent lidar geometry";
+            const char* reason = rejection ? rejection : waiting;
+            if (rejection) {
+                trace.constraint = "rejected";
+            }
+            record_registration_attempt_locked(sample, map_.cloud.size(), innovation,
+                                               observability_enabled, reason);
+            record_registration_trace_locked(std::move(trace), reason);
             return;
         }
         start_lidar_warmup_locked();
@@ -2211,26 +2254,22 @@ void LocalizationNode::on_align_timer() {
                 geometry, odom_to_base_at_cloud, stamp_ns,
                 diesel::localization::yaw_of(result.transform), registration_quality_ok);
         }
-        if (!sufficient_geometry && weak_motion_exhausted_locked()) {
+        if (weak_motion_exhausted_locked()) {
+            if (qualifies_independent) {
+                // The first strong candidate cannot replace the last committed correction.
+                constexpr const char* probation = "waiting for consecutive independent geometry";
+                record_registration_attempt_locked(sample, map_.cloud.size(), innovation,
+                                                   observability_enabled, probation);
+                record_registration_trace_locked(std::move(trace), probation);
+                return;
+            }
             rejection = "weak geometry motion budget exhausted";
-        } else if (qualifies_independent && weak_motion_exhausted_locked()) {
-            // Keep the first strong candidate in probation after output has been gated.
-            // Its tentative stamp cannot replace the last committed correction.
-            record_registration_trace_locked(std::move(trace),
-                                             "waiting for consecutive independent geometry");
-            return;
         }
     }
     if (rejection) {
         trace.constraint = "rejected";
     }
     sample.valid = rejection == nullptr;
-    sample.mean_residual_m = result.mean_residual_m;
-    sample.inlier_ratio = result.inlier_ratio;
-    sample.fitness = result.fitness;
-    sample.source_points = cloud.size();
-    sample.condition_number = observability_enabled ? observability.condition_number : 0.0;
-    sample.unobservable_count = observability_enabled ? observability.unobservable_count : 0;
     // 配准已结束并重新持锁：健康判活用现在的最新有效里程计，校正仍用开算时的同云戳快照。
     const auto previous_health_state = health_status_.state;
     std::optional<diesel::localization::RegistrationQuality> quality;
@@ -2895,6 +2934,7 @@ void LocalizationNode::on_relocalize(
         last_external_ns_ = 0;
         has_current_external_correction_ = false;
         external_return_requires_geometry_ = false;
+        external_return_evidence_ns_ = 0;
         lidar_loss_before_external_.clear();
         trusted_correction_ = TrustedCorrection{};
         registration_attempt_.reset();

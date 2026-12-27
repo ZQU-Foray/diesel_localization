@@ -484,14 +484,18 @@ class LocalizationNode : public rclcpp::Node {
         Eigen::Isometry3d checkpoint{Eigen::Isometry3d::Identity()};
         std::int64_t checkpoint_ns{0};
         std::int64_t last_motion_ns{0};
+        std::int64_t recovery_evidence_ns{0};
         double map_from_odom_heading{0.0};
         bool weak_geometry{false};
+        bool budget_exhausted{false};
     };
     PlanarTrust planar_trust_;
     void advance_weak_motion_locked(std::int64_t stamp_ns, const Eigen::Isometry3d& odometry);
     void update_planar_exposure_locked();
     diesel::localization::PoseMotion net_weak_motion_locked() const;
     bool weak_motion_exhausted_locked() const;
+    bool has_consecutive_geometry_locked(std::int64_t stamp_ns, bool sufficient,
+                                         std::int64_t& previous_stamp_ns) const;
     bool update_planar_trust_locked(const diesel::localization_map::PlanarObservability& geometry,
                                     const Eigen::Isometry3d& odometry, std::int64_t stamp_ns,
                                     double map_heading, bool usable_evidence);
@@ -509,6 +513,7 @@ class LocalizationNode : public rclcpp::Node {
     bool has_current_external_correction_{false};
     /// Weak-budget handover waits for independent geometry before restarting LiDAR warmup.
     bool external_return_requires_geometry_{false};
+    std::int64_t external_return_evidence_ns_{0};
     /// Established LiDAR loss survives independent external handover until a new generation.
     std::string lidar_loss_before_external_;
     diesel::localization::HealthStatus health_status_;
