@@ -8,6 +8,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+
 namespace diesel::localization_map {
 namespace {
 
@@ -198,6 +200,57 @@ TEST(Observability, SingleWallRejectsTangentialTranslation) {
 
     EXPECT_GT(report.unobservable_count, 0);
     EXPECT_TRUE(report.degenerate());
+}
+
+TEST(Observability, PlanarMotionBudgetDistinguishesWallNormalFromTangentAtRobotHeading) {
+    const PointCloud wall = make_wall();
+    const NormalCache normals(wall, 0.3, 6);
+    const PointCloudIndex index(wall, 0.5);
+    const Eigen::Vector3d lever = Eigen::Vector3d::Zero();
+    const auto report =
+        analyze_observability(wall, Eigen::Isometry3d::Identity(), index, normals, 0.5, kThreshold);
+    ASSERT_GT(report.inlier_count, 1000U);
+    constexpr double kPlanarConstraint = 0.5;
+    const auto aligned = planar_observability(report, Eigen::Isometry3d::Identity(), lever,
+                                              kThreshold, kPlanarConstraint);
+    EXPECT_GT(aligned.constrained_fraction.x(), 0.95);
+    EXPECT_LT(aligned.constrained_fraction.y(), 0.05);
+    EXPECT_LT((aligned.weak * Eigen::Vector3d::UnitX()).norm(), 0.05);
+    EXPECT_GT((aligned.weak * Eigen::Vector3d::UnitY()).norm(), 0.95);
+
+    Eigen::Isometry3d facing_along_wall = Eigen::Isometry3d::Identity();
+    const double right_angle = std::acos(0.0);
+    facing_along_wall.linear() =
+        Eigen::AngleAxisd(right_angle, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    const auto rotated =
+        planar_observability(report, facing_along_wall, lever, kThreshold, kPlanarConstraint);
+    EXPECT_LT(rotated.constrained_fraction.x(), 0.05);
+    EXPECT_GT(rotated.constrained_fraction.y(), 0.95);
+    EXPECT_GT((rotated.weak * Eigen::Vector3d::UnitX()).norm(), 0.95);
+    EXPECT_LT((rotated.weak * Eigen::Vector3d::UnitY()).norm(), 0.05);
+    EXPECT_LT(rotated.minimum_fraction, kPlanarConstraint);
+}
+
+TEST(Observability, PlanarMixedModeKeepsItsPhysicalDirectionAcrossHeadingScales) {
+    // A null mode that combines 1 m of x displacement and 1 rad of yaw.
+    Eigen::Matrix<double, kDofCount, 1> null_mode;
+    null_mode << 1.0, 0.0, 0.0, 0.0, 0.0, 1.0;
+    null_mode.normalize();
+    ObservabilityReport report;
+    report.information.setIdentity();
+    report.information.noalias() -= null_mode * null_mode.transpose();
+    const auto base = Eigen::Isometry3d::Identity();
+    for (double scale : {0.5, 1.0, 2.0}) {
+        SCOPED_TRACE(scale);
+        const auto planar =
+            planar_observability(report, base, Eigen::Vector3d::Zero(), kThreshold, 0.5, scale);
+        const auto weak = Eigen::Vector3d(1.0, 0.0, scale).normalized();
+        const auto perpendicular = Eigen::Vector3d(scale, 0.0, -1.0).normalized();
+        EXPECT_LT((planar.weak * weak - weak).norm(), 1e-8);
+        EXPECT_LT((planar.weak * perpendicular).norm(), 1e-8);
+        EXPECT_LT((planar.weak * Eigen::Vector3d::UnitY()).norm(), 1e-8);
+        EXPECT_NEAR(planar.minimum_fraction, 0.0, 1e-8);
+    }
 }
 
 TEST(Observability, GroundOnlyRejectsPlanarTranslation) {
