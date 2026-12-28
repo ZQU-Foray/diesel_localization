@@ -5598,19 +5598,31 @@ TEST(LocalizationNodeTest, Issue31RoundFourAutoRejectsCloudAtOrBeforeNewExternal
         ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
         EXPECT_EQ(harness.diagnostics().align_runs, alignment_attempts);
         ASSERT_NO_FATAL_FAILURE(replay.clock(3300));
-        // Accept the external correction while the scan awaits its odometry
-        // bracket. The bracket must not authorize a cloud at or before 3300.
+        // Accept a newer or equal external fix while the cloud awaits its bracket.
         ASSERT_NO_FATAL_FAILURE(send_external(3300));
         ASSERT_NO_FATAL_FAILURE(replay.send_odom(3300, 0.0));
         ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+        if (pending_cloud_stamp < 3300) {
+            EXPECT_FALSE(harness.wait_until(
+                [&] { return harness.diagnostics().align_runs > alignment_attempts; }, 280ms));
+        } else {
+            EXPECT_TRUE(harness.wait_until(
+                [&] {
+                    const auto diagnostics = harness.diagnostics();
+                    return diagnostics.align_runs > alignment_attempts &&
+                           diagnostics.registration_attempt &&
+                           diagnostics.registration_attempt->sample.stamp_ns ==
+                               replay.stamp(pending_cloud_stamp).nanoseconds();
+                },
+                700ms));
+        }
         EXPECT_FALSE(harness.wait_until([&] { return !harness.last_state().pose_valid; }, 280ms))
             << harness.last_state().reason;
         EXPECT_TRUE(harness.last_state().pose_valid) << harness.last_state().reason;
         EXPECT_EQ(harness.last_state().source, LocalizationState::SOURCE_EXTERNAL_ODOM);
         EXPECT_EQ(harness.diagnostics().accepted_correction.sample.stamp_ns,
                   replay.stamp(3300).nanoseconds());
-        // An eligible older scan may be inspected as one shadow observation,
-        // but it must not commit or start a new source's warmup by itself.
+        // The equal-stamp observation must not commit or start LiDAR warmup by itself.
         EXPECT_EQ(harness.diagnostics().initialization_good_frames,
                   before.initialization_good_frames);
         EXPECT_NO_FATAL_FAILURE(replay.wait_tf(3300, kExternalX));
@@ -5628,6 +5640,94 @@ TEST(LocalizationNodeTest, Issue31RoundFourAutoRejectsCloudAtOrBeforeNewExternal
         EXPECT_EQ(harness.diagnostics().accepted_correction.sample.stamp_ns,
                   replay.stamp(3600).nanoseconds());
     }
+}
+
+TEST(LocalizationNodeTest, Issue31RoundFourSameStampCloudsCanQualifyAfterExternalUpdates) {
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* registration = aligner.get();
+    auto overrides = round_two_observability();
+    overrides.emplace_back("lidar_timeout_sec", 0.8);
+    C2ReplayScenario replay(true, std::move(aligner), "auto", round_two_map(), overrides);
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    constexpr double kExternalX = 0.10;
+    auto send_external = [&](int stamp) {
+        replay.external_pose(stamp, kExternalX);
+        ASSERT_TRUE(harness.wait_until(
+            [&] {
+                return harness.diagnostics().accepted_correction.sample.stamp_ns ==
+                       replay.stamp(stamp).nanoseconds();
+            },
+            700ms));
+    };
+    for (int stamp : {3000, 3100, 3200}) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(stamp));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(stamp, 0.0));
+        ASSERT_NO_FATAL_FAILURE(send_external(stamp));
+    }
+    ASSERT_NO_FATAL_FAILURE(replay.observe(LocalizationState::STATE_OK, true));
+    ASSERT_NO_FATAL_FAILURE(replay.wait_tf(3200, kExternalX));
+    const auto external_votes = harness.diagnostics().initialization_good_frames;
+    auto source = round_two_walls();
+    for (auto& point : source) {
+        point.x() -= static_cast<float>(kExternalX);
+    }
+    registration->set_result(round_two_scan({kExternalX, 0.0, 0.0}));
+
+    for (int stamp : {3300, 3400}) {
+        SCOPED_TRACE(stamp);
+        ASSERT_NO_FATAL_FAILURE(replay.clock(stamp));
+        const auto runs = harness.diagnostics().align_runs;
+        // The exact same order recurs at distinct stamps. The cloud is pending when the
+        // external update is accepted, and becomes paired only after the matching odometry.
+        replay.cloud_points(stamp, source);
+        ASSERT_TRUE(harness.wait_until(
+            [&] {
+                return harness.diagnostics().last_cloud_measurement_ns ==
+                       replay.stamp(stamp).nanoseconds();
+            },
+            700ms));
+        EXPECT_EQ(harness.diagnostics().align_runs, runs);
+        ASSERT_NO_FATAL_FAILURE(send_external(stamp));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(stamp, 0.0));
+        EXPECT_TRUE(harness.wait_until(
+            [&] {
+                const auto diag = harness.diagnostics();
+                return diag.align_runs > runs && diag.registration_attempt &&
+                       diag.registration_attempt->sample.stamp_ns ==
+                           replay.stamp(stamp).nanoseconds();
+            },
+            500ms))
+            << "a cloud paired at the current external stamp must be observable";
+        ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+        EXPECT_EQ(harness.diagnostics().accepted_correction.sample.stamp_ns,
+                  replay.stamp(stamp).nanoseconds());
+        if (stamp == 3300) {
+            EXPECT_TRUE(harness.last_state().pose_valid);
+            EXPECT_EQ(harness.last_state().source, LocalizationState::SOURCE_EXTERNAL_ODOM);
+            EXPECT_EQ(harness.diagnostics().initialization_good_frames, external_votes);
+            EXPECT_NO_FATAL_FAILURE(replay.wait_tf(stamp, kExternalX));
+        } else {
+            EXPECT_FALSE(harness.last_state().pose_valid)
+                << "two shadow observations start, but must not count toward, actual warmup";
+            EXPECT_EQ(harness.diagnostics().initialization_good_frames, 0);
+        }
+    }
+    const auto tf_after_shadow = harness.diagnostics().tf_published;
+    for (int stamp : {3500, 3600, 3700}) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(stamp));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(stamp, 0.0));
+        ASSERT_NO_FATAL_FAILURE(round_two_observe_scan(replay, stamp, source));
+        if (stamp < 3700) {
+            EXPECT_FALSE(harness.last_state().pose_valid);
+            EXPECT_EQ(harness.diagnostics().initialization_good_frames, (stamp - 3400) / 100);
+            EXPECT_EQ(harness.diagnostics().tf_published, tf_after_shadow);
+        }
+    }
+    EXPECT_TRUE(harness.last_state().pose_valid);
+    EXPECT_EQ(harness.last_state().source, LocalizationState::SOURCE_SENTRY_LIDAR);
+    EXPECT_EQ(harness.diagnostics().accepted_correction.sample.stamp_ns,
+              replay.stamp(3700).nanoseconds());
 }
 
 TEST(LocalizationNodeTest, Issue31RoundFourAutoRejectsPairedSparseReturnBeforeWarmup) {
@@ -5905,6 +6005,128 @@ TEST(LocalizationNodeTest, Issue31RoundFourHardDiscontinuityClearsLidarHandoverW
     EXPECT_EQ(harness.last_state().source, LocalizationState::SOURCE_SENTRY_LIDAR);
     EXPECT_EQ(harness.diagnostics().accepted_correction.sample.stamp_ns,
               replay.stamp(3800).nanoseconds());
+}
+
+TEST(LocalizationNodeTest, Issue31RoundFourStrongLowQualityDoesNotRefreshIndependentAnchor) {
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* registration = aligner.get();
+    auto overrides = round_two_observability();
+    overrides.emplace_back("registration_trace_enabled", true);
+    C2ReplayScenario replay(false, std::move(aligner), nullptr, round_two_map(), overrides);
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    const auto walls = round_two_walls();
+    for (int stamp : {3000, 3100, 3200}) {
+        ASSERT_NO_FATAL_FAILURE(
+            round_two_motion_frame(replay, *registration, stamp, Eigen::Vector3d::Zero(), walls));
+    }
+    ASSERT_TRUE(harness.last_state().pose_valid);
+    ASSERT_EQ(harness.last_state().state, LocalizationState::STATE_OK);
+    const auto independent = harness.diagnostics().independent_correction_stamp_ns;
+    ASSERT_EQ(independent, replay.stamp(3200).nanoseconds());
+
+    ASSERT_NO_FATAL_FAILURE(replay.clock(3300));
+    ASSERT_NO_FATAL_FAILURE(replay.send_odom(3300, 0.0));
+    auto result = round_two_scan(Eigen::Vector3d::Zero());
+    // The otherwise strong frame is acceptable for short-term tracking, but
+    // 0.18 m residual exceeds the OK quality cutoff of 0.15 m.
+    result.mean_residual_m = 0.18;
+    registration->set_result(result);
+    ASSERT_NO_FATAL_FAILURE(round_two_observe_scan(replay, 3300, walls));
+    const auto diagnostics = harness.diagnostics();
+    ASSERT_TRUE(diagnostics.registration_trace);
+    const auto& trace = *diagnostics.registration_trace;
+    EXPECT_TRUE(harness.last_state().pose_valid) << harness.last_state().reason;
+    EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_DEGRADED);
+    EXPECT_EQ(trace.constraint, "sufficient");
+    EXPECT_GE(trace.minimum_planar_fraction, 0.5);
+    EXPECT_EQ(diagnostics.accepted_correction.sample.stamp_ns, replay.stamp(3300).nanoseconds());
+    EXPECT_FALSE(trace.trust_refreshed);
+    EXPECT_EQ(trace.independent_stamp_ns, independent);
+    EXPECT_EQ(diagnostics.independent_correction_stamp_ns, independent);
+    ASSERT_NO_FATAL_FAILURE(
+        round_two_motion_frame(replay, *registration, 3400, Eigen::Vector3d::Zero(), walls));
+    EXPECT_EQ(harness.diagnostics().independent_correction_stamp_ns,
+              replay.stamp(3400).nanoseconds());
+}
+
+TEST(LocalizationNodeTest, Issue31RoundFourWeakHandoverDropsOvertakenPendingClouds) {
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* registration = aligner.get();
+    auto overrides = round_two_observability();
+    overrides.emplace_back("lidar_timeout_sec", 0.8);
+    C2ReplayScenario replay(false, std::move(aligner), "auto", round_two_map(), overrides);
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    const auto walls = round_two_walls();
+    const auto floor = d3_ground(12, 12);
+    for (int stamp : {3000, 3100, 3200}) {
+        ASSERT_NO_FATAL_FAILURE(
+            round_two_motion_frame(replay, *registration, stamp, Eigen::Vector3d::Zero(), walls));
+    }
+    ASSERT_TRUE(harness.last_state().pose_valid);
+    for (int index = 1; index <= 6; ++index) {
+        ASSERT_NO_FATAL_FAILURE(round_two_motion_frame(replay, *registration, 3200 + index * 100,
+                                                       {index * 0.08, 0.0, 0.0}, floor));
+    }
+    ASSERT_FALSE(harness.last_state().pose_valid);
+    ASSERT_EQ(harness.last_state().reason, "weak geometry motion budget exhausted");
+    constexpr double kStopX = 0.48;
+    auto publish_external = [&](int stamp) {
+        replay.external_pose(stamp, kStopX);
+        ASSERT_TRUE(harness.wait_until(
+            [&] {
+                return harness.diagnostics().accepted_correction.sample.stamp_ns ==
+                       replay.stamp(stamp).nanoseconds();
+            },
+            700ms));
+    };
+    for (int stamp : {3900, 4000, 4100}) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(stamp));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(stamp, kStopX));
+        ASSERT_NO_FATAL_FAILURE(publish_external(stamp));
+    }
+    ASSERT_NO_FATAL_FAILURE(replay.observe(LocalizationState::STATE_OK, true));
+    ASSERT_NO_FATAL_FAILURE(replay.wait_tf(4100, 0.0));
+    auto source = walls;
+    for (auto& point : source) {
+        point.x() -= static_cast<float>(kStopX);
+    }
+    registration->set_result(round_two_scan({kStopX, 0.0, 0.0}));
+    const auto clean_runs = harness.diagnostics().align_runs;
+    for (int cloud_stamp : {4150, 4250}) {
+        SCOPED_TRACE(cloud_stamp);
+        ASSERT_NO_FATAL_FAILURE(replay.clock(cloud_stamp));
+        replay.cloud_points(cloud_stamp, source);
+        ASSERT_TRUE(harness.wait_until(
+            [&] {
+                return harness.diagnostics().last_cloud_measurement_ns ==
+                       replay.stamp(cloud_stamp).nanoseconds();
+            },
+            700ms));
+        const int external_stamp = cloud_stamp + 50;
+        ASSERT_NO_FATAL_FAILURE(replay.clock(external_stamp));
+        ASSERT_NO_FATAL_FAILURE(publish_external(external_stamp));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(external_stamp, kStopX));
+        EXPECT_FALSE(harness.wait_until(
+            [&] {
+                return harness.diagnostics().align_runs > clean_runs ||
+                       !harness.last_state().pose_valid;
+            },
+            280ms))
+            << harness.last_state().reason;
+        EXPECT_EQ(harness.last_state().source, LocalizationState::SOURCE_EXTERNAL_ODOM);
+        EXPECT_EQ(harness.diagnostics().accepted_correction.sample.stamp_ns,
+                  replay.stamp(external_stamp).nanoseconds());
+        EXPECT_NO_FATAL_FAILURE(replay.wait_tf(external_stamp, 0.0));
+    }
+    // Clean, newly paired strong observations may still return the LiDAR source.
+    for (int stamp : {4400, 4500, 4600, 4700}) {
+        ASSERT_NO_FATAL_FAILURE(
+            round_two_motion_frame(replay, *registration, stamp, {kStopX, 0.0, 0.0}, walls));
+    }
+    EXPECT_TRUE(harness.last_state().pose_valid) << harness.last_state().reason;
+    EXPECT_EQ(harness.last_state().source, LocalizationState::SOURCE_SENTRY_LIDAR);
 }
 
 TEST(LocalizationNodeTest, Issue31OdometryJumpInvalidatesBeforeRegistrationRejects) {
