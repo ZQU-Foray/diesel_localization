@@ -56,6 +56,29 @@ ros2 bag play <recorded_bag> --clock
 - 本地跑单元测试不需要装 ROS：容器 `diesel_sim:humble-fortress`（Humble + Gazebo Fortress，
   含 PCL 1.12）把本仓挂到 `/ws/src/`，在里面 `colcon build` / `colcon test` 即可。
 
+### RMUL 宽覆盖输入
+
+原始扫描确实覆盖车体前向至少 120° 时，可试用下列 RMUL 回放验证过的视场与主图组合。
+受物理遮挡或只录入 30° 的
+传感器只能提供窗内已有观测，增加裁切开口无法增加这些量测的方向约束。
+
+```bash
+share_dir=$(ros2 pkg prefix --share diesel_localization_bringup)
+site_config=$(mktemp -d)/sentry-rmul-120.yaml
+sed '/^[[:space:]]*fov_horizontal_deg: /s/: .*/: 120.0/' \
+  "$share_dir/config/sentry.yaml" > "$site_config"
+ros2 launch diesel_localization_bringup localization.launch.py \
+  config_name:="$site_config" \
+  map_manifest:=/path/to/rmul_2027/manifest.yaml
+```
+
+同口径 RMUL 回放还需由数据源提供仿真时钟、点云、里程计与外参，按实际输入装配话题和父帧。
+归档中的 RMUL 探针给录包补发时钟及外参，使用 `camera_init` 里程计父帧别名，覆盖三项
+输入时限与失锁时限，并发出录包中的重定位种子。此启动示例可作为装配入口。
+
+诊断时同时查看裁切、降采样和有效方向。即使源点数够用，若连续帧的不可观自由度仍超过
+`max_unobservable_dofs`，位姿预热维持无效。下游以 `pose_valid` 和校正 TF 为准。
+
 ## 定位方案
 
 内置**先验地图** + 激光配准；**赛时不跑在线 SLAM**。
@@ -287,6 +310,7 @@ header，调用方须确认地图原点、参考点和单位。有限非零四�
 | `base_frame` | `base_footprint` | 机器人本体坐标系名 |
 | `voxel_leaf_m` | `0.10` | 实时点云降采样体素（m） |
 | `map_voxel_leaf_m` | `0.25` | 先验地图降采样体素（m） |
+| `map_warmup_voxel_leaf_m` | `0.0` | 先验地图预热细化体素边长（m）。设为正数、细于主地图且启用可观测性时，可在粗图约束不足的正式预热中使用 |
 | `residual_threshold_m` | `0.30` | 配准残差超过该距离的点判为残差（m） |
 | `cluster_tolerance_m` | `0.30` | 残差点欧氏聚类容差（m） |
 | `verify_map_hashes` | `true` | 加载地图时校验 SHA-256；由 launch 的 `verify_map_hashes:=` 覆盖 |
@@ -332,7 +356,8 @@ header，调用方须确认地图原点、参考点和单位。有限非零四�
 | `max_cluster_size` | `500` | 有效残差簇的最大点数（更大视为地图差异） |
 | `state_rate_hz` | `50.0` | `LocalizationState` 发布频率（Hz） |
 | `tf_rate_hz` | `20.0` | `map → odom` TF 发布频率（Hz） |
-| `align_rate_hz` | `5.0` | 配准频率上限（Hz） |
+| `align_rate_hz` | `5.0` | 常规配准频率上限（Hz） |
+| `align_weak_burst_rate_hz` | `0.0` | LiDAR 正式预热或已跟踪的弱平面约束段可启用的配准频率上限（Hz，最高 20）。不高于常规频率时沿用常规调度。只在云与里程计已严格配对、时效合格且弱预算未耗尽时加密取样。最近合格弱观测之后，最多继续两个里程计运动窗口 |
 | `obstacle_rate_hz` | `10.0` | 动态物体话题发布频率（Hz） |
 | `cloud_topic` | `/livox/lidar` | 输入点云话题 |
 | `odom_topic` | `/aft_mapped_to_init` | 输入里程计话题 |
@@ -343,6 +368,10 @@ header，调用方须确认地图原点、参考点和单位。有限非零四�
 `align_source` / `align_target` 是后端实际源/靶点数。未配对、被覆盖、无效或裁空的输入
 不混入窗口分母；已计算但未接纳校正的配准仍计一次计算。窗口配准率以实际配准次数及单调
 时钟窗口时长计算；最近一次消费帧的量测戳和窗口计数可用于诊断。
+
+逐帧诊断记录裁切前、裁切后与体素点数，配对、单槽覆盖与等待过期的累计数，以及实际消费的单调时钟。
+弱几何加密和常规配准共用最新的单个已配对云帧。细图诊断记录实际靶点数、靶图准备耗时及两次
+可观测性结果。配准耗时包含该云戳的后端尝试，正式预热只按独立量测戳计票。
 
 #### 地图服务节点参数（`diesel_map_server`）
 
@@ -413,6 +442,9 @@ ascii 段里字段数不足的行、以及 x/y/z 为 NaN/inf 的点会被跳过�
 启用可观测性时，连续预热还受下文弱方向预算约束。弱约束但满足预热质量的静止或短程候选
 完成预热后以降级位姿发布。无有效点面约束的候选拒绝。可观测性关闭或使用外部位姿时，诊断
 记录可观测性未评估。
+启用局部细化时，细图按同一张先验 PCD 和当前同戳配准预测准备。源点云仍只使用显式视场内的
+实际观测。细图候选需要自己的残差、内点比例和方向约束通过原预热门槛，随后照常执行时效、
+重定位、连续性和运动边界检查。无已配对的显式几何种子时，细图还需独立满足平面几何门槛。
 稳态跟踪还检查配准解相对预测的平移及最短弧旋转。拒绝的量测不进入位姿及 EKF 量测更新，
 历史可信校正、对应的里程计、代际和配准校正戳保持原样。
 

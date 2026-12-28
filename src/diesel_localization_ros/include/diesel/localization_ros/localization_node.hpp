@@ -132,6 +132,18 @@ class LocalizationNode : public rclcpp::Node {
         double align_ms{0.0};
         std::size_t source_points{0};
         std::size_t target_points{0};
+        CloudProfile source_profile;
+        std::uint64_t paired_clouds{0};
+        std::uint64_t replaced_paired_clouds{0};
+        std::uint64_t expired_unpaired_clouds{0};
+        std::int64_t dispatch_steady_ns{0};
+        bool burst_dispatch{false};
+        bool burst_after_weak_geometry{false};
+        std::size_t refined_target_points{0};
+        int coarse_weak_dofs{-1};
+        int refined_weak_dofs{-1};
+        double refined_target_ms{0.0};
+        bool refined_map_used{false};
         int weak_dofs{0};
         std::int64_t independent_stamp_ns{0};
         std::int64_t correction_stamp_ns{0};
@@ -194,8 +206,13 @@ class LocalizationNode : public rclcpp::Node {
         /// External pose timestamps for the current replay epoch and the previous forward jump.
         std::int64_t replay_current_external_measurement_ns{0};
         std::int64_t replay_previous_external_measurement_ns{0};
-        /// 实际发生的配准次数，无论后端是真配准还是注入的桩。
+        /// 进入后端配准的独立云帧数，同一帧的细图候选仍记一次。
         std::uint64_t align_runs{0};
+        /// Consumption funnel before alignment. Paired observations share one latest slot.
+        std::uint64_t paired_clouds{0};
+        std::uint64_t replaced_paired_clouds{0};
+        std::uint64_t expired_unpaired_clouds{0};
+        std::uint64_t burst_align_runs{0};
         /// 单次配准耗时峰值（毫秒，steady_clock）。
         double max_align_ms{0.0};
         /// profile_enabled 时最近一次实际配准统计及尚未输出的窗口。
@@ -289,6 +306,7 @@ class LocalizationNode : public rclcpp::Node {
     std::string base_frame_{"base_footprint"};
     double voxel_leaf_m_{0.1};
     double map_voxel_leaf_m_{0.25};
+    double map_warmup_voxel_leaf_m_{0.0};
     double residual_threshold_m_{0.3};
     double cluster_tolerance_m_{0.3};
     bool verify_map_hashes_{true};
@@ -367,6 +385,9 @@ class LocalizationNode : public rclcpp::Node {
     rclcpp::TimerBase::SharedPtr state_timer_;
     rclcpp::TimerBase::SharedPtr tf_timer_;
     rclcpp::TimerBase::SharedPtr align_timer_;
+    std::chrono::duration<double> normal_align_period_{0.0};
+    std::chrono::duration<double> burst_align_period_{0.0};
+    std::chrono::steady_clock::time_point last_alignment_dispatch_{};
     rclcpp::TimerBase::SharedPtr obstacle_timer_;
 
     tf2_ros::Buffer tf_buffer_;
@@ -395,6 +416,19 @@ class LocalizationNode : public rclcpp::Node {
     /// 两者都持有 `map_.cloud` 的引用，必须在 `map_` 之后声明、在 relocad 时整体重建。
     std::shared_ptr<diesel::localization_map::PointCloudIndex> map_index_;
     std::shared_ptr<diesel::localization_map::NormalCache> map_normals_;
+    /// Finer data derived from the same map, with one cached target around the observed footprint.
+    /// After loading the map, only the alignment callback may access this cache.
+    struct WarmupMap {
+        diesel::localization_map::PointCloud fine_points;
+        diesel::localization_map::PointCloud target;
+        Eigen::AlignedBox2d bounds;
+        std::unique_ptr<diesel::localization_map::PointCloudIndex> index;
+        std::unique_ptr<diesel::localization_map::NormalCache> normals;
+        std::unique_ptr<diesel::localization_map::Aligner> aligner;
+    };
+    WarmupMap warmup_map_;
+    bool prepare_warmup_target(const diesel::localization_map::PointCloud& source,
+                               const Eigen::Isometry3d& guess);
     /// 配准后端由工厂按编译期开关构造（decision.md D21），节点不关心具体实现。
     std::unique_ptr<diesel::localization_map::Aligner> aligner_;
     diesel::localization_map::ResidualClusterer clusterer_;
@@ -451,9 +485,14 @@ class LocalizationNode : public rclcpp::Node {
         Eigen::Isometry3d odom_to_base;
         bool overtaken_during_pairing{false};
     };
+    void store_matched_cloud_locked(MatchedCloud cloud);
     void queue_cloud_locked(PendingCloud pending);
     std::deque<PendingCloud> pending_clouds_;
     std::optional<MatchedCloud> matched_cloud_;
+    std::uint64_t paired_clouds_{0};
+    std::uint64_t replaced_paired_clouds_{0};
+    std::uint64_t expired_unpaired_clouds_{0};
+    std::uint64_t burst_align_runs_{0};
     /// Accepted external measurements invalidate in-flight LiDAR commits.
     std::uint64_t external_correction_epoch_{0};
     /// One source handover is a single geometry generation across external measurements.
@@ -499,6 +538,7 @@ class LocalizationNode : public rclcpp::Node {
         Eigen::Isometry3d checkpoint{Eigen::Isometry3d::Identity()};
         std::int64_t checkpoint_ns{0};
         std::int64_t last_motion_ns{0};
+        std::int64_t last_weak_observation_ns{0};
         double map_from_odom_heading{0.0};
         bool weak_geometry{false};
         bool budget_exhausted{false};

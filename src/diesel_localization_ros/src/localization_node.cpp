@@ -66,6 +66,14 @@ constexpr double kDefaultStateRateHz = 50.0;
 constexpr double kDefaultTfRateHz = 20.0;
 constexpr double kDefaultAlignRateHz = 5.0;
 constexpr double kDefaultObstacleRateHz = 10.0;
+// A 10 ms scheduling tick keeps pairing delay small compared with a 10 Hz lidar period.
+constexpr std::chrono::milliseconds kAlignmentSchedulingTick{10};
+// Two dispatches per nominal 10 Hz scan interval allow for arrival jitter.
+constexpr double kMaxWeakAlignRateHz = 20.0;
+// RMUL's fine map contains about 15k points. Bound the scan over fine points and
+// the cached target for maps extending beyond the competition field.
+constexpr std::size_t kMaxWarmupFinePoints = 200000;
+constexpr std::size_t kMaxWarmupTargetPoints = 20000;
 // Measure rotation by arc length at a one-metre reference radius. Motion
 // budget overrides change when a pose expires, not the geometry's rank.
 constexpr double kGeometryRotationReferenceM = 1.0;
@@ -115,6 +123,12 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
     }
     voxel_leaf_m_ = declare_parameter<double>("voxel_leaf_m", 0.1);
     map_voxel_leaf_m_ = declare_parameter<double>("map_voxel_leaf_m", 0.25);
+    /// Finer prior-map leaf size for a locally constrained warmup retry. Zero disables it.
+    map_warmup_voxel_leaf_m_ = declare_parameter<double>("map_warmup_voxel_leaf_m", 0.0);
+    if (!std::isfinite(map_warmup_voxel_leaf_m_) || map_warmup_voxel_leaf_m_ < 0.0) {
+        throw rclcpp::exceptions::InvalidParameterValueException(
+            "map_warmup_voxel_leaf_m must be finite and non-negative");
+    }
     residual_threshold_m_ = declare_parameter<double>("residual_threshold_m", 0.3);
     cluster_tolerance_m_ = declare_parameter<double>("cluster_tolerance_m", 0.3);
     verify_map_hashes_ = declare_parameter<bool>("verify_map_hashes", true);
@@ -278,6 +292,10 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
                     node_name.c_str(), config_source_.c_str());
     } else {
         aligner_ = diesel::localization_map::make_aligner(align_options);
+        if (map_warmup_voxel_leaf_m_ > 0.0 && map_warmup_voxel_leaf_m_ < map_voxel_leaf_m_ &&
+            observability_ratio_threshold_ > 0.0) {
+            warmup_map_.aligner = diesel::localization_map::make_aligner(align_options);
+        }
         RCLCPP_INFO(get_logger(), "配准后端: %s | node=%s config_source=%s",
                     diesel::localization_map::default_aligner_name().c_str(), node_name.c_str(),
                     config_source_.c_str());
@@ -295,6 +313,18 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
     const auto state_rate = declare_parameter<double>("state_rate_hz", kDefaultStateRateHz);
     const auto tf_rate = declare_parameter<double>("tf_rate_hz", kDefaultTfRateHz);
     const auto align_rate = declare_parameter<double>("align_rate_hz", kDefaultAlignRateHz);
+    /// Optional rate ceiling while initializing or tracking with weak planar geometry.
+    const auto weak_align_rate = declare_parameter<double>("align_weak_burst_rate_hz", 0.0);
+    const double normal_align_rate = std::max(1.0, align_rate);
+    if (!std::isfinite(weak_align_rate) || weak_align_rate < 0.0 ||
+        weak_align_rate > kMaxWeakAlignRateHz) {
+        throw rclcpp::exceptions::InvalidParameterValueException(
+            "align_weak_burst_rate_hz must be between 0 and 20 Hz");
+    }
+    normal_align_period_ = std::chrono::duration<double>(1.0 / normal_align_rate);
+    if (weak_align_rate > normal_align_rate) {
+        burst_align_period_ = std::chrono::duration<double>(1.0 / weak_align_rate);
+    }
     const auto obstacle_rate =
         declare_parameter<double>("obstacle_rate_hz", kDefaultObstacleRateHz);
 
@@ -393,9 +423,10 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
                           std::bind(&LocalizationNode::on_state_timer, this), publish_group_);
     tf_timer_ = create_wall_timer(std::chrono::duration<double>(1.0 / std::max(1.0, tf_rate)),
                                   std::bind(&LocalizationNode::on_tf_timer, this), publish_group_);
-    align_timer_ =
-        create_wall_timer(std::chrono::duration<double>(1.0 / std::max(1.0, align_rate)),
-                          std::bind(&LocalizationNode::on_align_timer, this), align_group_);
+    align_timer_ = create_wall_timer(
+        burst_align_period_.count() > 0.0 ? std::chrono::duration<double>(kAlignmentSchedulingTick)
+                                         : normal_align_period_,
+        std::bind(&LocalizationNode::on_align_timer, this), align_group_);
     obstacle_timer_ =
         create_wall_timer(std::chrono::duration<double>(1.0 / std::max(1.0, obstacle_rate)),
                           std::bind(&LocalizationNode::on_obstacle_timer, this), obstacle_group_);
@@ -473,6 +504,18 @@ void LocalizationNode::load_map() {
                     "先验地图有 %zu 行被跳过（字段数不足或 x/y/z 非有限），装载点数 %zu；"
                     "地图若有空洞请检查导出流程",
                     skipped_pcd_lines, map.cloud.size());
+    }
+    if (map_warmup_voxel_leaf_m_ > 0.0 && map_warmup_voxel_leaf_m_ < map_voxel_leaf_m_ &&
+        observability_ratio_threshold_ > 0.0) {
+        auto fine = diesel::localization_map::voxel_downsample(map.cloud, map_warmup_voxel_leaf_m_);
+        if (fine.size() <= kMaxWarmupFinePoints) {
+            warmup_map_.fine_points = std::move(fine);
+            RCLCPP_INFO(get_logger(), "先验地图预热细化: leaf=%.2f m fine_points=%zu",
+                        map_warmup_voxel_leaf_m_, warmup_map_.fine_points.size());
+        } else {
+            RCLCPP_WARN(get_logger(), "先验地图预热细化超过点数预算，沿用主地图: fine_points=%zu",
+                        fine.size());
+        }
     }
     if (map_voxel_leaf_m_ > 0.0) {
         map.cloud = diesel::localization_map::voxel_downsample(map.cloud, map_voxel_leaf_m_);
@@ -867,9 +910,9 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
         return;
     }
     CloudProfile frame_profile;
+    frame_profile.input_points = static_cast<std::uint64_t>(cloud->width) * cloud->height;
+    frame_profile.raw_points = raw_points;
     if (profile_enabled_) {
-        frame_profile.input_points = static_cast<std::uint64_t>(cloud->width) * cloud->height;
-        frame_profile.raw_points = raw_points;
         frame_profile.to_pcl_ms = elapsed_ms(profile_begin);
     }
     const bool crop_enabled = fov_horizontal_deg_ < 360.0 || fov_vertical_deg_ < 180.0;
@@ -892,8 +935,8 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
         if (points.empty()) {
             RCLCPP_WARN_THROTTLE(
                 get_logger(), *get_clock(), 2000,
-                "车体系视场裁切后点云为空 (h=%.1f v=%.1f yaw=%.1f)，检查 fov_* 参数",
-                fov_horizontal_deg_, fov_vertical_deg_, fov_center_yaw_deg_);
+                "车体系视场裁切后点云为空 (raw=%zu in_fov=0 h=%.1f v=%.1f yaw=%.1f)",
+                raw_points, fov_horizontal_deg_, fov_vertical_deg_, fov_center_yaw_deg_);
             return;
         }
         if (profile_enabled_) {
@@ -905,10 +948,10 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
     if (voxel_leaf_m_ > 0.0) {
         points = diesel::localization_map::voxel_downsample(points, voxel_leaf_m_);
     }
+    frame_profile.crop_points = crop_points;
+    frame_profile.voxel_points = points.size();
     if (profile_enabled_) {
         frame_profile.voxel_ms = elapsed_ms(profile_voxel_begin);
-        frame_profile.crop_points = crop_points;
-        frame_profile.voxel_points = points.size();
     }
     if (!crop_enabled) {
         // 全视场无需裁切，沿用原传感器系体素划分，再转换到配准使用的 base_frame。
@@ -955,7 +998,7 @@ void LocalizationNode::queue_cloud_locked(PendingCloud pending) {
     }
     Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
     if (odometry_at_locked(stamp_ns, &pose)) {
-        matched_cloud_ = MatchedCloud{std::move(pending), pose};
+        store_matched_cloud_locked(MatchedCloud{std::move(pending), pose});
         pending_clouds_.clear();
     } else if (health_config_.lidar_timeout_sec > 0.0) {
         // 与点云订阅使用相同的 SensorDataQoS 深度，限制积压；已匹配帧独立保留。
@@ -970,6 +1013,14 @@ void LocalizationNode::queue_cloud_locked(PendingCloud pending) {
         RCLCPP_WARN(get_logger(), "丢弃点云：云戳 %ld 缺少包围里程计且等待已禁用",
                     static_cast<long>(stamp_ns));
     }
+}
+
+void LocalizationNode::store_matched_cloud_locked(MatchedCloud cloud) {
+    ++paired_clouds_;
+    if (matched_cloud_) {
+        ++replaced_paired_clouds_;
+    }
+    matched_cloud_ = std::move(cloud);
 }
 
 double LocalizationNode::odometry_history_window_sec() const {
@@ -1933,6 +1984,7 @@ void LocalizationNode::match_pending_clouds_locked(std::chrono::steady_clock::ti
             if (it->stamp_ns == latest_cloud_stamp_ns_) {
                 expired_unpaired_cloud_stamp_ns_ = it->stamp_ns;
             }
+            ++expired_unpaired_clouds_;
             it = pending_clouds_.erase(it);
             continue;
         }
@@ -1941,7 +1993,7 @@ void LocalizationNode::match_pending_clouds_locked(std::chrono::steady_clock::ti
             // 保留最新已匹配帧，淘汰比它更早到达的帧；未匹配的新帧继续等待。
             const bool overtaken = it->external_epoch_at_receipt != external_correction_epoch_ &&
                                    trusted_correction_.metadata.sample.stamp_ns > it->stamp_ns;
-            matched_cloud_ = MatchedCloud{*it, pose, overtaken};
+            store_matched_cloud_locked(MatchedCloud{*it, pose, overtaken});
             it = pending_clouds_.erase(pending_clouds_.begin(), std::next(it));
         } else {
             ++it;
@@ -2013,6 +2065,19 @@ void LocalizationNode::record_registration_trace_locked(RegistrationTrace trace,
            << " request=" << trace.relocalization_epoch << " odom_epoch=" << trace.odometry_epoch
            << " external_epoch=" << trace.external_epoch << " align_ms=" << trace.align_ms
            << " points=" << trace.source_points << '/' << trace.target_points
+           << " source_raw=" << trace.source_profile.raw_points
+           << " source_in_fov=" << trace.source_profile.crop_points
+           << " source_voxel=" << trace.source_profile.voxel_points
+           << " paired=" << trace.paired_clouds << " paired_replaced=" << trace.replaced_paired_clouds
+           << " unpaired_expired=" << trace.expired_unpaired_clouds
+           << " dispatch_steady_ns=" << trace.dispatch_steady_ns
+           << " schedule=" << (trace.burst_dispatch ? "burst" : "baseline")
+           << " burst_after_weak=" << trace.burst_after_weak_geometry
+           << " refined_target_points=" << trace.refined_target_points
+           << " coarse_weak_dofs=" << trace.coarse_weak_dofs
+           << " refined_weak_dofs=" << trace.refined_weak_dofs
+           << " refined_target_ms=" << trace.refined_target_ms
+           << " refined_map_used=" << trace.refined_map_used
            << " weak_dofs=" << trace.weak_dofs << " spectrum=[";
     for (const double value : trace.spectrum) {
         stream << value << ',';
@@ -2100,6 +2165,47 @@ void LocalizationNode::start_lidar_warmup_locked() {
     initialization_registration_detail_.clear();
 }
 
+bool LocalizationNode::prepare_warmup_target(
+    const diesel::localization_map::PointCloud& source, const Eigen::Isometry3d& guess) {
+    const double padding = max_correspondence_distance_m_;
+    if (warmup_map_.fine_points.empty() || !std::isfinite(padding) || padding <= 0.0) {
+        return false;
+    }
+    Eigen::AlignedBox2d footprint;
+    for (const auto& point : source.points) {
+        footprint.extend((guess * point.cast<double>()).head<2>().eval());
+    }
+    footprint.min().array() -= padding;
+    footprint.max().array() += padding;
+    if (warmup_map_.index && warmup_map_.bounds.contains(footprint)) {
+        return warmup_map_.target.size() >= aligner_->minimum_input_points();
+    }
+    // The extra correspondence radius absorbs small motion and scan endpoint variation.
+    footprint.min().array() -= padding;
+    footprint.max().array() += padding;
+    diesel::localization_map::PointCloud target;
+    for (const auto& point : warmup_map_.fine_points.points) {
+        if (footprint.contains(point.head<2>().cast<double>().eval())) {
+            if (target.size() == kMaxWarmupTargetPoints) {
+                return false;
+            }
+            target.points.push_back(point);
+        }
+    }
+    if (target.empty() || target.size() < aligner_->minimum_input_points()) {
+        return false;
+    }
+    warmup_map_.index.reset();
+    warmup_map_.target = std::move(target);
+    warmup_map_.bounds = footprint;
+    warmup_map_.index = std::make_unique<diesel::localization_map::PointCloudIndex>(
+        warmup_map_.target, padding);
+    // Use the same normal neighbourhood rule as the primary map.
+    warmup_map_.normals = std::make_unique<diesel::localization_map::NormalCache>(
+        warmup_map_.target, 2.0 * map_warmup_voxel_leaf_m_, 6);
+    return true;
+}
+
 void LocalizationNode::on_align_timer() {
     if (policy_ == diesel::localization::PoseSourcePolicy::kExternal ||
         !lidar_backend_error_.empty()) {
@@ -2120,6 +2226,7 @@ void LocalizationNode::on_align_timer() {
     bool tracking_lidar = false;
     bool probing_external_return = false;
     bool probing_ordinary_return = false;
+    bool may_refine_warmup = false;
     std::uint64_t external_epoch = 0;
     std::uint64_t external_source_epoch = 0;
     std::uint64_t relocalization_epoch = 0;
@@ -2130,7 +2237,8 @@ void LocalizationNode::on_align_timer() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto now_ns = synchronize_clock_locked();
-        match_pending_clouds_locked(std::chrono::steady_clock::now());
+        const auto dispatch_time = std::chrono::steady_clock::now();
+        match_pending_clouds_locked(dispatch_time);
         if (!has_map_ || !matched_cloud_ || !cloud_tf_error_.empty() ||
             !odometry_tf_error_.empty()) {
             return;
@@ -2140,6 +2248,30 @@ void LocalizationNode::on_align_timer() {
             return;
         }
         stamp_ns = matched_cloud_->cloud.stamp_ns;
+        if (burst_align_period_.count() > 0.0 &&
+            dispatch_time - last_alignment_dispatch_ < normal_align_period_) {
+            const auto weak_stamp = planar_trust_.last_weak_observation_ns;
+            const bool recently_weak =
+                weak_stamp > 0 && stamp_ns > weak_stamp &&
+                static_cast<double>(stamp_ns - weak_stamp) / 1e9 <=
+                    2.0 * odometry_motion_window_sec_;
+            const bool geometry_needs_observations =
+                health_status_.state == diesel::localization::HealthState::kInitializing ||
+                (health_.ever_ok() && (planar_trust_.weak_geometry || recently_weak) &&
+                 health_status_.state != diesel::localization::HealthState::kLost);
+            const bool fresh =
+                static_cast<double>(std::max(now_ns, last_odom_ns_) - stamp_ns) / 1e9 <=
+                max_extrapolation_sec_;
+            if (dispatch_time - last_alignment_dispatch_ < burst_align_period_ ||
+                !geometry_needs_observations || lidar_return_floor_ns_ > 0 ||
+                weak_motion_exhausted_locked() || health_.odometry_stale(now_ns, last_odom_ns_) ||
+                !fresh) {
+                return;
+            }
+            trace.burst_dispatch = true;
+            trace.burst_after_weak_geometry =
+                health_.ever_ok() && recently_weak && !planar_trust_.weak_geometry;
+        }
         const bool ordinary_lidar_return =
             lidar_return_floor_ns_ > 0 && !external_return_requires_geometry_;
         const auto correction_floor = lidar_return_floor_ns_ > 0
@@ -2172,6 +2304,7 @@ void LocalizationNode::on_align_timer() {
         const auto matched_cloud = std::move(*matched_cloud_);
         last_consumed_cloud_stamp_ns_ = stamp_ns;
         matched_cloud_.reset();
+        last_alignment_dispatch_ = dispatch_time;
         if (lidar_return_floor_ns_ > 0 &&
             (health_.odometry_stale(now_ns, last_odom_ns_) ||
              static_cast<double>(std::max(now_ns, last_odom_ns_) - stamp_ns) / 1e9 >
@@ -2190,6 +2323,13 @@ void LocalizationNode::on_align_timer() {
         trace.weak_exhausted_ns = weak_exhausted_ns_;
         trace.source_points = source_size;
         trace.target_points = target_size;
+        trace.source_profile = matched_cloud.cloud.profile;
+        trace.paired_clouds = paired_clouds_;
+        trace.replaced_paired_clouds = replaced_paired_clouds_;
+        trace.expired_unpaired_clouds = expired_unpaired_clouds_;
+        trace.dispatch_steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       dispatch_time.time_since_epoch())
+                                       .count();
         const bool insufficient_backend_points =
             source_size < minimum_points || target_size < minimum_points;
         const bool insufficient_return_points =
@@ -2247,44 +2387,101 @@ void LocalizationNode::on_align_timer() {
         tracking_lidar = external_return_requires_geometry_ || probing_ordinary_return ||
                          (health_.ever_ok() && trusted_correction_.metadata.source ==
                                                    diesel::localization::PoseSource::kSentryLidar);
+        may_refine_warmup =
+            !warmup_map_.fine_points.empty() && !health_.ever_ok() &&
+            health_status_.state == diesel::localization::HealthState::kInitializing &&
+            source_size >= health_config_.min_source_points &&
+            !health_.odometry_stale(now_ns, last_odom_ns_) &&
+            static_cast<double>(std::max(now_ns, last_odom_ns_) - stamp_ns) / 1e9 <=
+                max_extrapolation_sec_;
         // D78: 人工种子在请求时刻锚定，随后按云戳的里程计传播。
         guess = alignment_seed_ * odom_to_base_at_cloud;
     }
 
     const auto profile_align_begin = std::chrono::steady_clock::now();
-    const auto result = aligner_->align(cloud, map_.cloud, guess);
+    auto result = aligner_->align(cloud, map_.cloud, guess);
     // 配准耗时总是量：profile 只是「打印不打印」的开关，诊断计数与它无关（decision.md D29）。
-    const auto profile_align_end = std::chrono::steady_clock::now();
-    const double align_ms =
-        std::chrono::duration<double, std::milli>(profile_align_end - profile_align_begin).count();
+    double align_ms = elapsed_ms(profile_align_begin);
     // D72：接纳使用降级质量边界；OK 边界、点数和可观性仍由健康监视器判定。
-    const bool usable_solution =
-        result.converged && diesel::localization::is_finite(result.transform) &&
-        diesel::localization::is_finite(result.transform * odom_to_base_at_cloud.inverse()) &&
-        std::isfinite(result.fitness);
-    const bool usable_residual =
-        std::isfinite(result.mean_residual_m) && result.mean_residual_m >= 0.0;
-    const bool usable_ratio = std::isfinite(result.inlier_ratio) && result.inlier_ratio > 0.0 &&
-                              result.inlier_ratio <= 1.0;
-    const bool admissible = usable_solution && usable_residual && usable_ratio &&
-                            result.mean_residual_m <= health_config_.degraded_mean_residual_m &&
-                            result.inlier_ratio >= health_config_.degraded_inlier_ratio;
+    const Eigen::Isometry3d cloud_base_to_odom = odom_to_base_at_cloud.inverse();
+    const auto solution_ok = [&](const diesel::localization_map::AlignResult& attempt) {
+        return attempt.converged && diesel::localization::is_finite(attempt.transform) &&
+               diesel::localization::is_finite(attempt.transform * cloud_base_to_odom) &&
+               std::isfinite(attempt.fitness);
+    };
+    const auto residual_ok = [](const diesel::localization_map::AlignResult& attempt) {
+        return std::isfinite(attempt.mean_residual_m) && attempt.mean_residual_m >= 0.0;
+    };
+    const auto ratio_ok = [](const diesel::localization_map::AlignResult& attempt) {
+        return std::isfinite(attempt.inlier_ratio) && attempt.inlier_ratio > 0.0 &&
+               attempt.inlier_ratio <= 1.0;
+    };
+    const auto admissible_result = [&](const diesel::localization_map::AlignResult& attempt) {
+        return solution_ok(attempt) && residual_ok(attempt) && ratio_ok(attempt) &&
+               attempt.mean_residual_m <= health_config_.degraded_mean_residual_m &&
+               attempt.inlier_ratio >= health_config_.degraded_inlier_ratio;
+    };
+    const auto assess_geometry = [&](const diesel::localization_map::AlignResult& attempt,
+                                     const diesel::localization_map::PointCloudIndex& index,
+                                     const diesel::localization_map::NormalCache& normals) {
+        return diesel::localization_map::analyze_vehicle_observability(
+            cloud, attempt.transform, index, normals, max_correspondence_distance_m_,
+            observability_ratio_threshold_, kGeometryRotationReferenceM, true);
+    };
+    // One vehicle-centred eigensystem determines geometry and the correction projection.
+    diesel::localization_map::ObservabilityReport observability;
+    const bool admissible = admissible_result(result);
+    const bool observability_enabled = observability_ratio_threshold_ > 0.0 &&
+                                       map_index_ != nullptr && map_normals_ != nullptr &&
+                                       admissible;
+    if (observability_enabled) {
+        observability = assess_geometry(result, *map_index_, *map_normals_);
+    }
+    if (may_refine_warmup && observability_enabled &&
+        observability.unobservable_count > health_config_.max_unobservable_dofs) {
+        trace.coarse_weak_dofs = observability.unobservable_count;
+        const auto prepare_begin = std::chrono::steady_clock::now();
+        const bool has_target = prepare_warmup_target(cloud, guess);
+        trace.refined_target_ms = elapsed_ms(prepare_begin);
+        if (has_target) {
+            trace.refined_target_points = warmup_map_.target.size();
+            auto& backend = warmup_map_.aligner ? *warmup_map_.aligner : *aligner_;
+            const auto fine_begin = std::chrono::steady_clock::now();
+            auto refined = backend.align(cloud, warmup_map_.target, guess);
+            align_ms += elapsed_ms(fine_begin);
+            if (admissible_result(refined) &&
+                refined.mean_residual_m <= health_config_.ok_mean_residual_m &&
+                refined.inlier_ratio >= health_config_.ok_inlier_ratio) {
+                auto refined_geometry =
+                    assess_geometry(refined, *warmup_map_.index, *warmup_map_.normals);
+                trace.refined_weak_dofs = refined_geometry.unobservable_count;
+                const bool can_initialize =
+                    relocalizing ||
+                    diesel::localization_map::planar_observability(
+                        refined_geometry, refined.transform, planar_observability_min_fraction_)
+                            .minimum_fraction >= planar_observability_min_fraction_;
+                if (refined_geometry.inlier_count > 0 &&
+                    refined_geometry.unobservable_count <= health_config_.max_unobservable_dofs &&
+                    can_initialize) {
+                    result = std::move(refined);
+                    observability = std::move(refined_geometry);
+                    trace.target_points = trace.refined_target_points;
+                    trace.refined_map_used = true;
+                }
+            }
+        }
+    }
+    const auto profile_align_end = std::chrono::steady_clock::now();
+    const auto target_size = trace.target_points;
+    const bool usable_solution = solution_ok(result);
+    const bool usable_residual = residual_ok(result);
+    const bool usable_ratio = ratio_ok(result);
     if (!admissible) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
                              "配准拒绝: converged=%d ratio=%.3f residual=%.3f %s", result.converged,
                              result.inlier_ratio, result.mean_residual_m, result.error.c_str());
     }
 
-    // Use one physical eigensystem at the registered base for both geometry and correction.
-    diesel::localization_map::ObservabilityReport observability;
-    const bool observability_enabled = observability_ratio_threshold_ > 0.0 &&
-                                       map_index_ != nullptr && map_normals_ != nullptr &&
-                                       admissible;
-    if (observability_enabled) {
-        observability = diesel::localization_map::analyze_vehicle_observability(
-            cloud, result.transform, *map_index_, *map_normals_, max_correspondence_distance_m_,
-            observability_ratio_threshold_, kGeometryRotationReferenceM, true);
-    }
     if (registration_trace_enabled_) {
         trace.guess = guess;
         if (diesel::localization::is_finite(result.transform)) {
@@ -2296,6 +2493,9 @@ void LocalizationNode::on_align_timer() {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto now_ns = synchronize_clock_locked();
     ++align_runs_;
+    if (trace.burst_dispatch) {
+        ++burst_align_runs_;
+    }
     if (profile_enabled_) {
         // 仅在实际后端返回后汇总同一消费帧；被覆盖、超时、无效和未配对云不混入分母。
         // 即使校正因接纳或代际检查被拒，这次实际计算仍属于性能样本。
@@ -2305,7 +2505,7 @@ void LocalizationNode::on_align_timer() {
                                                   .count();
         }
         last_profile_ =
-            AlignmentProfile{stamp_ns, frame_profile, cloud.size(), map_.cloud.size(), align_ms};
+            AlignmentProfile{stamp_ns, frame_profile, cloud.size(), target_size, align_ms};
         profile_.cloud.input_points += frame_profile.input_points;
         profile_.cloud.raw_points += frame_profile.raw_points;
         profile_.cloud.crop_points += frame_profile.crop_points;
@@ -2313,7 +2513,7 @@ void LocalizationNode::on_align_timer() {
         profile_.cloud.to_pcl_ms += frame_profile.to_pcl_ms;
         profile_.cloud.voxel_ms += frame_profile.voxel_ms;
         profile_.align_source += cloud.size();
-        profile_.align_target += map_.cloud.size();
+        profile_.align_target += target_size;
         profile_.align_ms += align_ms;
         ++profile_.samples;
         maybe_flush_profile_locked(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2502,7 +2702,7 @@ void LocalizationNode::on_align_timer() {
         if (rejection) {
             trace.constraint = "rejected";
         }
-        record_registration_attempt_locked(sample, map_.cloud.size(), innovation,
+        record_registration_attempt_locked(sample, target_size, innovation,
                                            observability_enabled, reason);
         record_registration_trace_locked(std::move(trace), reason);
         return;
@@ -2538,6 +2738,9 @@ void LocalizationNode::on_align_timer() {
         if (!health_.ever_ok() && !warmup_quality_ok) {
             planar_trust_ = {};
         } else {
+            if (warmup_quality_ok && !sufficient_geometry) {
+                planar_trust_.last_weak_observation_ns = stamp_ns;
+            }
             trust_refreshed =
                 update_planar_trust_locked(geometry, odom_to_base_at_cloud, stamp_ns,
                                            diesel::localization::yaw_of(result.transform),
@@ -2581,7 +2784,7 @@ void LocalizationNode::on_align_timer() {
                 trace.constraint = "rejected";
             }
             last_registration_accepted_ = false;
-            record_registration_attempt_locked(sample, map_.cloud.size(), innovation,
+            record_registration_attempt_locked(sample, target_size, innovation,
                                                observability_enabled, reason);
             record_registration_trace_locked(std::move(trace), reason);
             return;
@@ -2625,7 +2828,7 @@ void LocalizationNode::on_align_timer() {
                                  innovation.rotation_rad);
         }
     }
-    record_registration_attempt_locked(sample, map_.cloud.size(), innovation, observability_enabled,
+    record_registration_attempt_locked(sample, target_size, innovation, observability_enabled,
                                        rejection                     ? rejection
                                        : quality && !quality->good() ? "below warmup quality bounds"
                                        : observability_enabled && !sufficient_geometry
@@ -3119,6 +3322,10 @@ LocalizationNode::Diagnostics LocalizationNode::diagnostics() {
     snapshot.replay_current_external_measurement_ns = last_external_ns_;
     snapshot.replay_previous_external_measurement_ns = replay_previous_external_measurement_ns_;
     snapshot.align_runs = align_runs_;
+    snapshot.paired_clouds = paired_clouds_;
+    snapshot.replaced_paired_clouds = replaced_paired_clouds_;
+    snapshot.expired_unpaired_clouds = expired_unpaired_clouds_;
+    snapshot.burst_align_runs = burst_align_runs_;
     snapshot.max_align_ms = max_align_ms_;
     snapshot.last_profile = last_profile_;
     snapshot.profile_window = profile_;

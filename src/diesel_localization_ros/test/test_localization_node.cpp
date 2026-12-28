@@ -3401,6 +3401,12 @@ TEST(LocalizationNodeTest, D2ProductionRolesUseActualPostVoxelPointBoundary) {
         EXPECT_DOUBLE_EQ(configured_leaf, heavy ? .12 : .10);
         EXPECT_DOUBLE_EQ(harness.node().get_parameter("fov_horizontal_deg").as_double(),
                          sentry ? 30.0 : 360.0);
+        double configured_burst_rate = 0.0;
+        double configured_warmup_leaf = 0.0;
+        ASSERT_TRUE(harness.node().get_parameter("align_weak_burst_rate_hz", configured_burst_rate));
+        ASSERT_TRUE(harness.node().get_parameter("map_warmup_voxel_leaf_m", configured_warmup_leaf));
+        EXPECT_EQ(configured_burst_rate > 5.0, sentry);
+        EXPECT_EQ(configured_warmup_leaf > 0.0, sentry);
         D2CloudSender sender(harness, true);
         ASSERT_NO_FATAL_FAILURE(sender.ready());
         const auto boundary_usable = [&] {
@@ -4146,6 +4152,179 @@ void round_two_observe_scan(C2ReplayScenario& replay, int scan_stamp,
         },
         1000ms));
     ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+}
+
+TEST(LocalizationNodeTest, Issue31RoundFiveFineMapNeedsVisibleGeometryAndDistinctWarmupScans) {
+    std::vector<Eigen::Vector3f> wall_patch;
+    std::vector<Eigen::Vector3f> facing_wall;
+    std::vector<Eigen::Vector3f> corner;
+    for (int i = 0; i < 11; ++i) {
+        for (int j = 0; j < 11; ++j) {
+            const float x = 1.0F + 0.04F * i;
+            const float y = -0.20F + 0.04F * i;
+            const float z = 0.04F * j;
+            wall_patch.emplace_back(1.4F, -0.075F + 0.015F * i, 0.125F + 0.015F * j);
+            facing_wall.emplace_back(1.4F, y, z);
+            corner.emplace_back(x, 0.22F, z);
+            corner.emplace_back(x, y, 0.42F);
+        }
+    }
+    auto hidden_corner = corner;
+    for (auto& point : hidden_corner) {
+        point.x() = -point.x();
+    }
+    auto weak_scan = wall_patch;
+    weak_scan.insert(weak_scan.end(), hidden_corner.begin(), hidden_corner.end());
+    auto strong_scan = facing_wall;
+    strong_scan.insert(strong_scan.end(), corner.begin(), corner.end());
+    auto prior = strong_scan;
+    prior.insert(prior.end(), hidden_corner.begin(), hidden_corner.end());
+    auto backend = std::make_unique<RegistrationResultAligner>();
+    backend->set_result(round_two_scan(Eigen::Vector3d::Zero()));
+    const std::vector<rclcpp::Parameter> overrides = {
+        rclcpp::Parameter("voxel_leaf_m", 0.0),
+        rclcpp::Parameter("map_voxel_leaf_m", 2.0),
+        rclcpp::Parameter("map_warmup_voxel_leaf_m", 0.06),
+        rclcpp::Parameter("fov_horizontal_deg", 30.0),
+        rclcpp::Parameter("observability_ratio_threshold", 0.01),
+        rclcpp::Parameter("max_unobservable_dofs", 3),
+        rclcpp::Parameter("min_source_points", 100),
+        rclcpp::Parameter("registration_trace_enabled", true),
+    };
+    C2ReplayScenario replay(false, std::move(backend), nullptr, d2_pcd(prior), overrides);
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    const auto feed = [&](int stamp, const std::vector<Eigen::Vector3f>& points) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(stamp));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(stamp, 0.0));
+        ASSERT_NO_FATAL_FAILURE(round_two_observe_scan(replay, stamp, points));
+    };
+
+    ASSERT_NO_FATAL_FAILURE(feed(3000, weak_scan));
+    const auto weak = harness.diagnostics();
+    ASSERT_TRUE(weak.registration_trace);
+    EXPECT_EQ(weak.registration_trace->source_profile.raw_points, weak_scan.size());
+    EXPECT_EQ(weak.registration_trace->source_profile.crop_points, wall_patch.size());
+    EXPECT_GT(weak.registration_trace->refined_target_points, 0U);
+    EXPECT_FALSE(weak.registration_trace->refined_map_used);
+    ASSERT_EQ(weak.registration_trace->refined_weak_dofs, 3);
+    EXPECT_EQ(weak.initialization_good_frames, 0);
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    EXPECT_EQ(weak.tf_published, 0U);
+
+    using Relocalize = diesel_localization_ros::srv::Relocalize;
+    auto client = harness.spy().create_client<Relocalize>("/localization/relocalize");
+    ASSERT_TRUE(harness.wait_until([&] { return client->service_is_ready(); }, 700ms));
+    auto request = std::make_shared<Relocalize::Request>();
+    request->mode = Relocalize::Request::MODE_GEOMETRIC;
+    request->initial_pose.pose.orientation.w = 1.0;
+    auto response = client->async_send_request(request);
+    ASSERT_EQ(response.wait_for(700ms), std::future_status::ready);
+    ASSERT_TRUE(response.get()->accepted);
+
+    for (int stamp : {3100, 3200, 3300}) {
+        ASSERT_NO_FATAL_FAILURE(feed(stamp, strong_scan));
+        const auto diag = harness.diagnostics();
+        ASSERT_TRUE(diag.registration_trace);
+        EXPECT_TRUE(diag.registration_trace->refined_map_used);
+        EXPECT_GT(diag.registration_trace->coarse_weak_dofs, 3);
+        EXPECT_LE(diag.registration_trace->refined_weak_dofs, 3);
+        EXPECT_EQ(diag.registration_trace->cloud_stamp_ns, replay.stamp(stamp).nanoseconds());
+        if (stamp < 3300) {
+            EXPECT_EQ(diag.initialization_good_frames, (stamp - 3000) / 100);
+            EXPECT_FALSE(harness.last_state().pose_valid);
+            EXPECT_EQ(diag.tf_published, 0U);
+        }
+    }
+    EXPECT_TRUE(harness.last_state().pose_valid);
+    EXPECT_EQ(harness.diagnostics().accepted_correction.sample.stamp_ns,
+              replay.stamp(3300).nanoseconds());
+    ASSERT_NO_FATAL_FAILURE(replay.wait_tf(3300, 0.0));
+}
+
+TEST(LocalizationNodeTest, Issue31RoundFiveBurstConsumesFreshPairsAndStopsAfterWarmup) {
+    TempMapDir map;
+    auto overrides = map_overrides(map);
+    overrides.emplace_back("align_rate_hz", 5.0);
+    overrides.emplace_back("align_weak_burst_rate_hz", 12.0);
+    overrides.emplace_back("warmup_frames", 4);
+    overrides.emplace_back("registration_trace_enabled", true);
+    NodeHarness harness(overrides, 0ms);
+    SteadyRosClock clock(harness);
+
+    auto next_cloud = std::chrono::steady_clock::now();
+    std::optional<LocalizationNode::RegistrationTrace> previous;
+    auto publish_and_check = [&] {
+        publish_alignment_test_inputs(harness, next_cloud);
+        const auto trace = harness.diagnostics().registration_trace;
+        if (!trace || (previous && previous->cloud_stamp_ns == trace->cloud_stamp_ns)) {
+            return;
+        }
+        if (previous) {
+            EXPECT_GT(trace->cloud_stamp_ns, previous->cloud_stamp_ns);
+            const auto gap = std::chrono::nanoseconds(trace->dispatch_steady_ns -
+                                                       previous->dispatch_steady_ns);
+            if (trace->burst_dispatch) {
+                EXPECT_GE(gap, 83ms);
+            } else {
+                EXPECT_GE(gap, 200ms);
+            }
+        }
+        previous = trace;
+    };
+    harness.drive(1400ms, 5ms, [&](std::int64_t) { publish_and_check(); });
+    EXPECT_TRUE(harness.last_state().pose_valid);
+    const auto warm = harness.diagnostics();
+    EXPECT_GT(warm.burst_align_runs, 0U);
+
+    harness.drive(1200ms, 5ms, [&](std::int64_t) { publish_and_check(); });
+    const auto healthy = harness.diagnostics();
+    EXPECT_TRUE(harness.last_state().pose_valid);
+    EXPECT_EQ(healthy.burst_align_runs, warm.burst_align_runs);
+    EXPECT_GE(healthy.align_runs - warm.align_runs, 3U);
+    EXPECT_LE(healthy.align_runs - warm.align_runs, 7U);
+    EXPECT_GT(healthy.replaced_paired_clouds, warm.replaced_paired_clouds);
+    EXPECT_EQ(healthy.expired_unpaired_clouds, 0U);
+}
+
+TEST(LocalizationNodeTest, Issue31RoundFiveBriefStrongGeometryDoesNotEndBurstEarly) {
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    aligner->set_result(round_two_scan(Eigen::Vector3d::Zero()));
+    auto overrides = round_two_observability();
+    overrides.emplace_back("align_weak_burst_rate_hz", 12.0);
+    overrides.emplace_back("registration_trace_enabled", true);
+    C2ReplayScenario replay(false, std::move(aligner), nullptr, round_two_map(), overrides);
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    const auto strong = round_two_walls();
+    const auto weak = d3_ground(25, 20);
+    const auto feed = [&](int stamp, const auto& points) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(stamp));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(stamp, 0.0));
+        ASSERT_NO_FATAL_FAILURE(round_two_observe_scan(replay, stamp, points));
+    };
+    for (int stamp : {3000, 3100, 3200}) {
+        ASSERT_NO_FATAL_FAILURE(feed(stamp, strong));
+    }
+    ASSERT_TRUE(harness.last_state().pose_valid);
+    ASSERT_NO_FATAL_FAILURE(feed(3300, weak));
+    ASSERT_TRUE(harness.diagnostics().registration_trace);
+    EXPECT_EQ(harness.diagnostics().registration_trace->constraint, "weak");
+
+    bool burst_after_strong = false;
+    for (int stamp = 3400; stamp <= 4100; stamp += 100) {
+        ASSERT_NO_FATAL_FAILURE(feed(stamp, strong));
+        const auto trace = harness.diagnostics().registration_trace;
+        ASSERT_TRUE(trace);
+        EXPECT_EQ(trace->cloud_stamp_ns, replay.stamp(stamp).nanoseconds());
+        EXPECT_EQ(trace->constraint, "sufficient");
+        burst_after_strong |= trace->burst_after_weak_geometry;
+    }
+    EXPECT_TRUE(burst_after_strong);
+    ASSERT_NO_FATAL_FAILURE(feed(4200, strong));
+    ASSERT_TRUE(harness.diagnostics().registration_trace);
+    EXPECT_FALSE(harness.diagnostics().registration_trace->burst_dispatch);
+    EXPECT_TRUE(harness.last_state().pose_valid);
 }
 
 TEST(LocalizationNodeTest, Issue31RoundTwoOfficialDriveStopsBeforeMetreOfError) {

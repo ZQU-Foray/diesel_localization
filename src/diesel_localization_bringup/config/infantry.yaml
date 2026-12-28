@@ -17,9 +17,11 @@ diesel_localization:
     state_rate_hz: 50.0
     tf_rate_hz: 20.0
     align_rate_hz: 5.0
+    align_weak_burst_rate_hz: 0.0
     obstacle_rate_hz: 10.0
     voxel_leaf_m: 0.10
     map_voxel_leaf_m: 0.25
+    map_warmup_voxel_leaf_m: 0.0
     align_max_iterations: 10
     align_max_correspondence_m: 0.50
     gicp_k_correspondences: 20
