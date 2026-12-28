@@ -59,13 +59,13 @@ ros2 bag play <recorded_bag> --clock
 ### RMUL 宽覆盖输入
 
 原始扫描确实覆盖车体前向至少 120° 时，可试用下列 RMUL 回放验证过的视场与主图组合。
-受物理遮挡或只录入 30° 的
-传感器只能提供窗内已有观测，增加裁切开口无法增加这些量测的方向约束。
+受物理遮挡或只录入 30° 的传感器只能提供窗内已有观测，增加裁切开口无法增加这些量测的方向约束。
 
 ```bash
 share_dir=$(ros2 pkg prefix --share diesel_localization_bringup)
 site_config=$(mktemp -d)/sentry-rmul-120.yaml
-sed '/^[[:space:]]*fov_horizontal_deg: /s/: .*/: 120.0/' \
+sed -e '/^[[:space:]]*fov_horizontal_deg: /s/: .*/: 120.0/' \
+    -e '/^[[:space:]]*map_voxel_leaf_m: /s/: .*/: 0.15/' \
   "$share_dir/config/sentry.yaml" > "$site_config"
 ros2 launch diesel_localization_bringup localization.launch.py \
   config_name:="$site_config" \
@@ -74,7 +74,7 @@ ros2 launch diesel_localization_bringup localization.launch.py \
 
 同口径 RMUL 回放还需由数据源提供仿真时钟、点云、里程计与外参，按实际输入装配话题和父帧。
 归档中的 RMUL 探针给录包补发时钟及外参，使用 `camera_init` 里程计父帧别名，覆盖三项
-输入时限与失锁时限，并发出录包中的重定位种子。此启动示例可作为装配入口。
+时限（里程计、点云与定位失锁），并发出录包中的重定位种子。此启动示例可作为装配入口。
 
 诊断时同时查看裁切、降采样和有效方向。即使源点数够用，若连续帧的不可观自由度仍超过
 `max_unobservable_dofs`，位姿预热维持无效。下游以 `pose_valid` 和校正 TF 为准。
