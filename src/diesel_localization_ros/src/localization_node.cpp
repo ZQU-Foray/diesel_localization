@@ -949,6 +949,7 @@ void LocalizationNode::on_cloud(const sensor_msgs::msg::PointCloud2::ConstShared
 void LocalizationNode::queue_cloud_locked(PendingCloud pending) {
     const auto stamp_ns = pending.stamp_ns;
     match_pending_clouds_locked(pending.received_at);
+    pending.external_epoch_at_receipt = external_correction_epoch_;
     if (expired_unpaired_cloud_stamp_ns_ == stamp_ns) {
         expired_unpaired_cloud_stamp_ns_ = 0;
     }
@@ -1938,7 +1939,8 @@ void LocalizationNode::match_pending_clouds_locked(std::chrono::steady_clock::ti
         Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
         if (odometry_at_locked(it->stamp_ns, &pose)) {
             // 保留最新已匹配帧，淘汰比它更早到达的帧；未匹配的新帧继续等待。
-            matched_cloud_ = MatchedCloud{*it, pose};
+            matched_cloud_ = MatchedCloud{
+                *it, pose, it->external_epoch_at_receipt == external_correction_epoch_};
             it = pending_clouds_.erase(pending_clouds_.begin(), std::next(it));
         } else {
             ++it;
@@ -2116,6 +2118,7 @@ void LocalizationNode::on_align_timer() {
     std::optional<Eigen::Isometry3d> relocalization_reference;
     bool tracking_lidar = false;
     bool probing_external_return = false;
+    bool probing_ordinary_return = false;
     std::uint64_t external_epoch = 0;
     std::uint64_t external_source_epoch = 0;
     std::uint64_t relocalization_epoch = 0;
@@ -2138,10 +2141,17 @@ void LocalizationNode::on_align_timer() {
         stamp_ns = matched_cloud_->cloud.stamp_ns;
         const bool ordinary_lidar_return =
             lidar_return_floor_ns_ > 0 && !external_return_requires_geometry_;
-        const auto correction_floor = external_return_requires_geometry_
+        const auto correction_floor = lidar_return_floor_ns_ > 0
                                           ? lidar_return_floor_ns_
                                           : trusted_correction_.metadata.sample.stamp_ns;
         if (stamp_ns <= last_relocalize_request_ns_ || stamp_ns <= correction_floor) {
+            matched_cloud_.reset();
+            return;
+        }
+        probing_ordinary_return =
+            ordinary_lidar_return && stamp_ns <= trusted_correction_.metadata.sample.stamp_ns;
+        if (probing_ordinary_return && !matched_cloud_->paired_before_external_update) {
+            clear_recovery_evidence_locked();
             matched_cloud_.reset();
             return;
         }
@@ -2213,7 +2223,7 @@ void LocalizationNode::on_align_timer() {
             }
             return;
         }
-        if (ordinary_lidar_return) {
+        if (ordinary_lidar_return && !probing_ordinary_return) {
             // Only a paired cloud that can start warmup supersedes the external source.
             start_lidar_warmup_locked();
         }
@@ -2232,7 +2242,7 @@ void LocalizationNode::on_align_timer() {
             relocalization_reference =
                 pending_relocalization_->map_to_odom_at_request * odom_to_base_at_cloud;
         }
-        tracking_lidar = external_return_requires_geometry_ ||
+        tracking_lidar = external_return_requires_geometry_ || probing_ordinary_return ||
                          (health_.ever_ok() && trusted_correction_.metadata.source ==
                                                    diesel::localization::PoseSource::kSentryLidar);
         // D78: 人工种子在请求时刻锚定，随后按云戳的里程计传播。
@@ -2313,7 +2323,7 @@ void LocalizationNode::on_align_timer() {
     }
     const bool newer_external_correction = external_epoch != external_correction_epoch_;
     if (external_source_epoch != external_source_epoch_ ||
-        (newer_external_correction && !probing_external_return) ||
+        (newer_external_correction && !probing_external_return && !probing_ordinary_return) ||
         relocalization_epoch != relocalization_epoch_ || tf_fault_epoch != tf_fault_epoch_ ||
         replay_epoch != replay_epoch_ || odometry_epoch != odometry_continuity_epoch_) {
         // 外部接管、人工重定位或 TF 故障之前启动的配准，不得改写校正、预热或质量。
@@ -2474,6 +2484,27 @@ void LocalizationNode::on_align_timer() {
         registration_quality_ok &&
         sample.unobservable_count <= health_config_.max_unobservable_dofs;
     const bool qualifies_independent = warmup_quality_ok && sufficient_geometry;
+    if (probing_ordinary_return) {
+        const bool qualifies =
+            !rejection && warmup_quality_ok && !health_.odometry_stale(now_ns, last_odom_ns_);
+        const bool confirmed =
+            has_consecutive_geometry_locked(stamp_ns, qualifies, recovery_qualified_ns_);
+        if (confirmed) {
+            // These observations establish that LiDAR has resumed. None may overwrite the
+            // latest external correction or count toward the new source's actual warmup.
+            start_lidar_warmup_locked();
+        }
+        const char* reason = rejection   ? rejection
+                             : confirmed ? "lidar warmup after external handover"
+                                         : "waiting for consecutive paired lidar observations";
+        if (rejection) {
+            trace.constraint = "rejected";
+        }
+        record_registration_attempt_locked(sample, map_.cloud.size(), innovation,
+                                           observability_enabled, reason);
+        record_registration_trace_locked(std::move(trace), reason);
+        return;
+    }
     if (!rejection && !health_.ever_ok() && !external_return_requires_geometry_) {
         const auto agrees_with = [&](const Eigen::Isometry3d& reference) {
             const auto delta = diesel::localization::pose_motion(reference * odom_to_base_at_cloud,

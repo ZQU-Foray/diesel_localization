@@ -444,10 +444,12 @@ class LocalizationNode : public rclcpp::Node {
         std::int64_t stamp_ns;
         std::chrono::steady_clock::time_point received_at;
         CloudProfile profile;
+        std::uint64_t external_epoch_at_receipt{0};
     };
     struct MatchedCloud {
         PendingCloud cloud;
         Eigen::Isometry3d odom_to_base;
+        bool paired_before_external_update{true};
     };
     void queue_cloud_locked(PendingCloud pending);
     std::deque<PendingCloud> pending_clouds_;
