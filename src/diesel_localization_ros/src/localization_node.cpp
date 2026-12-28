@@ -606,6 +606,7 @@ void LocalizationNode::reset_replay_epoch_locked(std::int64_t now_ns, bool forwa
     has_current_external_correction_ = false;
     lidar_return_floor_ns_ = 0;
     external_return_requires_geometry_ = false;
+    established_lidar_at_weak_handover_ = false;
     weak_exhausted_ns_ = 0;
     clear_recovery_evidence_locked();
     lidar_loss_before_external_.clear();
@@ -1014,6 +1015,11 @@ void LocalizationNode::break_odometry_continuity_locked(std::int64_t stamp_ns, s
         std::remove_if(pending_clouds_.begin(), pending_clouds_.end(), before_boundary),
         pending_clouds_.end());
     matched_cloud_.reset();
+    if (established_lidar_at_weak_handover_ && lidar_loss_before_external_.empty()) {
+        // Independent external state survives the discontinuity, but an established LiDAR
+        // path cannot use external health to bypass its sticky odometry loss.
+        lidar_loss_before_external_ = reason;
+    }
     if (trusted_correction_.metadata.source != diesel::localization::PoseSource::kExternalOdom) {
         health_status_ = health_.enter_lost(reason, now_ns);
         if (!health_.ever_ok()) {
@@ -1290,6 +1296,25 @@ LocalizationNode::SpatialVerification LocalizationNode::verify_spatial_modes_loc
             const auto direction = geometry.eigenvectors.col(mode);
             current.observed.noalias() += direction * direction.transpose();
         }
+    }
+    if (recovering) {
+        // This optimistic mask only decides whether to retain evidence. The projection and
+        // recovery vote still use modes confirmed by an independent preceding observation.
+        auto potential = geometry;
+        auto modes = geometry.observable;
+        for (std::size_t mode = 0; mode < modes.size(); ++mode) {
+            modes[mode] = modes[mode] || spatially_supported[mode];
+        }
+        diesel::localization_map::set_observable_modes(potential, modes);
+        const auto planar = diesel::localization_map::planar_observability(
+            potential, raw, planar_observability_min_fraction_);
+        current.can_support_recovery =
+            potential.unobservable_count <= health_config_.max_unobservable_dofs &&
+            planar.minimum_fraction >= planar_observability_min_fraction_;
+        diesel::localization_map::set_observable_modes(potential, spatially_supported);
+        current.has_planar_support = diesel::localization_map::planar_observability(
+                                         potential, raw, planar_observability_min_fraction_)
+                                         .weak.trace() < 2.5;
     }
     const auto& previous = recovering ? recovery_spatial_verification_ : spatial_verification_;
     if (!previous || previous->generation != current.generation ||
@@ -1714,6 +1739,9 @@ void LocalizationNode::on_external_pose(
         lidar_return_floor_ns_ = stamp_ns;
         ++external_source_epoch_;
         external_return_requires_geometry_ = weak_motion_exhausted_locked();
+        established_lidar_at_weak_handover_ =
+            external_return_requires_geometry_ && health_.ever_ok() &&
+            trusted_correction_.metadata.source == diesel::localization::PoseSource::kSentryLidar;
         planar_trust_ = {};
         first_warmup_correction_.reset();
         relocalization_seed_assurance_.clear();
@@ -2057,6 +2085,7 @@ void LocalizationNode::start_lidar_warmup_locked() {
     has_current_external_correction_ = false;
     lidar_return_floor_ns_ = 0;
     external_return_requires_geometry_ = false;
+    established_lidar_at_weak_handover_ = false;
     weak_exhausted_ns_ = 0;
     clear_recovery_evidence_locked();
     health_.reset();
@@ -2483,8 +2512,12 @@ void LocalizationNode::on_align_timer() {
     if (weak_motion_exhausted_locked() || external_return_requires_geometry_) {
         trace.weak_exhausted_ns = weak_exhausted_ns_;
         const bool eligible = !rejection && lidar_health_allows_recovery &&
-                              stamp_ns > weak_exhausted_ns_ && warmup_quality_ok;
-        if (eligible && recovery_spatial_verification_ && recovery_qualified_ns_ > 0) {
+                              stamp_ns > weak_exhausted_ns_ && registration_quality_ok;
+        const bool vote = eligible && qualifies_independent;
+        const bool retain_evidence = eligible && proposed_evidence &&
+                                     (proposed_evidence->can_support_recovery ||
+                                      (warmup_quality_ok && proposed_evidence->has_planar_support));
+        if (vote && recovery_spatial_verification_ && recovery_qualified_ns_ > 0) {
             const auto& previous = *recovery_spatial_verification_;
             const double interval_sec = static_cast<double>(stamp_ns - previous.stamp_ns) / 1e9;
             if (!diesel::localization::within_motion_bounds(
@@ -2493,7 +2526,7 @@ void LocalizationNode::on_align_timer() {
                 recovery_qualified_ns_ = 0;
             }
         }
-        if (eligible && proposed_evidence) {
+        if (retain_evidence) {
             // A recovery observation corroborates later geometry without applying its pose.
             // Innovation stays relative to the currently adopted correction or search seed.
             proposed_evidence->map_to_odom = alignment_seed_;
@@ -2501,15 +2534,14 @@ void LocalizationNode::on_align_timer() {
         } else {
             clear_recovery_evidence_locked();
         }
-        const bool confirmed = has_consecutive_geometry_locked(
-            stamp_ns, eligible && qualifies_independent, recovery_qualified_ns_);
+        const bool confirmed =
+            has_consecutive_geometry_locked(stamp_ns, vote, recovery_qualified_ns_);
         if (!confirmed) {
             const char* reason = rejection ? rejection
                                  : external_return_requires_geometry_
                                      ? "waiting for consecutive independent lidar geometry"
-                                 : eligible && qualifies_independent
-                                     ? "waiting for consecutive independent geometry"
-                                     : "weak geometry motion budget exhausted";
+                                 : vote ? "waiting for consecutive independent geometry"
+                                        : "weak geometry motion budget exhausted";
             if (rejection || (!external_return_requires_geometry_ && !qualifies_independent)) {
                 trace.constraint = "rejected";
             }
@@ -3216,6 +3248,7 @@ void LocalizationNode::on_relocalize(
         has_current_external_correction_ = false;
         lidar_return_floor_ns_ = 0;
         external_return_requires_geometry_ = false;
+        established_lidar_at_weak_handover_ = false;
         weak_exhausted_ns_ = 0;
         clear_recovery_evidence_locked();
         lidar_loss_before_external_.clear();

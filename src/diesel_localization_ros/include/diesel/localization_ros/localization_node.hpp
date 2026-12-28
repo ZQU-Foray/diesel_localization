@@ -508,6 +508,8 @@ class LocalizationNode : public rclcpp::Node {
         Eigen::Isometry3d map_to_base{Eigen::Isometry3d::Identity()};
         Eigen::Isometry3d map_to_odom{Eigen::Isometry3d::Identity()};
         Eigen::Matrix<double, 6, 6> observed{Eigen::Matrix<double, 6, 6>::Zero()};
+        bool can_support_recovery{false};
+        bool has_planar_support{false};
     };
     std::optional<SpatialVerification> spatial_verification_;
     std::optional<SpatialVerification> recovery_spatial_verification_;
@@ -546,6 +548,7 @@ class LocalizationNode : public rclcpp::Node {
     std::int64_t lidar_return_floor_ns_{0};
     /// Weak-budget handover waits for independent geometry before restarting LiDAR warmup.
     bool external_return_requires_geometry_{false};
+    bool established_lidar_at_weak_handover_{false};
     /// Established LiDAR loss survives independent external handover until a new generation.
     std::string lidar_loss_before_external_;
     diesel::localization::HealthStatus health_status_;
