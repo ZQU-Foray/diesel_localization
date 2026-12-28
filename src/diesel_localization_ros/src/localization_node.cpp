@@ -67,6 +67,9 @@ constexpr double kDefaultStateRateHz = 50.0;
 constexpr double kDefaultTfRateHz = 20.0;
 constexpr double kDefaultAlignRateHz = 5.0;
 constexpr double kDefaultObstacleRateHz = 10.0;
+// Measure rotation by arc length at a one-metre reference radius. Motion
+// budget overrides change when a pose expires, not the geometry's rank.
+constexpr double kGeometryRotationReferenceM = 1.0;
 // D96 allows short coast after one rejected cloud. The second invalidates through the next trust.
 constexpr unsigned kConsecutiveRejectionsWithoutTrust = 2;
 
@@ -196,10 +199,6 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
                            weak_geometry_motion_limit_.translation_m);
     check_motion_parameter("weak_geometry_max_rotation_rad",
                            weak_geometry_motion_limit_.rotation_rad);
-    weak_geometry_heading_reference_m_ =
-        weak_geometry_motion_limit_.translation_m / weak_geometry_motion_limit_.rotation_rad;
-    check_motion_parameter("weak geometry translation/rotation budget ratio",
-                           weak_geometry_heading_reference_m_);
     check_motion_parameter("weak_geometry_max_motion_sec", weak_geometry_time_limit_sec_);
     check_motion_parameter("planar_observability_min_fraction", planar_observability_min_fraction_);
     if (planar_observability_min_fraction_ > 1.0) {
@@ -1161,7 +1160,7 @@ void LocalizationNode::advance_weak_motion_locked(std::int64_t stamp_ns,
     const double heading = diesel::localization::wrap_angle(
         diesel::localization::yaw_of(odometry) - diesel::localization::yaw_of(trust.checkpoint));
     const Eigen::Vector3d planar(displacement.x(), displacement.y(),
-                                 weak_geometry_heading_reference_m_ * heading);
+                                 kGeometryRotationReferenceM * heading);
     const Eigen::Vector3d weak_step = trust.weak * planar;
     trust.net_weak_motion += weak_step;
     trust.weak_noise_residue += weak_step;
@@ -1177,7 +1176,7 @@ void LocalizationNode::advance_weak_motion_locked(std::int64_t stamp_ns,
         residue.head<2>() *= radius / horizontal;
     }
     const double heading_margin =
-        odometry_motion_config_.rotation_slack_rad * weak_geometry_heading_reference_m_ / 2.0;
+        odometry_motion_config_.rotation_slack_rad * kGeometryRotationReferenceM / 2.0;
     residue.z() = std::clamp(residue.z(), -heading_margin, heading_margin);
     const Eigen::Vector3d motion = trust.weak_noise_residue - residue;
     trust.weak_noise_residue = residue;
@@ -1188,7 +1187,7 @@ void LocalizationNode::advance_weak_motion_locked(std::int64_t stamp_ns,
         return;
     }
     const double translation = motion.head<2>().norm();
-    const double rotation = std::abs(motion.z()) / weak_geometry_heading_reference_m_;
+    const double rotation = std::abs(motion.z()) / kGeometryRotationReferenceM;
     const Eigen::Vector3d direction = motion.normalized();
     const Eigen::Matrix3d exposure = direction * direction.transpose();
     trust.translation_exposure += translation * exposure;
@@ -1222,7 +1221,7 @@ void LocalizationNode::update_planar_exposure_locked() {
 
 diesel::localization::PoseMotion LocalizationNode::net_weak_motion_locked() const {
     const Eigen::Vector3d& motion = planar_trust_.net_weak_motion;
-    return {motion.head<2>().norm(), std::abs(motion.z()) / weak_geometry_heading_reference_m_};
+    return {motion.head<2>().norm(), std::abs(motion.z()) / kGeometryRotationReferenceM};
 }
 
 bool LocalizationNode::weak_motion_exhausted_locked() const {
@@ -1969,7 +1968,7 @@ void LocalizationNode::record_registration_trace_locked(RegistrationTrace trace,
             stream << trace.weak_projector_odom(row, col) << ',';
         }
     }
-    stream << "] heading_reference_m=" << weak_geometry_heading_reference_m_
+    stream << "] heading_reference_m=" << kGeometryRotationReferenceM
            << " weak_checkpoint_ns=" << planar_trust_.checkpoint_ns;
     const auto print_pose = [&](const char* name, const auto& pose) {
         stream << ' ' << name << '=';
@@ -2190,7 +2189,7 @@ void LocalizationNode::on_align_timer() {
     if (observability_enabled) {
         observability = diesel::localization_map::analyze_vehicle_observability(
             cloud, result.transform, *map_index_, *map_normals_, max_correspondence_distance_m_,
-            observability_ratio_threshold_, weak_geometry_heading_reference_m_, true);
+            observability_ratio_threshold_, kGeometryRotationReferenceM, true);
     }
     if (registration_trace_enabled_) {
         trace.guess = guess;
@@ -2333,7 +2332,7 @@ void LocalizationNode::on_align_timer() {
             std::abs(unapplied_planar.z()) > odometry_motion_config_.rotation_slack_rad;
         if (projection_limited) {
             Eigen::Vector3d direction = unapplied_planar;
-            direction.z() *= weak_geometry_heading_reference_m_;
+            direction.z() *= kGeometryRotationReferenceM;
             diesel::localization_map::include_unapplied_planar_direction(geometry, direction);
         }
     }

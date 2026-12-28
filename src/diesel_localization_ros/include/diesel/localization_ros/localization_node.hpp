@@ -303,7 +303,6 @@ class LocalizationNode : public rclcpp::Node {
     double odometry_motion_window_sec_{0.0};
     diesel::localization::PoseMotion odometry_max_acceleration_;
     diesel::localization::PoseMotion weak_geometry_motion_limit_;
-    double weak_geometry_heading_reference_m_{0.0};
     double weak_geometry_time_limit_sec_{0.0};
     double planar_observability_min_fraction_{0.0};
     bool registration_trace_enabled_{false};
