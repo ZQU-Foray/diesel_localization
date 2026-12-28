@@ -76,7 +76,7 @@ for node in config.values():
     node["ros__parameters"]["use_sim_time"] = True
 config["diesel_localization"]["ros__parameters"].update(
     fov_horizontal_deg=120.0, map_voxel_leaf_m=0.15,
-    odom_parent_alias="camera_init", cloud_topic="/livox/lidar_points",
+    odom_parent_alias="camera_init", cloud_topic="/livox/lidar",
     odom_timeout_sec=2.0, lidar_timeout_sec=2.5, lost_timeout_sec=5.0,
 )
 output.write_text(yaml.safe_dump(config), encoding="utf-8")
@@ -86,7 +86,7 @@ ros2 launch diesel_localization_bringup localization.launch.py \
   map_manifest:=/path/to/rmul_2027/manifest.yaml
 ```
 
-同口径 RMUL 回放由归档中的探针补发时钟、外参和显式重定位种子。将配置用于其他真实宽覆盖
+同口径 RMUL 回放由归档中的探针补发时钟、外参和显式重定位种子，并将录包的 `/livox/lidar_points` 发布到 `/livox/lidar`。将配置用于其他真实宽覆盖
 输入时，按实际传感器话题、父帧与时间源装配。
 
 诊断时同时查看裁切、降采样和有效方向。即使源点数够用，若连续帧的不可观自由度仍超过
