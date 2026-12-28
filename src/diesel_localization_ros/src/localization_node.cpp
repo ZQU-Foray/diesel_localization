@@ -1383,8 +1383,8 @@ bool LocalizationNode::update_planar_trust_locked(
         constexpr double kConstraintSampleIntervalSec = 0.05;
         const double spacing_sec =
             std::max(kConstraintSampleIntervalSec, odometry_motion_window_sec_ / 8.0);
-        const double elapsed = previous ? static_cast<double>(stamp_ns - previous->stamp_ns) / 1e9
-                                        : 0.0;
+        const double elapsed =
+            previous ? static_cast<double>(stamp_ns - previous->stamp_ns) / 1e9 : 0.0;
         if (!previous || elapsed >= spacing_sec) {
             if (previous && elapsed <= 2.0 * odometry_motion_window_sec_) {
                 const Eigen::Matrix3d current_evidence =
@@ -2330,9 +2330,8 @@ void LocalizationNode::on_align_timer() {
     const int single_frame_weak_dofs = observability.unobservable_count;
     std::optional<SpatialVerification> proposed_evidence;
     if (!rejection && observability_enabled && registration_quality_ok) {
-        proposed_evidence = verify_spatial_modes_locked(observability, result.transform,
-                                                        odom_to_base_at_cloud, stamp_ns, recovering,
-                                                        trace);
+        proposed_evidence = verify_spatial_modes_locked(
+            observability, result.transform, odom_to_base_at_cloud, stamp_ns, recovering, trace);
     }
 
     auto geometry = observability_enabled
@@ -2708,8 +2707,7 @@ diesel::localization::PoseSource LocalizationNode::select_source_locked(std::int
     const bool external_available =
         has_current_external_correction_ && external_stamp_is_fresh(last_external_ns_, now_ns);
     return diesel::localization::select_pose_source(
-        policy_, lidar_return_floor_ns_ == 0 && lidar_available_locked(now_ns),
-        external_available);
+        policy_, lidar_return_floor_ns_ == 0 && lidar_available_locked(now_ns), external_available);
 }
 
 LocalizationNode::OutputDecision
@@ -2827,8 +2825,8 @@ void LocalizationNode::publish_state() {
     const bool lidar_available = lidar_available_locked(now_ns);
     const std::string tf_error = tf_failure_reason_locked();
     const auto source = select_source_locked(now_ns);
-    const bool check_lidar_health = source != diesel::localization::PoseSource::kExternalOdom &&
-                                    lidar_return_floor_ns_ == 0;
+    const bool check_lidar_health =
+        source != diesel::localization::PoseSource::kExternalOdom && lidar_return_floor_ns_ == 0;
     std::string startup_wait;
     if (!health_.ever_ok() && check_lidar_health) {
         if (policy_ == diesel::localization::PoseSourcePolicy::kExternal) {
