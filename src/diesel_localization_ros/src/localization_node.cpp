@@ -1247,11 +1247,14 @@ LocalizationNode::SpatialVerification LocalizationNode::verify_spatial_modes_loc
                           tf_fault_epoch_, external_correction_epoch_};
     current.stamp_ns = stamp_ns;
     current.map_to_base = raw;
-    // Require spatial support for three-sigma uncertainty within the independent motion
-    // budget. Multiple neighbourhoods avoid accepting a single dense surface patch.
+    // Require three-sigma uncertainty within both motion budgets in the shared metric.
+    // Multiple neighbourhoods avoid accepting a single dense surface patch.
     constexpr double kVerificationSigma = 3.0;
     constexpr std::size_t kMinimumSupportingRegions = 4;
-    const double maximum_sigma = weak_geometry_motion_limit_.translation_m / kVerificationSigma;
+    const double maximum_sigma =
+        std::min(weak_geometry_motion_limit_.translation_m,
+                 weak_geometry_motion_limit_.rotation_rad * geometry.rotation_reference_m) /
+        kVerificationSigma;
     std::array<bool, diesel::localization_map::kDofCount> spatially_supported{};
     for (std::size_t mode = 0; mode < spatially_supported.size(); ++mode) {
         spatially_supported[mode] =
