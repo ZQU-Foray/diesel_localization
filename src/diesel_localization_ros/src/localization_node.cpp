@@ -111,7 +111,8 @@ LocalizationNode::LocalizationNode(const rclcpp::NodeOptions& options,
     base_frame_ = declare_parameter<std::string>("base_frame", "base_footprint");
     if (!odom_parent_alias_.empty() &&
         (odom_parent_alias_ == map_frame_ || odom_parent_alias_ == base_frame_)) {
-        throw std::invalid_argument("odom_parent_alias 不能与 map_frame 或 base_frame 相同");
+        throw rclcpp::exceptions::InvalidParameterValueException(
+            "odom_parent_alias 不能与 map_frame 或 base_frame 相同");
     }
     voxel_leaf_m_ = declare_parameter<double>("voxel_leaf_m", 0.1);
     map_voxel_leaf_m_ = declare_parameter<double>("map_voxel_leaf_m", 0.25);
