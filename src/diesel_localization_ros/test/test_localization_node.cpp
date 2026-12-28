@@ -2579,13 +2579,23 @@ TEST(LocalizationNodeTest, CloudArrivingDuringAlignmentIsNotDropped) {
     SteadyRosClock clock(harness, "CloudArrivingDuringAlignmentIsNotDropped");
     ASSERT_TRUE(drive_until_ok(harness, std::chrono::milliseconds(8000))) << "预热没进 OK";
 
-    // 预热用的是 10 点云。配准替身在进入时记一笔，所以「日志刚出现一条」＝这次配准
-    // 正在跑（它要睡 200 ms），此刻发一帧 77 点的特殊帧，必然落在这次配准期间。
+    // 先发送有同戳里程计的新云。预热尾帧可能比最后一帧里程计晚，不能把它当成
+    // 下一次已配对的输入。配准替身在进入这次 200 ms 配准时记下点数。
+    constexpr std::size_t kAlignmentProbePoints = 19;
     harness.align_log()->clear();
+    ASSERT_TRUE(harness.wait_until(
+        [&] { return harness.spy().now().nanoseconds() > harness.last_cloud_stamp_ns(); }, 100ms));
+    const auto stamp = harness.spy().now();
+    harness.publish_odom_at(0.0, 0.0, stamp);
+    harness.publish_cloud_at(kAlignmentProbePoints, stamp);
     ASSERT_TRUE(
-        harness.wait_until([&harness]() { return !harness.align_log()->source_sizes().empty(); },
-                           std::chrono::milliseconds(2000)))
-        << "配准节拍停了";
+        harness.wait_until(
+            [&] {
+                const auto sizes = harness.align_log()->source_sizes();
+                return std::find(sizes.begin(), sizes.end(), kAlignmentProbePoints) != sizes.end();
+            },
+            2000ms))
+        << "准备中的同戳点云没有进入配准";
     harness.publish_cloud(77);
     clock.trace("special_cloud_sent");
     const auto consumed_before = harness.diagnostics().align_runs;
