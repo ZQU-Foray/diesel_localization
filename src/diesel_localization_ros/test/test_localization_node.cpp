@@ -3389,6 +3389,7 @@ TEST(LocalizationNodeTest, D2ProductionRolesUseActualPostVoxelPointBoundary) {
         auto overrides = map_overrides(map);
         // Only turn on diagnostics; health/FOV/voxel values are actually loaded by ROS from YAML.
         overrides.emplace_back("profile_enabled", true);
+        overrides.emplace_back("registration_trace_enabled", true);
         const auto path =
             std::filesystem::path(sentry_yaml_path()).parent_path() / (role + ".yaml");
         NodeHarness harness(overrides, 0ms, 4, false, nullptr, path.string());
@@ -3404,9 +3405,19 @@ TEST(LocalizationNodeTest, D2ProductionRolesUseActualPostVoxelPointBoundary) {
         ASSERT_NO_FATAL_FAILURE(sender.ready());
         const auto boundary_usable = [&] {
             const auto state = harness.last_state();
-            return state.pose_valid && (sentry ? state.state == LocalizationState::STATE_DEGRADED &&
-                                                     state.reason == "weak registration geometry"
-                                               : state.state == LocalizationState::STATE_OK);
+            if (!state.pose_valid || state.state != LocalizationState::STATE_OK) {
+                return false;
+            }
+            if (!sentry) {
+                return true;
+            }
+            // The sentry uses observability analysis. This scene supplies
+            // three distinct surface normals and enough evidence to commit.
+            const auto trace = harness.diagnostics().registration_trace;
+            const double planar_threshold =
+                harness.node().get_parameter("planar_observability_min_fraction").as_double();
+            return trace && trace->committed && trace->constraint == "sufficient" &&
+                   trace->minimum_planar_fraction >= planar_threshold && !trace->projection_limited;
         };
         for (int i = 0; i < 3; ++i) {
             ASSERT_NO_FATAL_FAILURE(sender.send(hundred));
