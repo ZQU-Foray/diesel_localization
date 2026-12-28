@@ -22,7 +22,6 @@
 #include <limits>
 #include <sstream>
 #include <stdexcept>
-#include <string_view>
 #include <utility>
 
 namespace diesel::localization_ros {
@@ -605,8 +604,10 @@ void LocalizationNode::reset_replay_epoch_locked(std::int64_t now_ns, bool forwa
     last_odom_processing_delay_sec_ = 0.0;
     last_external_ns_ = 0;
     has_current_external_correction_ = false;
+    lidar_return_floor_ns_ = 0;
     external_return_requires_geometry_ = false;
-    external_return_evidence_ns_ = 0;
+    weak_exhausted_ns_ = 0;
+    clear_recovery_evidence_locked();
     lidar_loss_before_external_.clear();
     trusted_correction_ = TrustedCorrection{};
     registration_attempt_.reset();
@@ -757,9 +758,8 @@ void LocalizationNode::record_tf_failure(std::string& route_error, const std::st
     ++tf_fault_epoch_;
     // 不能让故障之前的配准在恢复之后提交，也不能跨故障累积启动预热。
     first_warmup_correction_.reset();
-    planar_trust_.constraints.clear();
-    planar_trust_.recovery_evidence_ns = 0;
-    external_return_evidence_ns_ = 0;
+    planar_trust_.previous_constraint.reset();
+    clear_recovery_evidence_locked();
     if (!health_.ever_ok()) {
         planar_trust_ = {};
     }
@@ -777,8 +777,11 @@ void LocalizationNode::record_tf_failure(std::string& route_error, const std::st
 }
 
 bool LocalizationNode::cloud_stamp_usable_locked(std::int64_t stamp_ns) const {
+    const auto correction_floor = lidar_return_floor_ns_ > 0
+                                      ? lidar_return_floor_ns_
+                                      : trusted_correction_.metadata.sample.stamp_ns;
     if (stamp_ns < latest_cloud_stamp_ns_ || stamp_ns <= last_consumed_cloud_stamp_ns_ ||
-        stamp_ns <= trusted_correction_.metadata.sample.stamp_ns) {
+        stamp_ns <= correction_floor) {
         return false;
     }
     if (stamp_ns > latest_cloud_stamp_ns_) {
@@ -995,7 +998,10 @@ void LocalizationNode::break_odometry_continuity_locked(std::int64_t stamp_ns, s
                                                         const char* reason,
                                                         bool first_sample_usable) {
     ++odometry_continuity_epoch_;
-    external_return_evidence_ns_ = 0;
+    clear_recovery_evidence_locked();
+    if (!external_return_requires_geometry_) {
+        weak_exhausted_ns_ = 0;
+    }
     odometry_segment_floor_ns_ = first_sample_usable ? stamp_ns - 1 : stamp_ns;
     odometry_continuity_reason_ = reason;
     odometry_motion_window_.clear();
@@ -1183,8 +1189,10 @@ void LocalizationNode::advance_weak_motion_locked(std::int64_t stamp_ns,
     trust.weak_noise_residue = residue;
     if (motion.squaredNorm() <= std::numeric_limits<double>::epsilon()) {
         const auto net = net_weak_motion_locked();
-        trust.budget_exhausted |= net.translation_m > weak_geometry_motion_limit_.translation_m ||
-                                  net.rotation_rad > weak_geometry_motion_limit_.rotation_rad;
+        if (net.translation_m > weak_geometry_motion_limit_.translation_m ||
+            net.rotation_rad > weak_geometry_motion_limit_.rotation_rad) {
+            mark_weak_geometry_exhausted_locked(stamp_ns);
+        }
         return;
     }
     const double translation = motion.head<2>().norm();
@@ -1200,11 +1208,13 @@ void LocalizationNode::advance_weak_motion_locked(std::int64_t stamp_ns,
     trust.last_motion_ns = stamp_ns;
     update_planar_exposure_locked();
     const auto net = net_weak_motion_locked();
-    trust.budget_exhausted |= std::max(trust.directional_motion.translation_m, net.translation_m) >
-                                  weak_geometry_motion_limit_.translation_m ||
-                              std::max(trust.directional_motion.rotation_rad, net.rotation_rad) >
-                                  weak_geometry_motion_limit_.rotation_rad ||
-                              trust.directional_motion_sec > weak_geometry_time_limit_sec_;
+    if (std::max(trust.directional_motion.translation_m, net.translation_m) >
+            weak_geometry_motion_limit_.translation_m ||
+        std::max(trust.directional_motion.rotation_rad, net.rotation_rad) >
+            weak_geometry_motion_limit_.rotation_rad ||
+        trust.directional_motion_sec > weak_geometry_time_limit_sec_) {
+        mark_weak_geometry_exhausted_locked(stamp_ns);
+    }
 }
 
 void LocalizationNode::update_planar_exposure_locked() {
@@ -1229,6 +1239,20 @@ bool LocalizationNode::weak_motion_exhausted_locked() const {
     return planar_trust_.budget_exhausted;
 }
 
+void LocalizationNode::clear_recovery_evidence_locked() {
+    recovery_spatial_verification_.reset();
+    recovery_qualified_ns_ = 0;
+}
+
+void LocalizationNode::mark_weak_geometry_exhausted_locked(std::int64_t stamp_ns) {
+    if (!planar_trust_.budget_exhausted) {
+        planar_trust_.budget_exhausted = true;
+        weak_exhausted_ns_ = stamp_ns;
+        spatial_verification_.reset();
+        clear_recovery_evidence_locked();
+    }
+}
+
 bool LocalizationNode::has_consecutive_geometry_locked(std::int64_t stamp_ns, bool sufficient,
                                                        std::int64_t& previous_stamp_ns) const {
     const double elapsed = static_cast<double>(stamp_ns - previous_stamp_ns) / 1e9;
@@ -1240,12 +1264,13 @@ bool LocalizationNode::has_consecutive_geometry_locked(std::int64_t stamp_ns, bo
 
 LocalizationNode::SpatialVerification LocalizationNode::verify_spatial_modes_locked(
     diesel::localization_map::ObservabilityReport& geometry, const Eigen::Isometry3d& raw,
-    const Eigen::Isometry3d& odometry, std::int64_t stamp_ns, RegistrationTrace& trace) const {
+    const Eigen::Isometry3d& odometry, std::int64_t stamp_ns, bool recovering,
+    RegistrationTrace& trace) const {
     using diesel::localization::pose_motion;
     using diesel::localization::within_motion_bounds;
     SpatialVerification current;
     current.generation = {replay_epoch_, relocalization_epoch_, odometry_continuity_epoch_,
-                          tf_fault_epoch_, external_correction_epoch_};
+                          tf_fault_epoch_, external_source_epoch_};
     current.stamp_ns = stamp_ns;
     current.map_to_base = raw;
     // Require three-sigma uncertainty within both motion budgets in the shared metric.
@@ -1266,8 +1291,9 @@ LocalizationNode::SpatialVerification LocalizationNode::verify_spatial_modes_loc
             current.observed.noalias() += direction * direction.transpose();
         }
     }
-    const auto& previous = spatial_verification_;
-    if (!previous || previous->generation != current.generation) {
+    const auto& previous = recovering ? recovery_spatial_verification_ : spatial_verification_;
+    if (!previous || previous->generation != current.generation ||
+        (recovering && previous->stamp_ns <= weak_exhausted_ns_)) {
         return current;
     }
     const double elapsed = static_cast<double>(stamp_ns - previous->stamp_ns) / 1e9;
@@ -1277,6 +1303,9 @@ LocalizationNode::SpatialVerification LocalizationNode::verify_spatial_modes_loc
         return current;
     }
     trace.verification_history_ns = previous->stamp_ns;
+    if (recovering) {
+        trace.recovery_history_ns = previous->stamp_ns;
+    }
     const bool anchor_is_current =
         trusted_correction_.independent_map_to_odom &&
         trusted_correction_.replay_epoch == replay_epoch_ &&
@@ -1324,9 +1353,9 @@ bool LocalizationNode::update_planar_trust_locked(
     directions_to_odom.topLeftCorner<2, 2>() = Eigen::Rotation2Dd(odom_heading).toRotationMatrix();
     const Eigen::Matrix3d weak_in_odom =
         directions_to_odom * geometry.weak * directions_to_odom.transpose();
-    const Eigen::Matrix3d observed = Eigen::Matrix3d::Identity() - weak_in_odom;
+    const Eigen::Matrix3d identity = Eigen::Matrix3d::Identity();
+    const Eigen::Matrix3d observed = identity - weak_in_odom;
     const bool was_weak = trust.weak_geometry;
-    const Eigen::Matrix3d prior_weak = trust.weak;
     const bool frame_is_weak = geometry.weak.trace() > 0.5;
     trust.map_from_odom_heading = map_heading - odom_heading;
     if (trust.checkpoint_ns <= 0) {
@@ -1342,64 +1371,39 @@ bool LocalizationNode::update_planar_trust_locked(
     }
     advance_weak_motion_locked(last_odom_ns_, odom_to_base_);
     if (trust.budget_exhausted) {
-        if (!has_consecutive_geometry_locked(stamp_ns, qualifies_independent,
-                                             trust.recovery_evidence_ns)) {
-            return false;
-        }
-        trust = {};
-        trust.checkpoint = odometry;
-        trust.checkpoint_ns = stamp_ns;
-        trust.last_motion_ns = stamp_ns;
-        return true;
-    }
-    const auto within_constraint_window = [&](const auto& sample) {
-        return static_cast<double>(stamp_ns - sample.stamp_ns) / 1e9 <=
-               2.0 * odometry_motion_window_sec_;
-    };
-    while (!trust.constraints.empty() && !within_constraint_window(trust.constraints.front())) {
-        trust.constraints.pop_front();
-    }
-    if (!usable_evidence) {
-        // A numerically strong but poor-quality frame is no reason to stop charging movement
-        // in directions that lacked reliable constraints before it.
-        if (frame_is_weak) {
-            trust.weak = weak_in_odom;
-        }
         return false;
     }
-    if (!frame_is_weak && !qualifies_independent) {
-        return false;
-    }
-    trust.weak = weak_in_odom;
-    // Bound memory and do not count nearly simultaneous frames as independent evidence.
-    constexpr double kConstraintSampleIntervalSec = 0.05;
-    const double spacing_sec =
-        std::max(kConstraintSampleIntervalSec, odometry_motion_window_sec_ / 8.0);
-    if (trust.constraints.empty() ||
-        static_cast<double>(stamp_ns - trust.constraints.back().stamp_ns) / 1e9 >= spacing_sec) {
-        trust.constraints.push_back({stamp_ns, observed});
-    }
-    Eigen::Matrix3d observed_sum = Eigen::Matrix3d::Zero();
-    for (const auto& sample : trust.constraints) {
-        observed_sum += sample.observed;
-    }
-    // Restrict the evidence to the latest observed subspace before finding sustained modes.
-    // Testing the overlap of the original modes could remove a component of current weak motion.
-    constexpr double kIndependentEvidence = 1.5;
-    const Eigen::Matrix3d current_evidence = observed * observed_sum * observed;
-    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solver(current_evidence);
-    Eigen::Matrix3d remaining = Eigen::Matrix3d::Identity();
-    unsigned recovered_modes = 0;
-    if (solver.info() == Eigen::Success) {
-        for (int mode = 0; mode < 3; ++mode) {
-            const Eigen::Vector3d direction = solver.eigenvectors().col(mode);
-            if (solver.eigenvalues()(mode) >= kIndependentEvidence) {
-                remaining.noalias() -= direction * direction.transpose();
-                ++recovered_modes;
+    Eigen::Matrix3d remaining = identity;
+    auto& previous = trust.previous_constraint;
+    if (!usable_evidence || (!frame_is_weak && !qualifies_independent)) {
+        previous.reset();
+    } else {
+        // Two qualifying frames must actually support the released direction. Ignore nearly
+        // simultaneous frames and retain the existing evidence and window thresholds.
+        constexpr double kConstraintSampleIntervalSec = 0.05;
+        const double spacing_sec =
+            std::max(kConstraintSampleIntervalSec, odometry_motion_window_sec_ / 8.0);
+        const double elapsed = previous ? static_cast<double>(stamp_ns - previous->stamp_ns) / 1e9
+                                        : 0.0;
+        if (!previous || elapsed >= spacing_sec) {
+            if (previous && elapsed <= 2.0 * odometry_motion_window_sec_) {
+                const Eigen::Matrix3d current_evidence =
+                    observed * (observed + previous->observed) * observed;
+                const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solver(current_evidence);
+                constexpr double kIndependentEvidence = 1.5;
+                if (solver.info() == Eigen::Success) {
+                    for (int mode = 0; mode < 3; ++mode) {
+                        if (solver.eigenvalues()(mode) >= kIndependentEvidence) {
+                            const Eigen::Vector3d direction = solver.eigenvectors().col(mode);
+                            remaining.noalias() -= direction * direction.transpose();
+                        }
+                    }
+                }
             }
+            previous = PlanarTrust::Constraint{stamp_ns, observed};
         }
     }
-    if (recovered_modes > 0) {
+    if (remaining.trace() < 2.5) {
         trust.translation_exposure = remaining * trust.translation_exposure * remaining;
         trust.rotation_exposure = remaining * trust.rotation_exposure * remaining;
         trust.time_exposure = remaining * trust.time_exposure * remaining;
@@ -1407,11 +1411,26 @@ bool LocalizationNode::update_planar_trust_locked(
         trust.net_weak_motion = remaining * trust.net_weak_motion;
         update_planar_exposure_locked();
     }
-    const bool fully_observed = recovered_modes == 3;
-    trust.weak_geometry = frame_is_weak || (was_weak && !fully_observed);
-    if (!frame_is_weak && trust.weak_geometry) {
-        trust.weak = remaining * prior_weak * remaining;
-    }
+    // Retain unresolved old directions first, then add the independent part of the current
+    // weak span. A small change of angle alone cannot create a second full weak axis.
+    const auto add_weak_span = [](Eigen::Matrix3d& base, const Eigen::Matrix3d& addition) {
+        const Eigen::Matrix3d complement = Eigen::Matrix3d::Identity() - base;
+        const Eigen::Matrix3d residual = complement * addition * complement;
+        const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solver(residual);
+        if (solver.info() == Eigen::Success) {
+            for (int mode = 0; mode < 3; ++mode) {
+                if (solver.eigenvalues()(mode) > 0.5) {
+                    const Eigen::Vector3d direction = solver.eigenvectors().col(mode);
+                    base.noalias() += direction * direction.transpose();
+                }
+            }
+        }
+    };
+    const Eigen::Matrix3d unresolved = remaining * trust.weak * remaining;
+    trust.weak.setZero();
+    add_weak_span(trust.weak, unresolved);
+    add_weak_span(trust.weak, weak_in_odom);
+    trust.weak_geometry = trust.weak.trace() > 0.5;
     if (!trust.weak_geometry) {
         trust.checkpoint = odometry;
         trust.checkpoint_ns = stamp_ns;
@@ -1670,7 +1689,7 @@ void LocalizationNode::on_external_pose(
     // D38/D96: auto only cedes control when the LiDAR path is stale or unavailable.
     if (policy_ == diesel::localization::PoseSourcePolicy::kAuto &&
         lidar_available_locked(now_ns) && !weak_motion_exhausted_locked() &&
-        !external_return_requires_geometry_) {
+        lidar_return_floor_ns_ == 0) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
                              "忽略外部位姿: 雷达位姿仍然新鲜（pose_source=auto）");
         return;
@@ -1691,14 +1710,19 @@ void LocalizationNode::on_external_pose(
     ++external_correction_epoch_;
     // 真正的新外部校正服从现有仲裁，并结束此前人工雷达初值的等待。
     pending_relocalization_.reset();
-    external_return_requires_geometry_ =
-        external_return_requires_geometry_ || weak_motion_exhausted_locked();
-    planar_trust_ = {};
-    first_warmup_correction_.reset();
-    relocalization_seed_assurance_.clear();
-    pending_clouds_.clear();
-    matched_cloud_.reset();
-    expired_unpaired_cloud_stamp_ns_ = 0;
+    if (lidar_return_floor_ns_ == 0) {
+        lidar_return_floor_ns_ = stamp_ns;
+        ++external_source_epoch_;
+        external_return_requires_geometry_ = weak_motion_exhausted_locked();
+        planar_trust_ = {};
+        first_warmup_correction_.reset();
+        relocalization_seed_assurance_.clear();
+        spatial_verification_.reset();
+        clear_recovery_evidence_locked();
+        pending_clouds_.clear();
+        matched_cloud_.reset();
+        expired_unpaired_cloud_stamp_ns_ = 0;
+    }
     last_external_ns_ = stamp_ns;
     replay_waiting_for_external_after_forward_jump_ = false;
     has_current_external_correction_ = true;
@@ -1749,9 +1773,7 @@ void LocalizationNode::match_relocalization_locked() {
 
 void LocalizationNode::match_external_correction_locked(std::int64_t now_ns) {
     if (!has_current_external_correction_ || trusted_correction_.odom_to_base ||
-        !external_stamp_is_fresh(last_external_ns_, now_ns) ||
-        (policy_ == diesel::localization::PoseSourcePolicy::kAuto &&
-         !external_return_requires_geometry_ && lidar_available_locked(now_ns))) {
+        !external_stamp_is_fresh(last_external_ns_, now_ns)) {
         return;
     }
     Eigen::Isometry3d odom_at_external = Eigen::Isometry3d::Identity();
@@ -1804,6 +1826,8 @@ void LocalizationNode::expire_external_pose_locked(std::int64_t now_ns) {
         health_.reset();
     }
     health_status_ = health_.enter_lost("external pose stale", now_ns);
+    ++external_source_epoch_;
+    clear_recovery_evidence_locked();
     last_external_ns_ = 0;
     has_current_external_correction_ = false;
 }
@@ -1919,11 +1943,9 @@ void LocalizationNode::record_registration_attempt_locked(
 }
 
 void LocalizationNode::reject_registration_locked(const char* reason) {
-    planar_trust_.recovery_evidence_ns = 0;
+    clear_recovery_evidence_locked();
     spatial_verification_.reset();
-    if (std::string_view(reason) != "weak geometry motion budget exhausted") {
-        planar_trust_.constraints.clear();
-    }
+    planar_trust_.previous_constraint.reset();
     first_warmup_correction_.reset();
     // Only distinct, consumed cloud frames call this function. A second rejection ends the hold.
     consecutive_registration_rejections_ =
@@ -2023,6 +2045,8 @@ void LocalizationNode::record_registration_trace_locked(RegistrationTrace trace,
            << " weak_net_motion=" << trace.weak_net_motion.translation_m << ','
            << trace.weak_net_motion.rotation_rad << " independent_ns=" << trace.independent_stamp_ns
            << " correction_ns=" << trace.correction_stamp_ns
+           << " weak_exhausted_ns=" << trace.weak_exhausted_ns
+           << " recovery_history_ns=" << trace.recovery_history_ns
            << " trust_refreshed=" << trace.trust_refreshed << " reason=" << '"' << trace.reason
            << '"' << " seed_assurance=" << '"' << trace.seed_assurance << '"';
     RCLCPP_DEBUG(get_logger(), "%s", stream.str().c_str());
@@ -2031,8 +2055,10 @@ void LocalizationNode::record_registration_trace_locked(RegistrationTrace trace,
 
 void LocalizationNode::start_lidar_warmup_locked() {
     has_current_external_correction_ = false;
+    lidar_return_floor_ns_ = 0;
     external_return_requires_geometry_ = false;
-    external_return_evidence_ns_ = 0;
+    weak_exhausted_ns_ = 0;
+    clear_recovery_evidence_locked();
     health_.reset();
     health_status_ = diesel::localization::HealthStatus{};
     initialization_first_failure_.clear();
@@ -2058,7 +2084,9 @@ void LocalizationNode::on_align_timer() {
     bool relocalizing = false;
     std::optional<Eigen::Isometry3d> relocalization_reference;
     bool tracking_lidar = false;
+    bool probing_external_return = false;
     std::uint64_t external_epoch = 0;
+    std::uint64_t external_source_epoch = 0;
     std::uint64_t relocalization_epoch = 0;
     std::uint64_t tf_fault_epoch = 0;
     std::uint64_t replay_epoch = 0;
@@ -2073,12 +2101,14 @@ void LocalizationNode::on_align_timer() {
             return;
         }
         if (!lidar_loss_before_external_.empty() ||
-            (has_current_external_correction_ && !lidar_available_locked(now_ns))) {
+            (lidar_return_floor_ns_ > 0 && !lidar_available_locked(now_ns))) {
             return;
         }
         stamp_ns = matched_cloud_->cloud.stamp_ns;
-        if (stamp_ns <= last_relocalize_request_ns_ ||
-            stamp_ns <= trusted_correction_.metadata.sample.stamp_ns) {
+        const auto correction_floor = lidar_return_floor_ns_ > 0
+                                          ? lidar_return_floor_ns_
+                                          : trusted_correction_.metadata.sample.stamp_ns;
+        if (stamp_ns <= last_relocalize_request_ns_ || stamp_ns <= correction_floor) {
             matched_cloud_.reset();
             return;
         }
@@ -2097,11 +2127,22 @@ void LocalizationNode::on_align_timer() {
         const auto matched_cloud = std::move(*matched_cloud_);
         last_consumed_cloud_stamp_ns_ = stamp_ns;
         matched_cloud_.reset();
-        if (has_current_external_correction_ && !external_return_requires_geometry_ &&
-            health_.state() != diesel::localization::HealthState::kLost) {
+        if (lidar_return_floor_ns_ > 0 &&
+            (health_.odometry_stale(now_ns, last_odom_ns_) ||
+             static_cast<double>(std::max(now_ns, last_odom_ns_) - stamp_ns) / 1e9 >
+                 max_extrapolation_sec_)) {
+            clear_recovery_evidence_locked();
+            return;
+        }
+        if (lidar_return_floor_ns_ > 0 && !external_return_requires_geometry_) {
             // The first matched LiDAR measurement begins a new warmup. Pending prerequisites
             // cannot overwrite the previously active external source's health.
             start_lidar_warmup_locked();
+            if (stamp_ns <= trusted_correction_.metadata.sample.stamp_ns) {
+                // The source transition is valid, but this measurement cannot supersede a
+                // newer external correction or seed its warmup.
+                return;
+            }
         }
         const auto source_size = matched_cloud.cloud.points->size();
         const auto target_size = map_.cloud.size();
@@ -2111,6 +2152,7 @@ void LocalizationNode::on_align_timer() {
         trace.relocalization_epoch = relocalization_epoch_;
         trace.odometry_epoch = odometry_continuity_epoch_;
         trace.external_epoch = external_correction_epoch_;
+        trace.weak_exhausted_ns = weak_exhausted_ns_;
         trace.source_points = source_size;
         trace.target_points = target_size;
         if (source_size < minimum_points || target_size < minimum_points) {
@@ -2124,8 +2166,8 @@ void LocalizationNode::on_align_timer() {
             constexpr const char* reason = "insufficient GICP input points";
             trace.constraint = "rejected";
             record_registration_trace_locked(std::move(trace), reason);
-            if (external_return_requires_geometry_) {
-                external_return_evidence_ns_ = 0;
+            if (external_return_requires_geometry_ || weak_motion_exhausted_locked()) {
+                clear_recovery_evidence_locked();
                 record_registration_attempt_locked(sample, target_size, {}, false, reason);
                 return;
             }
@@ -2142,6 +2184,8 @@ void LocalizationNode::on_align_timer() {
             return;
         }
         external_epoch = external_correction_epoch_;
+        external_source_epoch = external_source_epoch_;
+        probing_external_return = external_return_requires_geometry_;
         relocalization_epoch = relocalization_epoch_;
         tf_fault_epoch = tf_fault_epoch_;
         replay_epoch = replay_epoch_;
@@ -2233,7 +2277,9 @@ void LocalizationNode::on_align_timer() {
     if (align_ms > max_align_ms_) {
         max_align_ms_ = align_ms;
     }
-    if (external_epoch != external_correction_epoch_ ||
+    const bool newer_external_correction = external_epoch != external_correction_epoch_;
+    if (external_source_epoch != external_source_epoch_ ||
+        (newer_external_correction && !probing_external_return) ||
         relocalization_epoch != relocalization_epoch_ || tf_fault_epoch != tf_fault_epoch_ ||
         replay_epoch != replay_epoch_ || odometry_epoch != odometry_continuity_epoch_) {
         // 外部接管、人工重定位或 TF 故障之前启动的配准，不得改写校正、预热或质量。
@@ -2257,12 +2303,25 @@ void LocalizationNode::on_align_timer() {
          innovation.rotation_rad <= max_registration_innovation_.rotation_rad);
     const bool fresh = static_cast<double>(std::max(now_ns, last_odom_ns_) - stamp_ns) / 1e9 <=
                        max_extrapolation_sec_;
+    const bool recovering = weak_motion_exhausted_locked() || external_return_requires_geometry_;
+    trace.weak_exhausted_ns = weak_exhausted_ns_;
     const char* rejection = !admissible      ? "registration rejected"
                             : !innovation_ok ? "registration innovation outside bounds"
                             : !fresh         ? "registration measurement stale"
                                              : nullptr;
     if (!rejection && observability_enabled && observability.inlier_count == 0) {
         rejection = "registration without geometric constraints";
+    }
+    if (!rejection && recovering && stamp_ns <= weak_exhausted_ns_) {
+        rejection = "registration before weak geometry exhaustion boundary";
+    }
+    if (!rejection && newer_external_correction) {
+        const auto innovation_at_current_seed = diesel::localization::pose_motion(
+            alignment_seed_ * odom_to_base_at_cloud, result.transform);
+        if (innovation_at_current_seed.translation_m > max_registration_innovation_.translation_m ||
+            innovation_at_current_seed.rotation_rad > max_registration_innovation_.rotation_rad) {
+            rejection = "registration innovation outside current external bounds";
+        }
     }
     const bool registration_quality_ok =
         cloud.size() >= health_config_.min_source_points &&
@@ -2272,7 +2331,8 @@ void LocalizationNode::on_align_timer() {
     std::optional<SpatialVerification> proposed_evidence;
     if (!rejection && observability_enabled && registration_quality_ok) {
         proposed_evidence = verify_spatial_modes_locked(observability, result.transform,
-                                                        odom_to_base_at_cloud, stamp_ns, trace);
+                                                        odom_to_base_at_cloud, stamp_ns, recovering,
+                                                        trace);
     }
 
     auto geometry = observability_enabled
@@ -2381,23 +2441,7 @@ void LocalizationNode::on_align_timer() {
         registration_quality_ok &&
         sample.unobservable_count <= health_config_.max_unobservable_dofs;
     const bool qualifies_independent = warmup_quality_ok && sufficient_geometry;
-    if (external_return_requires_geometry_) {
-        if (!has_consecutive_geometry_locked(stamp_ns, !rejection && qualifies_independent,
-                                             external_return_evidence_ns_)) {
-            constexpr const char* waiting = "waiting for consecutive independent lidar geometry";
-            const char* reason = rejection ? rejection : waiting;
-            if (rejection) {
-                trace.constraint = "rejected";
-            }
-            record_registration_attempt_locked(sample, map_.cloud.size(), innovation,
-                                               observability_enabled, reason);
-            record_registration_trace_locked(std::move(trace), reason);
-            return;
-        }
-        start_lidar_warmup_locked();
-    }
-    const bool initializing = !health_.ever_ok();
-    if (!rejection && initializing) {
+    if (!rejection && !health_.ever_ok() && !external_return_requires_geometry_) {
         const auto agrees_with = [&](const Eigen::Isometry3d& reference) {
             const auto delta = diesel::localization::pose_motion(reference * odom_to_base_at_cloud,
                                                                  result.transform);
@@ -2419,29 +2463,81 @@ void LocalizationNode::on_align_timer() {
         }
     }
     bool trust_refreshed = false;
-    if (!rejection && observability_enabled && !health_.odometry_stale(now_ns, last_odom_ns_) &&
-        !health_.registration_timed_out(now_ns) &&
-        (initializing || health_.state() != diesel::localization::HealthState::kLost)) {
-        if (initializing && !warmup_quality_ok) {
+    const bool lidar_health_allows_recovery =
+        !health_.odometry_stale(now_ns, last_odom_ns_) &&
+        (external_return_requires_geometry_ ||
+         (!health_.registration_timed_out(now_ns) &&
+          (!health_.ever_ok() || health_.state() != diesel::localization::HealthState::kLost)));
+    if (!rejection && observability_enabled && !recovering && lidar_health_allows_recovery) {
+        if (!health_.ever_ok() && !warmup_quality_ok) {
             planar_trust_ = {};
         } else {
             trust_refreshed =
                 update_planar_trust_locked(geometry, odom_to_base_at_cloud, stamp_ns,
                                            diesel::localization::yaw_of(result.transform),
-                                           registration_quality_ok, qualifies_independent);
-        }
-        if (weak_motion_exhausted_locked()) {
-            if (qualifies_independent) {
-                // The first strong candidate cannot replace the last committed correction.
-                constexpr const char* probation = "waiting for consecutive independent geometry";
-                record_registration_attempt_locked(sample, map_.cloud.size(), innovation,
-                                                   observability_enabled, probation);
-                record_registration_trace_locked(std::move(trace), probation);
-                return;
-            }
-            rejection = "weak geometry motion budget exhausted";
+                                           warmup_quality_ok, qualifies_independent);
         }
     }
+    if (weak_motion_exhausted_locked() || external_return_requires_geometry_) {
+        trace.weak_exhausted_ns = weak_exhausted_ns_;
+        const bool eligible = !rejection && lidar_health_allows_recovery &&
+                              stamp_ns > weak_exhausted_ns_ && warmup_quality_ok;
+        if (eligible && recovery_spatial_verification_ && recovery_qualified_ns_ > 0) {
+            const auto& previous = *recovery_spatial_verification_;
+            const double interval_sec = static_cast<double>(stamp_ns - previous.stamp_ns) / 1e9;
+            if (!diesel::localization::within_motion_bounds(
+                    diesel::localization::pose_motion(previous.map_to_base, result.transform),
+                    interval_sec, odometry_motion_config_)) {
+                recovery_qualified_ns_ = 0;
+            }
+        }
+        if (eligible && proposed_evidence) {
+            // A recovery observation corroborates later geometry without applying its pose.
+            // Innovation stays relative to the currently adopted correction or search seed.
+            proposed_evidence->map_to_odom = alignment_seed_;
+            recovery_spatial_verification_ = proposed_evidence;
+        } else {
+            clear_recovery_evidence_locked();
+        }
+        const bool confirmed = has_consecutive_geometry_locked(
+            stamp_ns, eligible && qualifies_independent, recovery_qualified_ns_);
+        if (!confirmed) {
+            const char* reason = rejection ? rejection
+                                 : external_return_requires_geometry_
+                                     ? "waiting for consecutive independent lidar geometry"
+                                 : eligible && qualifies_independent
+                                     ? "waiting for consecutive independent geometry"
+                                     : "weak geometry motion budget exhausted";
+            if (rejection || (!external_return_requires_geometry_ && !qualifies_independent)) {
+                trace.constraint = "rejected";
+            }
+            last_registration_accepted_ = false;
+            record_registration_attempt_locked(sample, map_.cloud.size(), innovation,
+                                               observability_enabled, reason);
+            record_registration_trace_locked(std::move(trace), reason);
+            return;
+        }
+        if (external_return_requires_geometry_) {
+            start_lidar_warmup_locked();
+            if (newer_external_correction ||
+                stamp_ns <= trusted_correction_.metadata.sample.stamp_ns) {
+                // Shadow observations may select LiDAR without replacing a newer external
+                // measurement. Fresh post-handover clouds start from the adopted seed.
+                record_registration_trace_locked(std::move(trace),
+                                                 "lidar warmup after external handover");
+                return;
+            }
+        } else {
+            planar_trust_ = {};
+            planar_trust_.checkpoint = odom_to_base_at_cloud;
+            planar_trust_.checkpoint_ns = stamp_ns;
+            planar_trust_.last_motion_ns = stamp_ns;
+            weak_exhausted_ns_ = 0;
+            clear_recovery_evidence_locked();
+            trust_refreshed = true;
+        }
+    }
+    const bool initializing = !health_.ever_ok();
     if (rejection) {
         trace.constraint = "rejected";
     }
@@ -2612,10 +2708,7 @@ diesel::localization::PoseSource LocalizationNode::select_source_locked(std::int
     const bool external_available =
         has_current_external_correction_ && external_stamp_is_fresh(last_external_ns_, now_ns);
     return diesel::localization::select_pose_source(
-        policy_,
-        lidar_available_locked(now_ns) &&
-            (!external_available ||
-             (!weak_motion_exhausted_locked() && !external_return_requires_geometry_)),
+        policy_, lidar_return_floor_ns_ == 0 && lidar_available_locked(now_ns),
         external_available);
 }
 
@@ -2735,7 +2828,7 @@ void LocalizationNode::publish_state() {
     const std::string tf_error = tf_failure_reason_locked();
     const auto source = select_source_locked(now_ns);
     const bool check_lidar_health = source != diesel::localization::PoseSource::kExternalOdom &&
-                                    !has_current_external_correction_;
+                                    lidar_return_floor_ns_ == 0;
     std::string startup_wait;
     if (!health_.ever_ok() && check_lidar_health) {
         if (policy_ == diesel::localization::PoseSourcePolicy::kExternal) {
@@ -3120,8 +3213,10 @@ void LocalizationNode::on_relocalize(
         initialization_registration_detail_.clear();
         last_external_ns_ = 0;
         has_current_external_correction_ = false;
+        lidar_return_floor_ns_ = 0;
         external_return_requires_geometry_ = false;
-        external_return_evidence_ns_ = 0;
+        weak_exhausted_ns_ = 0;
+        clear_recovery_evidence_locked();
         lidar_loss_before_external_.clear();
         trusted_correction_ = TrustedCorrection{};
         registration_attempt_.reset();

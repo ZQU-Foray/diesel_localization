@@ -121,6 +121,8 @@ class LocalizationNode : public rclcpp::Node {
         std::optional<Eigen::Isometry3d> vehicle_projected;
         std::array<bool, diesel::localization_map::kDofCount> spatially_verified{};
         std::int64_t verification_history_ns{0};
+        std::int64_t weak_exhausted_ns{0};
+        std::int64_t recovery_history_ns{0};
         std::int64_t verification_anchor_ns{0};
         Eigen::Matrix3d weak_projector_odom{Eigen::Matrix3d::Zero()};
         double minimum_planar_fraction{0.0};
@@ -450,8 +452,10 @@ class LocalizationNode : public rclcpp::Node {
     void queue_cloud_locked(PendingCloud pending);
     std::deque<PendingCloud> pending_clouds_;
     std::optional<MatchedCloud> matched_cloud_;
-    /// 每次外部位姿接管递增，用于丢弃接管前已启动的配准。
+    /// Accepted external measurements invalidate in-flight LiDAR commits.
     std::uint64_t external_correction_epoch_{0};
+    /// One source handover is a single geometry generation across external measurements.
+    std::uint64_t external_source_epoch_{0};
     std::map<std::int64_t, Eigen::Isometry3d> odom_history_;
     struct OdometryMotionSample {
         std::int64_t stamp_ns;
@@ -480,7 +484,7 @@ class LocalizationNode : public rclcpp::Node {
             std::int64_t stamp_ns;
             Eigen::Matrix3d observed;
         };
-        std::deque<Constraint> constraints;
+        std::optional<Constraint> previous_constraint;
         /// Motion and evidence are expressed on the fixed odometry XY and heading axes.
         Eigen::Matrix3d weak{Eigen::Matrix3d::Zero()};
         Eigen::Matrix3d translation_exposure{Eigen::Matrix3d::Zero()};
@@ -493,7 +497,6 @@ class LocalizationNode : public rclcpp::Node {
         Eigen::Isometry3d checkpoint{Eigen::Isometry3d::Identity()};
         std::int64_t checkpoint_ns{0};
         std::int64_t last_motion_ns{0};
-        std::int64_t recovery_evidence_ns{0};
         double map_from_odom_heading{0.0};
         bool weak_geometry{false};
         bool budget_exhausted{false};
@@ -507,10 +510,16 @@ class LocalizationNode : public rclcpp::Node {
         Eigen::Matrix<double, 6, 6> observed{Eigen::Matrix<double, 6, 6>::Zero()};
     };
     std::optional<SpatialVerification> spatial_verification_;
+    std::optional<SpatialVerification> recovery_spatial_verification_;
+    std::int64_t weak_exhausted_ns_{0};
+    std::int64_t recovery_qualified_ns_{0};
     SpatialVerification
     verify_spatial_modes_locked(diesel::localization_map::ObservabilityReport& geometry,
                                 const Eigen::Isometry3d& raw, const Eigen::Isometry3d& odometry,
-                                std::int64_t stamp_ns, RegistrationTrace& trace) const;
+                                std::int64_t stamp_ns, bool recovering,
+                                RegistrationTrace& trace) const;
+    void clear_recovery_evidence_locked();
+    void mark_weak_geometry_exhausted_locked(std::int64_t stamp_ns);
     void advance_weak_motion_locked(std::int64_t stamp_ns, const Eigen::Isometry3d& odometry);
     void update_planar_exposure_locked();
     diesel::localization::PoseMotion net_weak_motion_locked() const;
@@ -533,9 +542,10 @@ class LocalizationNode : public rclcpp::Node {
     std::int64_t last_external_ns_{0};
     /// 当前校正来自外部位姿，且其过期尚未计入健康状态。
     bool has_current_external_correction_{false};
+    /// While positive, only consumption of a subsequent matched cloud can start LiDAR warmup.
+    std::int64_t lidar_return_floor_ns_{0};
     /// Weak-budget handover waits for independent geometry before restarting LiDAR warmup.
     bool external_return_requires_geometry_{false};
-    std::int64_t external_return_evidence_ns_{0};
     /// Established LiDAR loss survives independent external handover until a new generation.
     std::string lidar_loss_before_external_;
     diesel::localization::HealthStatus health_status_;
