@@ -1020,7 +1020,9 @@ void LocalizationNode::break_odometry_continuity_locked(std::int64_t stamp_ns, s
         // path cannot use external health to bypass its sticky odometry loss.
         lidar_loss_before_external_ = reason;
     }
-    if (trusted_correction_.metadata.source != diesel::localization::PoseSource::kExternalOdom) {
+    // During return warmup the last correction can still describe external odometry, but
+    // health and its consecutive-frame count already belong to the LiDAR path.
+    if (lidar_return_floor_ns_ == 0) {
         health_status_ = health_.enter_lost(reason, now_ns);
         if (!health_.ever_ok()) {
             // A startup candidate and its seed can never bridge a broken odometry segment.
