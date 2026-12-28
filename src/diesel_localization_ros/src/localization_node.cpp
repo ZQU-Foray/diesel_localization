@@ -2105,7 +2105,9 @@ void LocalizationNode::on_align_timer() {
             return;
         }
         stamp_ns = matched_cloud_->cloud.stamp_ns;
-        const auto correction_floor = lidar_return_floor_ns_ > 0
+        const bool ordinary_lidar_return =
+            lidar_return_floor_ns_ > 0 && !external_return_requires_geometry_;
+        const auto correction_floor = external_return_requires_geometry_
                                           ? lidar_return_floor_ns_
                                           : trusted_correction_.metadata.sample.stamp_ns;
         if (stamp_ns <= last_relocalize_request_ns_ || stamp_ns <= correction_floor) {
@@ -2134,16 +2136,6 @@ void LocalizationNode::on_align_timer() {
             clear_recovery_evidence_locked();
             return;
         }
-        if (lidar_return_floor_ns_ > 0 && !external_return_requires_geometry_) {
-            // The first matched LiDAR measurement begins a new warmup. Pending prerequisites
-            // cannot overwrite the previously active external source's health.
-            start_lidar_warmup_locked();
-            if (stamp_ns <= trusted_correction_.metadata.sample.stamp_ns) {
-                // The source transition is valid, but this measurement cannot supersede a
-                // newer external correction or seed its warmup.
-                return;
-            }
-        }
         const auto source_size = matched_cloud.cloud.points->size();
         const auto target_size = map_.cloud.size();
         const auto minimum_points = aligner_->minimum_input_points();
@@ -2155,18 +2147,25 @@ void LocalizationNode::on_align_timer() {
         trace.weak_exhausted_ns = weak_exhausted_ns_;
         trace.source_points = source_size;
         trace.target_points = target_size;
-        if (source_size < minimum_points || target_size < minimum_points) {
+        const bool insufficient_backend_points =
+            source_size < minimum_points || target_size < minimum_points;
+        const bool insufficient_return_points =
+            ordinary_lidar_return && source_size < health_config_.min_source_points;
+        if (insufficient_backend_points || insufficient_return_points) {
             // D94：只更新健康状态，保留已接纳校正及待用的人工初值。
-            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
-                                 "配准点数不足，跳过本帧 (source=%zu target=%zu k=%zu)",
-                                 source_size, target_size, minimum_points);
+            if (insufficient_backend_points) {
+                RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                                     "配准点数不足，跳过本帧 (source=%zu target=%zu k=%zu)",
+                                     source_size, target_size, minimum_points);
+            }
             diesel::localization::RegistrationSample sample;
             sample.stamp_ns = stamp_ns;
             sample.source_points = source_size;
-            constexpr const char* reason = "insufficient GICP input points";
+            const char* reason = insufficient_backend_points ? "insufficient GICP input points"
+                                                             : "insufficient source points";
             trace.constraint = "rejected";
             record_registration_trace_locked(std::move(trace), reason);
-            if (external_return_requires_geometry_ || weak_motion_exhausted_locked()) {
+            if (lidar_return_floor_ns_ > 0 || weak_motion_exhausted_locked()) {
                 clear_recovery_evidence_locked();
                 record_registration_attempt_locked(sample, target_size, {}, false, reason);
                 return;
@@ -2182,6 +2181,10 @@ void LocalizationNode::on_align_timer() {
                 record_initialization_failure_locked(reason);
             }
             return;
+        }
+        if (ordinary_lidar_return) {
+            // Only a paired cloud that can start warmup supersedes the external source.
+            start_lidar_warmup_locked();
         }
         external_epoch = external_correction_epoch_;
         external_source_epoch = external_source_epoch_;
