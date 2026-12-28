@@ -58,23 +58,36 @@ ros2 bag play <recorded_bag> --clock
 
 ### RMUL 宽覆盖输入
 
-原始扫描确实覆盖车体前向至少 120° 时，可试用下列 RMUL 回放验证过的视场与主图组合。
+原始扫描确实覆盖车体前向至少 120° 时，可试用 RMUL 回放验证过的 120° / 0.15 m 组合。
 受物理遮挡或只录入 30° 的传感器只能提供窗内已有观测，增加裁切开口无法增加这些量测的方向约束。
+下列配置使用 RMUL 录包的话题、时钟和里程计参考帧。
 
 ```bash
 share_dir=$(ros2 pkg prefix --share diesel_localization_bringup)
 site_config=$(mktemp -d)/sentry-rmul-120.yaml
-sed -e '/^[[:space:]]*fov_horizontal_deg: /s/: .*/: 120.0/' \
-    -e '/^[[:space:]]*map_voxel_leaf_m: /s/: .*/: 0.15/' \
-  "$share_dir/config/sentry.yaml" > "$site_config"
+python3 - "$share_dir/config/sentry.yaml" "$site_config" <<'PY'
+from pathlib import Path
+import sys
+import yaml
+
+source, output = map(Path, sys.argv[1:])
+config = yaml.safe_load(source.read_text(encoding="utf-8"))
+for node in config.values():
+    node["ros__parameters"]["use_sim_time"] = True
+config["diesel_localization"]["ros__parameters"].update(
+    fov_horizontal_deg=120.0, map_voxel_leaf_m=0.15,
+    odom_parent_alias="camera_init", cloud_topic="/livox/lidar_points",
+    odom_timeout_sec=2.0, lidar_timeout_sec=2.5, lost_timeout_sec=5.0,
+)
+output.write_text(yaml.safe_dump(config), encoding="utf-8")
+PY
 ros2 launch diesel_localization_bringup localization.launch.py \
   config_name:="$site_config" \
   map_manifest:=/path/to/rmul_2027/manifest.yaml
 ```
 
-同口径 RMUL 回放还需由数据源提供仿真时钟、点云、里程计与外参，按实际输入装配话题和父帧。
-归档中的 RMUL 探针给录包补发时钟及外参，使用 `camera_init` 里程计父帧别名，覆盖三项
-时限（里程计、点云与定位失锁），并发出录包中的重定位种子。此启动示例可作为装配入口。
+同口径 RMUL 回放由归档中的探针补发时钟、外参和显式重定位种子。将配置用于其他真实宽覆盖
+输入时，按实际传感器话题、父帧与时间源装配。
 
 诊断时同时查看裁切、降采样和有效方向。即使源点数够用，若连续帧的不可观自由度仍超过
 `max_unobservable_dofs`，位姿预热维持无效。下游以 `pose_valid` 和校正 TF 为准。
@@ -448,7 +461,8 @@ ascii 段里字段数不足的行、以及 x/y/z 为 NaN/inf 的点会被跳过�
 稳态跟踪还检查配准解相对预测的平移及最短弧旋转。拒绝的量测不进入位姿及 EKF 量测更新，
 历史可信校正、对应的里程计、代际和配准校正戳保持原样。
 
-连续两帧满足原质量与平面可观性要求的配准若在同一平面方向上均与里程计运动相反，
+一帧配准满足原质量与平面可观性要求、其运动方向与里程计相反，且这个方向的外推
+超过原里程计平移容差时，先降级并扩大对应协方差。连续两帧此类配准若在同一平面方向上均与里程计运动相反，
 该方向视为里程计外推风险。比较用两个相同量测时刻的位置增量，统一表达在固定里程计平面。
 此时状态降级并扩大该方向的协方差，独立校正锚不向前推进。该方向自实际校正以来的外推
 超过原里程计平移容差后，位姿与校正 TF 同时停发，直至连续两份新的独立配准重新支持同方向运动。
@@ -495,7 +509,7 @@ ascii 段里字段数不足的行、以及 x/y/z 为 NaN/inf 的点会被跳过�
 C++ 诊断和 DEBUG 记录发布及量测时间、代际、配准创新、校正戳、点数、残差、内点率和失效原因。
 启用 `registration_trace_enabled` 时，另记录初始猜测、原始后端候选、投影参考、方向投影后、滤波后及实际提交的
 车体位姿，按云戳在 map 系表达为 `[x y z qx qy qz qw]`。各阶段未产生结果时记录为空。
-同时记录逐帧后端耗时、统一特征谱、车体方向约束占比、空间支持区域、稳健残差、跨帧复核参考戳和通过方向、
+同时记录接收、配对与派发时刻、预热计数、逐帧后端及几何分析耗时、统一特征谱、车体方向约束占比、空间支持区域、稳健残差、跨帧复核参考戳和通过方向、
 超容差的未投影创新、运动窗口、弱方向预算、种子一致性和独立约束是否刷新。
 独立约束戳供诊断使用，公共 `age_sec` 与校正 TF 保留各自既有时间语义。告警按 ROS 时钟限频。
 

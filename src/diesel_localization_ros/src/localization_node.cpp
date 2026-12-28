@@ -1020,6 +1020,7 @@ void LocalizationNode::store_matched_cloud_locked(MatchedCloud cloud) {
     if (matched_cloud_) {
         ++replaced_paired_clouds_;
     }
+    cloud.paired_steady_ns = steady_now_ns();
     matched_cloud_ = std::move(cloud);
 }
 
@@ -1354,7 +1355,8 @@ double LocalizationNode::conflicted_extrapolation_locked(const Eigen::Isometry3d
     if (!correction.odom_to_base) {
         return 0.0;
     }
-    const auto delta = (odometry.translation() - correction.odom_to_base->translation()).head<2>();
+    const Eigen::Vector2d delta =
+        (odometry.translation() - correction.odom_to_base->translation()).head<2>();
     return std::abs(delta.dot(planar_trust_.agreement.conflict_axis));
 }
 
@@ -2144,6 +2146,10 @@ void LocalizationNode::record_registration_trace_locked(RegistrationTrace trace,
            << " paired=" << trace.paired_clouds << " paired_replaced=" << trace.replaced_paired_clouds
            << " unpaired_expired=" << trace.expired_unpaired_clouds
            << " dispatch_steady_ns=" << trace.dispatch_steady_ns
+           << " cloud_received_steady_ns=" << trace.cloud_received_steady_ns
+           << " cloud_paired_steady_ns=" << trace.cloud_paired_steady_ns
+           << " geometry_ms=" << trace.geometry_ms
+           << " warmup_votes=" << health_.consecutive_good_frames() << '/' << health_config_.warmup_frames
            << " schedule=" << (trace.burst_dispatch ? "burst" : "baseline")
            << " burst_after_weak=" << trace.burst_after_weak_geometry
            << " refined_target_points=" << trace.refined_target_points
@@ -2406,6 +2412,10 @@ void LocalizationNode::on_align_timer() {
         trace.dispatch_steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                        dispatch_time.time_since_epoch())
                                        .count();
+        trace.cloud_received_steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              matched_cloud.cloud.received_at.time_since_epoch())
+                                              .count();
+        trace.cloud_paired_steady_ns = matched_cloud.paired_steady_ns;
         const bool insufficient_backend_points =
             source_size < minimum_points || target_size < minimum_points;
         const bool insufficient_return_points =
@@ -2497,12 +2507,26 @@ void LocalizationNode::on_align_timer() {
                attempt.mean_residual_m <= health_config_.degraded_mean_residual_m &&
                attempt.inlier_ratio >= health_config_.degraded_inlier_ratio;
     };
-    const auto assess_geometry = [&](const diesel::localization_map::AlignResult& attempt,
+    const auto full_quality = [&](const diesel::localization_map::AlignResult& attempt) {
+        return cloud.size() >= health_config_.min_source_points &&
+               attempt.mean_residual_m <= health_config_.ok_mean_residual_m &&
+               attempt.inlier_ratio >= health_config_.ok_inlier_ratio;
+    };
+    const auto assess_geometry = [&](const Eigen::Isometry3d& pose,
                                      const diesel::localization_map::PointCloudIndex& index,
-                                     const diesel::localization_map::NormalCache& normals) {
-        return diesel::localization_map::analyze_vehicle_observability(
-            cloud, attempt.transform, index, normals, max_correspondence_distance_m_,
-            observability_ratio_threshold_, kGeometryRotationReferenceM, true);
+                                     const diesel::localization_map::NormalCache& normals,
+                                     bool measure_spatial_support = true) {
+        const auto begin = std::chrono::steady_clock::now();
+        auto report = diesel::localization_map::analyze_vehicle_observability(
+            cloud, pose, index, normals, max_correspondence_distance_m_,
+            observability_ratio_threshold_, kGeometryRotationReferenceM, measure_spatial_support);
+        trace.geometry_ms += elapsed_ms(begin);
+        return report;
+    };
+    const auto planar_supported = [&](const auto& report, const Eigen::Isometry3d& pose) {
+        return diesel::localization_map::planar_observability(
+                   report, pose, planar_observability_min_fraction_)
+                   .minimum_fraction >= planar_observability_min_fraction_;
     };
     // One vehicle-centred eigensystem determines geometry and the correction projection.
     diesel::localization_map::ObservabilityReport observability;
@@ -2511,7 +2535,10 @@ void LocalizationNode::on_align_timer() {
                                        map_index_ != nullptr && map_normals_ != nullptr &&
                                        admissible;
     if (observability_enabled) {
-        observability = assess_geometry(result, *map_index_, *map_normals_);
+        // The directional spectrum still feeds the watchdog. Only qualified frames may
+        // contribute the spatial evidence used to corroborate a later registration.
+        observability = assess_geometry(result.transform, *map_index_, *map_normals_,
+                                        full_quality(result));
     }
     if (may_refine_warmup && observability_enabled &&
         observability.unobservable_count > health_config_.max_unobservable_dofs) {
@@ -2525,17 +2552,12 @@ void LocalizationNode::on_align_timer() {
             const auto fine_begin = std::chrono::steady_clock::now();
             auto refined = backend.align(cloud, warmup_map_.target, guess);
             align_ms += elapsed_ms(fine_begin);
-            if (admissible_result(refined) &&
-                refined.mean_residual_m <= health_config_.ok_mean_residual_m &&
-                refined.inlier_ratio >= health_config_.ok_inlier_ratio) {
+            if (admissible_result(refined) && full_quality(refined)) {
                 auto refined_geometry =
-                    assess_geometry(refined, *warmup_map_.index, *warmup_map_.normals);
+                    assess_geometry(refined.transform, *warmup_map_.index, *warmup_map_.normals);
                 trace.refined_weak_dofs = refined_geometry.unobservable_count;
                 const bool can_initialize =
-                    relocalizing ||
-                    diesel::localization_map::planar_observability(
-                        refined_geometry, refined.transform, planar_observability_min_fraction_)
-                            .minimum_fraction >= planar_observability_min_fraction_;
+                    relocalizing || planar_supported(refined_geometry, refined.transform);
                 if (refined_geometry.inlier_count > 0 &&
                     refined_geometry.unobservable_count <= health_config_.max_unobservable_dofs &&
                     can_initialize) {
@@ -2645,10 +2667,7 @@ void LocalizationNode::on_align_timer() {
             rejection = "registration innovation outside current external bounds";
         }
     }
-    const bool registration_quality_ok =
-        cloud.size() >= health_config_.min_source_points &&
-        result.mean_residual_m <= health_config_.ok_mean_residual_m &&
-        result.inlier_ratio >= health_config_.ok_inlier_ratio;
+    const bool registration_quality_ok = full_quality(result);
     const int single_frame_weak_dofs = observability.unobservable_count;
     std::optional<SpatialVerification> proposed_evidence;
     if (!rejection && observability_enabled && registration_quality_ok) {
@@ -3172,9 +3191,22 @@ LocalizationNode::output_decision_locked(std::int64_t now_ns) const {
                 output.state = HealthState::kDegraded;
                 output.reason = "weak registration geometry";
             }
-            if (!planar_trust_.agreement.conflict_axis.isZero(0.0)) {
+            const auto& agreement = planar_trust_.agreement;
+            output.uncertain_odometry_axis = agreement.conflict_axis;
+            const Eigen::Vector2d extrapolated =
+                (odom_to_base_.translation() - correction.odom_to_base->translation()).head<2>();
+            const bool unconfirmed_conflict =
+                agreement.opposing_stamp_ns == output.correction_stamp_ns &&
+                std::abs(extrapolated.dot(agreement.previous_opposition)) >
+                    odometry_motion_config_.translation_slack_m;
+            if (unconfirmed_conflict && output.uncertain_odometry_axis.isZero(0.0)) {
+                output.uncertain_odometry_axis = agreement.previous_opposition;
+            }
+            if (!output.uncertain_odometry_axis.isZero(0.0)) {
                 output.state = HealthState::kDegraded;
-                output.reason = "odometry motion disagrees with independent geometry";
+                output.reason = agreement.conflict_axis.isZero(0.0)
+                                    ? "odometry extrapolation following a conflicting registration"
+                                    : "odometry motion disagrees with independent geometry";
             }
         } else {
             invalidate(HealthState::kLost, "non-finite corrected odometry");
@@ -3314,11 +3346,10 @@ void LocalizationNode::publish_state() {
     uncertainty.inlier_ratio = metadata.sample.inlier_ratio;
     uncertainty.unobservable_fraction = metadata.unobservable_fraction;
     uncertainty.unobservable_scale = unobservable_noise_scale_;
-    if (uncertainty.has_registration_quality &&
-        !planar_trust_.agreement.conflict_axis.isZero(0.0)) {
+    if (uncertainty.has_registration_quality && !output.uncertain_odometry_axis.isZero(0.0)) {
         const Eigen::Vector2d map_axis =
             Eigen::Rotation2Dd(diesel::localization::yaw_of(trusted_correction_.map_to_odom)) *
-            planar_trust_.agreement.conflict_axis;
+            output.uncertain_odometry_axis;
         for (std::size_t axis = 0; axis < 2; ++axis) {
             double& fraction = uncertainty.unobservable_fraction[axis];
             fraction = std::max(fraction, std::clamp(map_axis[axis] * map_axis[axis], 0.0, 1.0));

@@ -137,6 +137,9 @@ class LocalizationNode : public rclcpp::Node {
         std::uint64_t replaced_paired_clouds{0};
         std::uint64_t expired_unpaired_clouds{0};
         std::int64_t dispatch_steady_ns{0};
+        std::int64_t cloud_received_steady_ns{0};
+        std::int64_t cloud_paired_steady_ns{0};
+        double geometry_ms{0.0};
         bool burst_dispatch{false};
         bool burst_after_weak_geometry{false};
         std::size_t refined_target_points{0};
@@ -288,6 +291,7 @@ class LocalizationNode : public rclcpp::Node {
         std::int64_t correction_stamp_ns{0};
         std::string reason;
         Eigen::Isometry3d pose{Eigen::Isometry3d::Identity()};
+        Eigen::Vector2d uncertain_odometry_axis{Eigen::Vector2d::Zero()};
     };
     /// One read-only decision for state, the map correction TF and its measurement timestamp.
     OutputDecision output_decision_locked(std::int64_t now_ns) const;
@@ -489,6 +493,7 @@ class LocalizationNode : public rclcpp::Node {
         PendingCloud cloud;
         Eigen::Isometry3d odom_to_base;
         bool overtaken_during_pairing{false};
+        std::int64_t paired_steady_ns{0};
     };
     void store_matched_cloud_locked(MatchedCloud cloud);
     void queue_cloud_locked(PendingCloud pending);
