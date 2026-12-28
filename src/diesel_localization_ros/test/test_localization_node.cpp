@@ -4337,6 +4337,73 @@ TEST(LocalizationNodeTest, Issue31RoundFiveBriefStrongGeometryDoesNotEndBurstEar
     EXPECT_TRUE(harness.last_state().pose_valid);
 }
 
+TEST(LocalizationNodeTest, Issue31RoundSixStrongScansExposeUntrustedOdometryExtrapolation) {
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* backend = aligner.get();
+    auto overrides = round_two_observability();
+    overrides.emplace_back("registration_trace_enabled", true);
+    C2ReplayScenario replay(false, std::move(aligner), nullptr, round_two_map(), overrides);
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    const auto scene = round_two_walls();
+    const auto observe = [&](int stamp, double odom_x, double mapped_x) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(stamp));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(stamp, odom_x));
+        backend->set_result(round_two_scan({mapped_x, 0.0, 0.0}));
+        auto scan = scene;
+        for (auto& point : scan) {
+            point.x() -= static_cast<float>(mapped_x);
+        }
+        ASSERT_NO_FATAL_FAILURE(round_two_observe_scan(replay, stamp, scan));
+        const auto trace = harness.diagnostics().registration_trace;
+        ASSERT_TRUE(trace);
+        EXPECT_EQ(trace->cloud_stamp_ns, replay.stamp(stamp).nanoseconds());
+        EXPECT_EQ(trace->constraint, "sufficient");
+    };
+
+    for (int stamp : {3000, 3100, 3200}) {
+        ASSERT_NO_FATAL_FAILURE(observe(stamp, 0.0, 0.0));
+    }
+    ASSERT_TRUE(harness.last_state().pose_valid);
+    ASSERT_NO_FATAL_FAILURE(observe(3300, -0.04, 0.005));
+    const auto anchor = harness.diagnostics().independent_correction_stamp_ns;
+    EXPECT_FALSE(harness.diagnostics().odometry_motion_disagrees);
+    ASSERT_NO_FATAL_FAILURE(observe(3400, -0.09, 0.010));
+    ASSERT_TRUE(harness.diagnostics().odometry_motion_disagrees);
+    EXPECT_EQ(harness.diagnostics().independent_correction_stamp_ns, anchor);
+    EXPECT_TRUE(harness.last_state().pose_valid);
+    EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_DEGRADED);
+    EXPECT_LT(harness.last_state().confidence, 0.8);
+
+    ASSERT_NO_FATAL_FAILURE(replay.clock(3500));
+    ASSERT_NO_FATAL_FAILURE(replay.send_odom(3500, -0.16));
+    const auto boundary = harness.diagnostics();
+    EXPECT_EQ(boundary.odometry_conflict_boundary_ns, replay.stamp(3500).nanoseconds());
+    ASSERT_NO_FATAL_FAILURE(replay.observe(LocalizationState::STATE_DEGRADED, false));
+    EXPECT_EQ(harness.last_state().reason, "odometry extrapolation contradicts independent geometry");
+    ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+    EXPECT_EQ(harness.diagnostics().tf_published, boundary.tf_published);
+    EXPECT_DOUBLE_EQ(harness.last_state().confidence, 0.0);
+
+    // One fresh agreement cannot republish the prior correction or clear the boundary.
+    ASSERT_NO_FATAL_FAILURE(observe(3600, -0.16, -0.06));
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    EXPECT_EQ(harness.diagnostics().tf_published, boundary.tf_published);
+    ASSERT_NO_FATAL_FAILURE(observe(3700, -0.16, -0.06));
+    EXPECT_FALSE(harness.diagnostics().odometry_motion_disagrees);
+    EXPECT_EQ(harness.diagnostics().odometry_conflict_boundary_ns, 0);
+    EXPECT_TRUE(harness.last_state().pose_valid);
+    ASSERT_NO_FATAL_FAILURE(replay.wait_tf(3700, 0.1));
+
+    // Same-direction geometry and odometry can support ordinary fast motion.
+    ASSERT_NO_FATAL_FAILURE(observe(3800, -0.25, -0.15));
+    ASSERT_NO_FATAL_FAILURE(observe(3900, -0.35, -0.25));
+    ASSERT_NO_FATAL_FAILURE(replay.clock(4000));
+    ASSERT_NO_FATAL_FAILURE(replay.send_odom(4000, -0.43));
+    ASSERT_NO_FATAL_FAILURE(replay.observe(LocalizationState::STATE_OK, true));
+    EXPECT_FALSE(harness.diagnostics().odometry_motion_disagrees);
+}
+
 TEST(LocalizationNodeTest, Issue31RoundTwoOfficialDriveStopsBeforeMetreOfError) {
     auto aligner = std::make_unique<RegistrationResultAligner>();
     auto* registration = aligner.get();

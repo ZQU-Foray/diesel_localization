@@ -148,6 +148,9 @@ class LocalizationNode : public rclcpp::Node {
         std::int64_t independent_stamp_ns{0};
         std::int64_t correction_stamp_ns{0};
         bool trust_refreshed{false};
+        Eigen::Vector2d odometry_conflict_axis{Eigen::Vector2d::Zero()};
+        std::int64_t odometry_conflict_boundary_ns{0};
+        double odometry_conflict_extrapolation_m{0.0};
         diesel::localization::PoseMotion short_motion;
         diesel::localization::PoseMotion long_motion;
         diesel::localization::PoseMotion speed_change;
@@ -229,6 +232,8 @@ class LocalizationNode : public rclcpp::Node {
         std::optional<RegistrationDiagnostic> registration_attempt;
         std::optional<RegistrationTrace> registration_trace;
         std::int64_t independent_correction_stamp_ns{0};
+        bool odometry_motion_disagrees{false};
+        std::int64_t odometry_conflict_boundary_ns{0};
         std::string relocalization_seed_assurance;
         std::string odometry_continuity_reason;
         std::string output_reason;
@@ -521,6 +526,14 @@ class LocalizationNode : public rclcpp::Node {
                                            std::int64_t now_ns);
     bool cloud_stamp_usable_locked(std::int64_t stamp_ns) const;
     struct PlanarTrust {
+        struct MotionAgreement {
+            /// Both directions are vectors in the fixed odometry XY plane.
+            Eigen::Vector2d previous_opposition{Eigen::Vector2d::Zero()};
+            Eigen::Vector2d conflict_axis{Eigen::Vector2d::Zero()};
+            std::int64_t opposing_stamp_ns{0};
+            std::int64_t agreeing_stamp_ns{0};
+            std::int64_t extrapolation_boundary_ns{0};
+        };
         struct Constraint {
             std::int64_t stamp_ns;
             Eigen::Matrix3d observed;
@@ -542,6 +555,7 @@ class LocalizationNode : public rclcpp::Node {
         double map_from_odom_heading{0.0};
         bool weak_geometry{false};
         bool budget_exhausted{false};
+        MotionAgreement agreement;
     };
     PlanarTrust planar_trust_;
     struct SpatialVerification {
@@ -568,6 +582,12 @@ class LocalizationNode : public rclcpp::Node {
     void update_planar_exposure_locked();
     diesel::localization::PoseMotion net_weak_motion_locked() const;
     bool weak_motion_exhausted_locked() const;
+    void assess_planar_odometry_agreement_locked(const Eigen::Isometry3d& registered,
+                                                const Eigen::Isometry3d& odometry,
+                                                std::int64_t stamp_ns, bool qualified);
+    void check_conflicted_extrapolation_locked(const Eigen::Isometry3d& odometry,
+                                               std::int64_t stamp_ns);
+    double conflicted_extrapolation_locked(const Eigen::Isometry3d& odometry) const;
     bool has_consecutive_geometry_locked(std::int64_t stamp_ns, bool sufficient,
                                          std::int64_t& previous_stamp_ns) const;
     bool update_planar_trust_locked(const diesel::localization_map::PlanarObservability& geometry,

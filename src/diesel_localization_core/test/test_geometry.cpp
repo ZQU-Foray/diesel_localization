@@ -44,6 +44,15 @@ TEST(Geometry, YawDistanceUsesShortestArc) {
     EXPECT_NEAR(yaw_distance(0.0, 3.0 * kPi), kPi, 1e-12);
 }
 
+TEST(Geometry, Issue31HeadingErrorsAreWrappedBeforeCombiningSamples) {
+    constexpr double kRadiansPerDegree = kPi / 180.0;
+    const double measured = -179.985 * kRadiansPerDegree;
+    const double expected = 179.985 * kRadiansPerDegree;
+    EXPECT_NEAR(wrap_angle(measured - expected) / kRadiansPerDegree, 0.030, 1e-9);
+    EXPECT_NEAR(wrap_angle(expected - measured) / kRadiansPerDegree, -0.030, 1e-9);
+    EXPECT_NEAR(yaw_distance(measured, expected) / kRadiansPerDegree, 0.030, 1e-9);
+}
+
 TEST(Geometry, RejectsNonFiniteTransforms) {
     EXPECT_TRUE(is_finite(pose_from_xy_yaw(1.0, 2.0, 0.5)));
 
