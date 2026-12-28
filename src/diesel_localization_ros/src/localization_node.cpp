@@ -1465,7 +1465,7 @@ bool LocalizationNode::update_planar_trust_locked(
         trust.last_motion_ns = stamp_ns;
         trust.weak_noise_residue.setZero();
     }
-    return !trust.weak_geometry;
+    return qualifies_independent && !trust.weak_geometry;
 }
 
 void LocalizationNode::on_odometry(const nav_msgs::msg::Odometry::ConstSharedPtr odometry) {
