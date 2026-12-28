@@ -172,6 +172,43 @@ class LocalizationLaunchTest(unittest.TestCase):
         self.assertIn("warmup_frames", output)
         self.assertNotIn("秒后重启", output)
 
+    def test_live_invalid_odom_parent_alias_exits_once(self):
+        """The node rejects either forbidden alias as a configuration failure."""
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "alias.yaml"
+            for alias in ("map", "base_footprint"):
+                with self.subTest(alias=alias):
+                    config_path.write_text(
+                        "diesel_localization:\n  ros__parameters:\n"
+                        f"    odom_parent_alias: {alias}\n",
+                        encoding="utf-8",
+                    )
+                    output = self._run_real_launch(
+                        "diesel_localization_bringup",
+                        "localization.launch.py",
+                        f"config_name:={config_path}",
+                        "start_map_server:=false",
+                    )
+                    self.assertEqual(output.count("process started with pid"), 1, output)
+                    self.assertIn("退出码 78", output)
+                    self.assertIn("odom_parent_alias", output)
+                    self.assertNotIn("秒后重启", output)
+                    print(f"ISSUE31_ALIAS alias={alias} starts=1 configured_exit=78", flush=True)
+
+    def test_live_camera_init_alias_starts_normally(self):
+        """A supported parent alias survives launch and is visible at runtime."""
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            manifest = self._write_map(directory)
+            config_path = directory / "camera_init.yaml"
+            config = yaml.safe_load(
+                (self.share / "config" / "sentry.yaml").read_text(encoding="utf-8")
+            )
+            config["diesel_localization"]["ros__parameters"]["odom_parent_alias"] = "camera_init"
+            config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+            result = self._start_and_read_parameters(str(config_path), "", manifest, directory)
+        self.assertEqual(result["diesel_localization"]["odom_parent_alias"], "camera_init")
+
     def test_live_unexpected_exits_use_bounded_backoff(self):
         """实际 Humble 进程异常退出后尝试 2/4/8 s 退避，重用命名空间与参数。"""
         output, starts = self._launch_crashing_process()

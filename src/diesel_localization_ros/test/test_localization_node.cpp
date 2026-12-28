@@ -4898,6 +4898,19 @@ TEST(LocalizationNodeTest, Issue31RoundThreeRecordedStaticJitterDoesNotExhaustWe
     EXPECT_FALSE(harness.has_lost());
 }
 
+std::vector<Eigen::Vector3f>
+round_three_spatially_supported_walls(const std::vector<Eigen::Vector3f>& walls) {
+    auto supported = d3_ground(12, 12);
+    for (const auto& point : walls) {
+        if (std::abs(point.y()) > 3.0F ||
+            (std::abs(point.x()) > 3.0F && (std::abs(point.y()) == 1.5F || point.y() == 0.0F) &&
+             (std::abs(point.z()) == 1.0F || point.z() == 0.0F))) {
+            supported.push_back(point);
+        }
+    }
+    return supported;
+}
+
 TEST(LocalizationNodeTest, Issue31RoundThreeMarginalCorrectionRequiresTwoFreshSupportedScans) {
     auto aligner = std::make_unique<RegistrationResultAligner>();
     auto* registration = aligner.get();
@@ -4910,14 +4923,7 @@ TEST(LocalizationNodeTest, Issue31RoundThreeMarginalCorrectionRequiresTwoFreshSu
     ASSERT_NO_FATAL_FAILURE(replay.ready());
     auto& harness = replay.harness();
     const auto walls = round_two_walls();
-    auto supported = d3_ground(12, 12);
-    for (const auto& point : walls) {
-        if (std::abs(point.y()) > 3.0F ||
-            (std::abs(point.x()) > 3.0F && (std::abs(point.y()) == 1.5F || point.y() == 0.0F) &&
-             (std::abs(point.z()) == 1.0F || point.z() == 0.0F))) {
-            supported.push_back(point);
-        }
-    }
+    auto supported = round_three_spatially_supported_walls(walls);
     for (int stamp : {3000, 3100, 3200}) {
         ASSERT_NO_FATAL_FAILURE(
             round_two_motion_frame(replay, *registration, stamp, Eigen::Vector3d::Zero(), walls));
@@ -5273,6 +5279,313 @@ TEST(LocalizationNodeTest, Issue31RoundTwoExternalHoldRequiresIndependentLidarRe
     EXPECT_TRUE(harness.last_state().pose_valid) << harness.last_state().reason;
     EXPECT_EQ(harness.last_state().source, LocalizationState::SOURCE_SENTRY_LIDAR);
     EXPECT_FALSE(harness.has_lost());
+}
+
+TEST(LocalizationNodeTest, Issue31RoundFourLowQualityWallsCannotReplacePriorWeakAxis) {
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* registration = aligner.get();
+    auto overrides = round_two_observability();
+    overrides.emplace_back("registration_trace_enabled", true);
+    C2ReplayScenario replay(false, std::move(aligner), nullptr, round_two_map(), overrides);
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    const auto walls = round_two_walls();
+    auto x_weak = d3_ground(12, 12);
+    auto y_weak = x_weak;
+    for (const auto& point : walls) {
+        if (std::abs(point.y()) > 3.0F) {
+            x_weak.push_back(point);
+        }
+        if (std::abs(point.x()) > 3.0F) {
+            y_weak.push_back(point);
+        }
+    }
+    for (int stamp : {3000, 3100, 3200}) {
+        ASSERT_NO_FATAL_FAILURE(
+            round_two_motion_frame(replay, *registration, stamp, Eigen::Vector3d::Zero(), walls));
+    }
+    ASSERT_TRUE(harness.last_state().pose_valid);
+    for (int index = 1; index <= 3; ++index) {
+        ASSERT_NO_FATAL_FAILURE(round_two_motion_frame(replay, *registration, 3200 + index * 100,
+                                                       {index * 0.08, 0.0, 0.0}, x_weak));
+    }
+    ASSERT_TRUE(harness.last_state().pose_valid);
+    const auto independent = harness.diagnostics().independent_correction_stamp_ns;
+    for (int index = 4; index <= 6; ++index) {
+        const int stamp = 3200 + index * 100;
+        const Eigen::Vector3d position{index * 0.08, 0.0, 0.0};
+        auto source = y_weak;
+        for (auto& point : source) {
+            point -= position.cast<float>();
+        }
+        ASSERT_NO_FATAL_FAILURE(replay.clock(stamp));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(stamp, position.x()));
+        auto result = round_two_scan(position);
+        // Above the 0.15 m usable-evidence residual but within the 0.30 m gate.
+        result.mean_residual_m = 0.18;
+        registration->set_result(result);
+        ASSERT_NO_FATAL_FAILURE(round_two_observe_scan(replay, stamp, source));
+        const auto trace = harness.diagnostics().registration_trace;
+        ASSERT_TRUE(trace);
+        EXPECT_GT(trace->planar_constraint_fractions.x(), 0.95);
+        EXPECT_LT(trace->planar_constraint_fractions.y(), 0.05);
+        EXPECT_EQ(trace->independent_stamp_ns, independent);
+    }
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    EXPECT_EQ(harness.last_state().reason, "weak geometry motion budget exhausted");
+    const auto sent = harness.diagnostics().tf_published;
+    EXPECT_FALSE(
+        harness.wait_until([&] { return harness.diagnostics().tf_published > sent; }, 150ms));
+    for (int stamp : {3900, 4000, 4100}) {
+        ASSERT_NO_FATAL_FAILURE(
+            round_two_motion_frame(replay, *registration, stamp, {0.48, 0.0, 0.0}, walls));
+        if (stamp == 3900) {
+            EXPECT_FALSE(harness.last_state().pose_valid);
+            EXPECT_EQ(harness.diagnostics().tf_published, sent);
+        }
+    }
+    EXPECT_TRUE(harness.last_state().pose_valid);
+    EXPECT_FALSE(harness.has_lost());
+
+    // After real orthogonal evidence restores tracking, an ordinary turn with
+    // the same scene should stay valid under the default motion limits.
+    const Eigen::Vector3d stopped{0.48, 0.0, 0.0};
+    for (int step = 1; step <= 3; ++step) {
+        const int stamp = 4100 + 100 * step;
+        const Eigen::Quaterniond rotation(Eigen::AngleAxisd(0.08 * step, Eigen::Vector3d::UnitZ()));
+        ASSERT_NO_FATAL_FAILURE(replay.clock(stamp));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(stamp, stopped.x(), 0.0, 0.0, rotation));
+        auto result = round_two_scan(stopped);
+        result.transform.linear() = rotation.toRotationMatrix();
+        registration->set_result(result);
+        auto source = walls;
+        for (auto& point : source) {
+            point = rotation.conjugate().cast<float>() * (point - stopped.cast<float>());
+        }
+        ASSERT_NO_FATAL_FAILURE(round_two_observe_scan(replay, stamp, source));
+        EXPECT_TRUE(harness.last_state().pose_valid) << harness.last_state().reason;
+    }
+}
+
+TEST(LocalizationNodeTest, Issue31RoundFourExhaustedMarginalGeometryNeedsFreshEvidence) {
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* registration = aligner.get();
+    auto overrides = round_two_observability();
+    overrides.emplace_back("registration_trace_enabled", true);
+    overrides.emplace_back("lidar_timeout_sec", 1.2);
+    overrides.emplace_back("lost_timeout_sec", 2.0);
+    C2ReplayScenario replay(false, std::move(aligner), nullptr, round_two_map(), overrides);
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    const auto walls = round_two_walls();
+    for (int stamp : {3000, 3100, 3200}) {
+        ASSERT_NO_FATAL_FAILURE(
+            round_two_motion_frame(replay, *registration, stamp, Eigen::Vector3d::Zero(), walls));
+    }
+    const auto floor = d3_ground(12, 12);
+    for (int index = 1; index <= 3; ++index) {
+        ASSERT_NO_FATAL_FAILURE(round_two_motion_frame(replay, *registration, 3200 + index * 100,
+                                                       {index * 0.08, 0.0, 0.0}, floor));
+    }
+    const auto supported = round_three_spatially_supported_walls(walls);
+    // This accepted marginal frame carries X support, but one such frame cannot
+    // resolve the weak X mode. Exhaustion follows on odometry before it expires.
+    ASSERT_NO_FATAL_FAILURE(
+        round_two_motion_frame(replay, *registration, 3600, {0.32, 0.0, 0.0}, supported));
+    ASSERT_TRUE(harness.last_state().pose_valid);
+    ASSERT_EQ(harness.diagnostics().accepted_correction.sample.stamp_ns,
+              replay.stamp(3600).nanoseconds());
+    for (int stamp : {3700, 3800}) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(stamp));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(stamp, 0.08 * ((stamp - 3200) / 100)));
+        ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+    }
+    ASSERT_FALSE(harness.last_state().pose_valid);
+    ASSERT_EQ(harness.last_state().reason, "weak geometry motion budget exhausted");
+    const auto trusted = harness.diagnostics().accepted_correction.sample.stamp_ns;
+    const auto independent = harness.diagnostics().independent_correction_stamp_ns;
+    const auto sent = harness.diagnostics().tf_published;
+    constexpr double kStopX = 0.48;
+    auto source = supported;
+    for (auto& point : source) {
+        point.x() -= static_cast<float>(kStopX);
+    }
+    auto frame = [&](int stamp, bool converged) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(stamp));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(stamp, kStopX));
+        auto result = round_two_scan({kStopX, 0.0, 0.0});
+        result.converged = converged;
+        registration->set_result(result);
+        ASSERT_NO_FATAL_FAILURE(round_two_observe_scan(replay, stamp, source));
+    };
+    auto still_gated = [&] {
+        const auto diag = harness.diagnostics();
+        EXPECT_FALSE(harness.last_state().pose_valid);
+        EXPECT_EQ(diag.tf_published, sent);
+        EXPECT_EQ(diag.independent_correction_stamp_ns, independent);
+        EXPECT_EQ(diag.accepted_correction.sample.stamp_ns, trusted);
+    };
+    ASSERT_NO_FATAL_FAILURE(frame(3900, true));
+    still_gated();
+    ASSERT_TRUE(harness.diagnostics().registration_trace);
+    EXPECT_EQ(harness.diagnostics().registration_trace->verification_history_ns, 0);
+    replay.cloud_points(3900, source);
+    ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+    still_gated();
+    ASSERT_NO_FATAL_FAILURE(frame(4000, false));
+    still_gated();
+    ASSERT_NO_FATAL_FAILURE(frame(4100, true));
+    still_gated();
+    for (int stamp = 4200; stamp <= 4900; stamp += 100) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(stamp));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(stamp, kStopX));
+    }
+    const auto runs_before_late = harness.diagnostics().align_runs;
+    replay.cloud_points(3950, source);
+    ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+    EXPECT_EQ(harness.diagnostics().align_runs, runs_before_late);
+    still_gated();
+    ASSERT_NO_FATAL_FAILURE(frame(5000, true));
+    still_gated();
+    ASSERT_TRUE(harness.diagnostics().registration_trace);
+    EXPECT_EQ(harness.diagnostics().registration_trace->verification_history_ns, 0);
+    ASSERT_NO_FATAL_FAILURE(frame(5100, true));
+    still_gated();
+    ASSERT_TRUE(harness.diagnostics().registration_trace);
+    EXPECT_EQ(harness.diagnostics().registration_trace->verification_history_ns,
+              replay.stamp(5000).nanoseconds());
+    ASSERT_NO_FATAL_FAILURE(frame(5200, true));
+    EXPECT_TRUE(harness.last_state().pose_valid) << harness.last_state().reason;
+    EXPECT_FALSE(harness.has_lost());
+    EXPECT_GT(harness.diagnostics().tf_published, sent);
+
+    ASSERT_NO_FATAL_FAILURE(replay.clock(5300));
+    ASSERT_NO_FATAL_FAILURE(replay.send_odom(5300, kStopX + 3.185));
+    ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+    const auto hard_fault_tf = harness.diagnostics().tf_published;
+    ASSERT_EQ(harness.last_state().state, LocalizationState::STATE_LOST);
+    for (int stamp : {5400, 5500, 5600}) {
+        ASSERT_NO_FATAL_FAILURE(round_two_motion_frame(replay, *registration, stamp,
+                                                       {kStopX + 3.185, 0.0, 0.0}, walls));
+        EXPECT_FALSE(harness.last_state().pose_valid);
+        EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_LOST);
+        EXPECT_EQ(harness.diagnostics().tf_published, hard_fault_tf);
+    }
+}
+
+TEST(LocalizationNodeTest, Issue31RoundFourAutoHoldsExternalUntilCloudPairs) {
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* registration = aligner.get();
+    C2ReplayScenario replay(true, std::move(aligner), "auto", round_two_map(),
+                            round_two_observability());
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    constexpr double kExternalX = 0.10;
+    for (int stamp : {3000, 3100, 3200}) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(stamp));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(stamp, 0.0));
+        replay.external_pose(stamp, kExternalX);
+        ASSERT_TRUE(harness.wait_until(
+            [&] {
+                return harness.diagnostics().accepted_correction.sample.stamp_ns ==
+                       replay.stamp(stamp).nanoseconds();
+            },
+            700ms));
+    }
+    ASSERT_NO_FATAL_FAILURE(replay.observe(LocalizationState::STATE_OK, true));
+    ASSERT_NO_FATAL_FAILURE(replay.wait_tf(3200, kExternalX));
+    const auto attempts = harness.diagnostics().align_runs;
+    const auto walls = round_two_walls();
+    ASSERT_NO_FATAL_FAILURE(replay.clock(3250));
+    replay.cloud_points(3250, walls);
+    ASSERT_TRUE(harness.wait_until(
+        [&] {
+            return harness.diagnostics().last_cloud_measurement_ns ==
+                   replay.stamp(3250).nanoseconds();
+        },
+        700ms));
+    ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+    EXPECT_TRUE(harness.last_state().pose_valid) << harness.last_state().reason;
+    EXPECT_EQ(harness.last_state().source, LocalizationState::SOURCE_EXTERNAL_ODOM);
+    EXPECT_EQ(harness.diagnostics().align_runs, attempts);
+    ASSERT_NO_FATAL_FAILURE(replay.wait_tf(3200, kExternalX, 3250));
+
+    for (int stamp : {3300, 3400, 3500}) {
+        ASSERT_NO_FATAL_FAILURE(
+            round_two_motion_frame(replay, *registration, stamp, Eigen::Vector3d::Zero(), walls));
+        if (stamp < 3500) {
+            EXPECT_FALSE(harness.last_state().pose_valid);
+            EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_INITIALIZING);
+        }
+    }
+    EXPECT_TRUE(harness.last_state().pose_valid);
+    EXPECT_EQ(harness.last_state().source, LocalizationState::SOURCE_SENTRY_LIDAR);
+    EXPECT_EQ(harness.diagnostics().accepted_correction.sample.stamp_ns,
+              replay.stamp(3500).nanoseconds());
+
+    // Keep odometry current with no further cloud or external observation.
+    for (int stamp = 3600; stamp <= 4600; stamp += 100) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(stamp));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(stamp, 0.0));
+    }
+    ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    const auto sent = harness.diagnostics().tf_published;
+    EXPECT_FALSE(
+        harness.wait_until([&] { return harness.diagnostics().tf_published > sent; }, 150ms));
+}
+
+TEST(LocalizationNodeTest, Issue31RoundFourExternalUpdatesPreserveLidarRecoveryEvidence) {
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* registration = aligner.get();
+    auto overrides = round_two_observability();
+    overrides.emplace_back("registration_trace_enabled", true);
+    C2ReplayScenario replay(false, std::move(aligner), "auto", round_two_map(), overrides);
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    const auto walls = round_two_walls();
+    for (int stamp : {3000, 3100, 3200}) {
+        ASSERT_NO_FATAL_FAILURE(
+            round_two_motion_frame(replay, *registration, stamp, Eigen::Vector3d::Zero(), walls));
+    }
+    const auto floor = d3_ground(12, 12);
+    for (int index = 1; index <= 6; ++index) {
+        ASSERT_NO_FATAL_FAILURE(round_two_motion_frame(replay, *registration, 3200 + index * 100,
+                                                       {index * 0.08, 0.0, 0.0}, floor));
+    }
+    ASSERT_FALSE(harness.last_state().pose_valid);
+    constexpr double kStoppedX = 0.48;
+    const auto stopped = Eigen::Vector3d(kStoppedX, 0.0, 0.0);
+    const auto marginal = round_three_spatially_supported_walls(walls);
+    for (int stamp : {3900, 4000, 4100, 4200, 4300}) {
+        SCOPED_TRACE(stamp);
+        ASSERT_NO_FATAL_FAILURE(replay.clock(stamp));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(stamp, kStoppedX));
+        replay.external_pose(stamp, kStoppedX);
+        ASSERT_TRUE(harness.wait_until(
+            [&] {
+                return harness.diagnostics().accepted_correction.sample.stamp_ns ==
+                       replay.stamp(stamp).nanoseconds();
+            },
+            700ms));
+        ASSERT_NO_FATAL_FAILURE(round_two_motion_frame(replay, *registration, stamp + 50, stopped,
+                                                       stamp < 4200 ? floor : marginal));
+        if (stamp >= 4100) {
+            EXPECT_TRUE(harness.last_state().pose_valid);
+            EXPECT_EQ(harness.last_state().source, LocalizationState::SOURCE_EXTERNAL_ODOM);
+            EXPECT_EQ(harness.diagnostics().accepted_correction.sample.stamp_ns,
+                      replay.stamp(stamp).nanoseconds());
+            ASSERT_NO_FATAL_FAILURE(replay.wait_tf(stamp, 0.0, stamp + 50));
+        }
+    }
+    for (int stamp : {4400, 4500, 4600, 4700}) {
+        ASSERT_NO_FATAL_FAILURE(round_two_motion_frame(replay, *registration, stamp, stopped,
+                                                       stamp == 4400 ? marginal : walls));
+    }
+    EXPECT_TRUE(harness.last_state().pose_valid) << harness.last_state().reason;
+    EXPECT_EQ(harness.last_state().source, LocalizationState::SOURCE_SENTRY_LIDAR);
+    EXPECT_EQ(harness.diagnostics().accepted_correction.sample.stamp_ns,
+              replay.stamp(4700).nanoseconds());
 }
 
 TEST(LocalizationNodeTest, Issue31OdometryJumpInvalidatesBeforeRegistrationRejects) {
