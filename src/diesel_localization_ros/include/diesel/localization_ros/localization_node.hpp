@@ -449,7 +449,7 @@ class LocalizationNode : public rclcpp::Node {
     struct MatchedCloud {
         PendingCloud cloud;
         Eigen::Isometry3d odom_to_base;
-        bool paired_before_external_update{true};
+        bool overtaken_during_pairing{false};
     };
     void queue_cloud_locked(PendingCloud pending);
     std::deque<PendingCloud> pending_clouds_;

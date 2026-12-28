@@ -1939,8 +1939,9 @@ void LocalizationNode::match_pending_clouds_locked(std::chrono::steady_clock::ti
         Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
         if (odometry_at_locked(it->stamp_ns, &pose)) {
             // 保留最新已匹配帧，淘汰比它更早到达的帧；未匹配的新帧继续等待。
-            matched_cloud_ = MatchedCloud{
-                *it, pose, it->external_epoch_at_receipt == external_correction_epoch_};
+            const bool overtaken = it->external_epoch_at_receipt != external_correction_epoch_ &&
+                                   trusted_correction_.metadata.sample.stamp_ns > it->stamp_ns;
+            matched_cloud_ = MatchedCloud{*it, pose, overtaken};
             it = pending_clouds_.erase(pending_clouds_.begin(), std::next(it));
         } else {
             ++it;
@@ -2150,8 +2151,9 @@ void LocalizationNode::on_align_timer() {
         }
         probing_ordinary_return =
             ordinary_lidar_return && stamp_ns <= trusted_correction_.metadata.sample.stamp_ns;
-        if (probing_ordinary_return && !matched_cloud_->paired_before_external_update) {
+        if (lidar_return_floor_ns_ > 0 && matched_cloud_->overtaken_during_pairing) {
             clear_recovery_evidence_locked();
+            last_consumed_cloud_stamp_ns_ = stamp_ns;
             matched_cloud_.reset();
             return;
         }
