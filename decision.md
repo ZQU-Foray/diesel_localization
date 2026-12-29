@@ -3212,3 +3212,75 @@ RMUL 回绕输入的同包对照表明，较细主图可以减小驶入和停车
 无需增加启动开关。点云等候包围样本按单调时钟计时，慢速仿真中可能先因配对超时
 而没有配准输入。以相同录包恢复仓内时限时，原主图与较细主图都在配准前超时。
 此时更细的主图无法恢复配对，不能据此调整配准接纳标准。
+
+
+## D107 Issue 31 合并前证据与范围
+
+基线为 dev ab0777a，分支 fix/issue-31-pose-validity 的已提交版本为 62b559e。
+258246a 是合并 dev 与 PR 30 的本地合成基线，历史标题标注 do not push，
+已存在于远端分支。PR 30 合入后应按最新 dev 复核差异。
+下列 D103 至 D106 及 C2 边界测试仍在工作树，须与本节及门禁修复一并复核。
+[Issue 31](https://github.com/ZQU-Foray/diesel_localization/issues/31) 记录地图精度、
+特定朝向失稳与健康接纳问题。[PR 30](https://github.com/ZQU-Foray/diesel_localization/pull/30)
+处理父帧拒绝及预热诊断。其提交已在本分支历史中。
+
+### 证据与边界
+
+- 地图选型对应 B1 至 B5。三个朝向各 5 份，共 15 份独立回绕录包，
+  每份以 5 倍回放比较主图 .25/.15/.10 m，共 45 场。
+  5 倍回放采用哨兵、360°、时限 2/2.5/5 s，源点体素 .10 m。按状态戳划分运动、
+  停车过渡和稳态，统计重复发布的状态消息。运动有效数依次为
+  3340/3340、3341/3341、3367/3367，合池运动 XY P95 为 11.25/5.35/5.89 cm，
+  稳态 P95 为 7.98/3.95/1.69 cm。配准运动 P95 为 15.87/12.05/10.57 ms。
+  各档调度可改变消息分母。主图点数为 2072/6460/14669。
+  正常回绕不能代表窄视场或全部车型，保留各角色默认 .25 m。
+- D104 对照包含官版异常驶入与正常路线。正常路线 .25 m 的三份早期误拒用于复核
+  点面噪声下限。最终交付构建选三包各测 .10/.15/.25 三档，共 9 场，
+  合计 2037/2037 运动状态有效。
+  官版仍会硬失锁，不能保证任意初值恢复。弱几何和持续同向偏差仍可能误拒。
+- A1 至 A6 对应 D105 的输出不确定性。47 组同包对照，每组 before/trial 各一次。
+  官版 .10 m 的 5 倍回放中，可辨降权 10/53 个有效 OK，最大约 .2545。
+  分数和协方差只表达工程估计，未经实车标定。真值仅用于离线评价。
+- C1 至 C5 对应配对时基和重定位隔离。正常回绕 1 倍 3536/3536、
+  5 倍 705/705 有效，XY P95 为 3.83/4.46 cm。该 C1 回放使用
+  odom/lidar/lost 时限 2/2.5/5 s，非仓内默认值。状态 age_sec 是距可信配准的时间，
+  位置量测年龄须按 pose_ns 单独计算。5 倍的 698 个匹配样本位置年龄 P95 为
+  99.89 ms。配对等待使用单调时钟。C2 冻结 ROS 时钟，以 120/260 ms 等待跨越
+  .2 s 阈值，三次独立节点测试通过。硬失锁后 3/3 次由外部真值种子显式恢复，
+  首秒 XY P95 为 2.988/3.510/3.220 cm。持续坏输入时不恢复 TF，旧云不产生新代 TF。
+- 慢仿真录制的墙钟与 ROS 时间不同。默认 .5/.2/1 s 下，慢速回放可能在配对前超时，
+  细化地图不能补足配对。回放与合成节点测试无法证明真实传感器、导航闭环或实车精度。
+  尚需实车、高速转弯、各角色地图及上下游消费验证。
+
+### 门禁隔离
+
+门禁自检保留原有五项基线和缺陷注入检查。原来的强杀后锚点恢复测试改为
+检验隔离副本在中断后重新创建时不覆盖脏文件。副本按 `git ls-files --stage`
+的路径与模式读取当前工作树字节，不以 HEAD 内容替代。未跟踪文件不进入门禁，
+拟交付新文件须在独立索引登记后复核。符号链接、子模块和路径穿透均拒绝。
+旧锚点不参与恢复。写入要求副本路径与随机凭据匹配，直接导入或缺少凭据的
+子进程不能改写探针。测试用与旧算法相同的路径哈希构造锚点，并模拟进程中断。
+Windows junction 检查取决于系统是否允许创建连接点。
+pytest 和直接执行均在副本中读取参数默认值。源清单可使用显式 GIT_INDEX_FILE，
+该变量不传入副本。Windows linked worktree 的 gitdir 可能含 Windows 绝对路径，
+WSL Git 无法直接打开时须使用 Linux 可读的独立 Git 索引副本复核。
+
+### 仓内复核
+
+在 ROS 2 Humble 环境中使用独立构建目录，运行下列命令。录包指标需另行取得有授权的
+原始录包、地图及对应分析脚本，仓内单测不重放这些数据。
+
+```bash
+git diff --check
+python3 scripts/ci/check_style.py
+python3 scripts/ci/check_params.py
+python3 scripts/ci/check_contracts.py
+python3 scripts/ci/check_tree_doc.py
+python3 scripts/ci/check_test_config.py
+python3 -B scripts/ci/test_guards.py
+python3 -B -m pytest -p no:cacheprovider scripts/ci/test_guards.py
+colcon build --build-base /tmp/issue31-build --install-base /tmp/issue31-install --cmake-args -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=-Werror -DBUILD_TESTING=ON
+source /tmp/issue31-install/local_setup.bash
+colcon test --build-base /tmp/issue31-build --install-base /tmp/issue31-install --return-code-on-test-failure
+colcon test-result --test-result-base /tmp/issue31-build --verbose
+```

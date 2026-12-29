@@ -22,11 +22,17 @@ from __future__ import annotations
 import collections.abc
 import contextlib
 import hashlib
+import importlib.util
+import os
 import pathlib
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
+
+# Avoid writing import caches into the source tree when invoked directly.
+sys.dont_write_bytecode = True
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts" / "ci"
@@ -55,6 +61,7 @@ TEST_PROBE = (
     ROOT / "src" / "diesel_localization_ros" / "test" / "test_localization_node.cpp"
 )
 TREE_PROBE = ROOT / "scripts" / "ci" / "probe_untracked.py"
+_AUTHORIZED_ROOT = None
 
 
 def _run(script: str) -> int:
@@ -64,75 +71,102 @@ def _run(script: str) -> int:
         capture_output=True,
         text=True,
         cwd=ROOT,
+        env=_git_environment(),
         check=False,
     )
     return proc.returncode
 
 
-# 锚点：每个探针文件「被改写之前」的字节指纹。写在独立的碎文件里，
-# 不是为了缓存性能，而是给 SIGKILL 留一条自救线索——`except`/`finally` 兜不住
-# `kill -9` 与宿主超时。2026-12-06 就因此把 test_localization_node.cpp 截成了 7 行
-# （只留下了注入体），恢复靠从目标文件里逆向重建（decision.md D65）。
-_RECOVERY_DIRNAME = ".guard-recovery"
+def _git_environment() -> dict[str, str]:
+    """Do not inherit an index, worktree or configuration from the caller."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_") and k != "LOCALIZATION_GUARD_TOKEN"}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+               GIT_OPTIONAL_LOCKS="0", PYTHONDONTWRITEBYTECODE="1")
+    return env
 
 
-def _recovery_dir() -> pathlib.Path:
-    return pathlib.Path(tempfile.gettempdir()) / _RECOVERY_DIRNAME
-
-
-def _anchor_file(path: pathlib.Path) -> pathlib.Path:
-    """锚点在临时目录按路径指纹存放：同一文件跨多次运行复用同一锚点。"""
-    digest = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
-    return _recovery_dir() / f"{digest}.anchor"
-
-
-def _tracked_bytes(path: pathlib.Path) -> bytes | None:
-    """返回文件在 Git 里的版本字节；不在 Git 里或取不到时返回 None。
-
-    探针只碰受跟踪文件，因此锚点优先取 Git 版本——它不被本进程改写，
-    哪怕上一次真的被截断了，下一次运行也能拿到干净版本。
-    """
-    proc = subprocess.run(
-        ["git", "show", f"HEAD:{path.relative_to(ROOT).as_posix()}"],
-        capture_output=True,
-        cwd=ROOT,
-        check=False,
+@contextlib.contextmanager
+def _sandbox():
+    """Copy current tracked files into a fresh repository without commits or links."""
+    env = _git_environment()
+    source_env = dict(env)
+    alternate = os.environ.get("GIT_INDEX_FILE")
+    if alternate:
+        index_path = pathlib.Path(alternate)
+        source_env["GIT_INDEX_FILE"] = str(
+            index_path if index_path.is_absolute() else ROOT / index_path
+        )
+    listing = subprocess.check_output(
+        ["git", "ls-files", "--stage", "-z"], cwd=ROOT, env=source_env
     )
-    return proc.stdout if proc.returncode == 0 else None
-
-
-def _write_anchor(path: pathlib.Path, original: bytes) -> None:
-    anchor = _anchor_file(path)
-    anchor.parent.mkdir(parents=True, exist_ok=True)
-    # 锚点一次性写入：已经存在且内容不同说明工作树里本来就有未提交改动，
-    # 此时以 Git 版本为准（见 _tracked_bytes），不要用工作树覆盖掉更可信的那份。
-    if not anchor.exists():
-        anchor.write_bytes(original)
-
-
-def _recover_stale(leftovers: dict[pathlib.Path, bytes]) -> None:
-    """启动时收拾上一轮被强杀留下的现场：内容不是「干净版本」或「注入版本」就还原。"""
-    for path, clean in leftovers.items():
-        if not path.exists() or path.read_bytes() == clean:
+    entries = []
+    for record in listing.split(b"\0"):
+        if not record:
             continue
-        anchor = _anchor_file(path)
-        if anchor.exists():
-            path.write_bytes(anchor.read_bytes())
-            print(f"RECOVER  {path.relative_to(ROOT)}: 上一轮被强杀，已按锚点还原")
+        meta, raw_name = record.split(b"\t", 1)
+        mode, _, stage = meta.split()
+        name = os.fsdecode(raw_name)
+        rel = pathlib.Path(name)
+        source = ROOT / rel
+        if (mode not in (b"100644", b"100755") or stage != b"0"
+                or rel.is_absolute() or ".." in rel.parts
+                or any(part.lower() == ".git" for part in rel.parts)
+                or not source.resolve().is_relative_to(ROOT)
+                or source.resolve() != source
+                or source.is_symlink()):
+            raise RuntimeError(f"Unsafe or unsupported tracked path: {name}")
+        entries.append((mode, rel, source))
+    with tempfile.TemporaryDirectory(prefix="localization guards ") as directory:
+        root = pathlib.Path(directory).resolve()
+        if root == ROOT or (root.is_relative_to(ROOT) and not root.is_relative_to(ROOT / "build")):
+            raise RuntimeError("Guard sandbox must be outside the source tree or under build")
+        def git(*args, data=None):
+            return subprocess.check_output(
+                ["git", *args], cwd=root, env=env, input=data
+            )
+        git("init", "--quiet", "--template=")
+        empty = git("hash-object", "-w", "--stdin", data=b"").strip()
+        index = bytearray()
+        for mode, rel, source in entries:
+            destination = root / rel
+            if source.exists():
+                if not source.is_file():
+                    raise RuntimeError(f"Not a regular file: {rel}")
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(source.read_bytes())
+            index.extend(mode + b" " + empty + b"\t" + os.fsencode(rel.as_posix()) + b"\0")
+        git("update-index", "-z", "--index-info", data=bytes(index))
+        token = secrets.token_hex(32)
+        (root / ".git" / "guard-sandbox").write_text(
+            str(root) + "\n" + token, encoding="utf-8"
+        )
+        env["LOCALIZATION_GUARD_TOKEN"] = token
+        yield root, env
+
+
+def _authorize(root, env):
+    marker = root / ".git" / "guard-sandbox"
+    token = env.get("LOCALIZATION_GUARD_TOKEN", "")
+    if not root.name.startswith("localization guards ") or not token or not marker.is_file():
+        raise RuntimeError("Missing guard sandbox capability")
+    if marker.read_text(encoding="utf-8") != str(root) + "\n" + token:
+        raise RuntimeError("Guard sandbox capability does not match its root")
+    return root
+
+
+def _require_sandbox():
+    if _AUTHORIZED_ROOT != ROOT:
+        raise RuntimeError("Guard writes require an authorized isolated repository")
 
 
 @contextlib.contextmanager
 def _mutated(path: pathlib.Path, mutate):
-    """临时改写文件内容，退出时恢复原字节；进程被强杀时由下一次运行按锚点还原。
-
-    `finally` 只能兜住 Python 异常与正常退出，兜不住 `kill -9`、宿主超时与
-    容器被回收。因此另外落一份锚点（优先取 Git 版本），供下次启动时比对恢复。
-    """
-    clean = _tracked_bytes(path)
+    """Mutate only an explicitly marked disposable repository."""
+    _require_sandbox()
+    if not path.resolve().is_relative_to(ROOT):
+        raise RuntimeError("Guard mutation outside the isolated repository")
     original = path.read_bytes()
-    _write_anchor(path, clean if clean is not None else original)
-    mutated = mutate(original)
-    path.write_bytes(mutated)
+    path.write_bytes(mutate(original))
     try:
         yield
     finally:
@@ -267,35 +301,105 @@ def test_test_config_ignores_block_comment_coverage() -> None:
 
 
 def test_guards_recovers_from_killed_run() -> None:
-    # 上一轮若在 _mutated 里被强杀（kill -9 / 宿主超时），文件会停在注入体上：
-    # finally 没机会跑，下一轮所有用例都将在被污染的树上断言。_recover_stale
-    # 必须在开跑前按锚点把它还原。这里用一个临时文件模拟，不碰真探针。
-    existed = TMP_DIR.is_dir()
-    TMP_DIR.mkdir(parents=True, exist_ok=True)
-    scratch = pathlib.Path(tempfile.mkdtemp(dir=TMP_DIR)) / "probe.py"
-    clean = b"print('clean')\n"
-    try:
-        scratch.write_bytes(clean)
-        _write_anchor(scratch, clean)
-        scratch.write_bytes(b"print('injected')\n")
-        _recover_stale({scratch: clean})
-        assert scratch.read_bytes() == clean, "锚点存在时没有把注入体还原成干净版本"
-        # 工作树本来就是干净版本：不动它，也不该依赖锚点。
-        scratch.write_bytes(clean)
-        _recover_stale({scratch: clean})
-        assert scratch.read_bytes() == clean
-    finally:
-        scratch.unlink(missing_ok=True)
-        if scratch.parent.is_dir():
-            scratch.parent.rmdir()
-        _drop_created_tmp_dir(existed)
+    # Exercise isolation without recursively launching the 22-test suite.
+    with _sandbox() as (root, env):
+        probe = root / "README.md"
+        node = root / TEST_PROBE.relative_to(ROOT)
+        probe.write_bytes(probe.read_bytes() + b"\n<!-- uncommitted -->\n")
+        node.write_bytes(node.read_bytes() + b"\n// uncommitted\n")
+        original, original_node = probe.read_bytes(), node.read_bytes()
+        index = root / ".git" / "index"
+        original_index = index.read_bytes()
+        with tempfile.TemporaryDirectory(prefix="guard old anchors ") as temporary:
+            fake = pathlib.Path(temporary) / ".guard-recovery"
+            fake.mkdir()
+            anchor = fake / (hashlib.sha256(str(probe).encode("utf-8")).hexdigest()[:16] + ".anchor")
+            anchor.write_bytes(b"old anchor")
+            env.update(TEMP=temporary, TMP=temporary, TMPDIR=temporary)
+            command = [sys.executable, "-B", str(root / "scripts/ci/test_guards.py"),
+                       "--sandbox-inspect"]
+            wrong = dict(env, LOCALIZATION_GUARD_TOKEN="wrong")
+            denied = subprocess.run(
+                [sys.executable, "-B", str(root / "scripts/ci/test_guards.py"), "--isolated-child"],
+                cwd=root, env=wrong, capture_output=True, check=False,
+            )
+            assert denied.returncode != 0 and probe.read_bytes() == original
+            script = str(root / "scripts/ci/test_guards.py")
+            child = subprocess.run(
+                [sys.executable, "-B", script, "--interruption-probe"],
+                cwd=root, env=env, check=False,
+            )
+            assert child.returncode == 9
+            interrupted = original + b"\n<!-- interrupted injection -->\n"
+            assert probe.read_bytes() == interrupted
+            subprocess.run(
+                [sys.executable, "-B", script, "--isolated-test",
+                 "test_params_catches_readme_default_drift"],
+                cwd=root, env=env, check=True,
+            )
+            assert probe.read_bytes() == interrupted and anchor.read_bytes() == b"old anchor"
+            probe.write_bytes(original)
+            subprocess.run(command, cwd=root, env=env, check=True)
+            assert probe.read_bytes() == original and node.read_bytes() == original_node
+            assert index.read_bytes() == original_index and anchor.read_bytes() == b"old anchor"
+            env.update(TEMP=tempfile.gettempdir(), TMP=tempfile.gettempdir(),
+                       TMPDIR=tempfile.gettempdir())
+            command = [sys.executable, "-B", str(root / "scripts/ci/test_guards.py"),
+                       "--sandbox-inspect"]
+        # An explicit alternate index must affect only the source listing.
+        alternate = root / ".git" / "alternate-index"
+        alternate.write_bytes(index.read_bytes())
+        extra = root / "alternate-index-probe.txt"
+        extra.write_bytes(b"alternate index content")
+        alternate_env = dict(env, GIT_INDEX_FILE=str(alternate))
+        subprocess.run(["git", "add", "--", extra.name], cwd=root,
+                       env=alternate_env, check=True)
+        code = "import importlib.util\ns = importlib.util.spec_from_file_location('guard', 'scripts/ci/test_guards.py')\nm = importlib.util.module_from_spec(s)\ns.loader.exec_module(m)\nwith m._sandbox() as (p, e):\n    assert (p / 'alternate-index-probe.txt').read_bytes() == b'alternate index content'\n    assert 'GIT_INDEX_FILE' not in e\n"
+        subprocess.run([sys.executable, "-B", "-c", code], cwd=root,
+                       env=alternate_env, check=True)
+        assert index.read_bytes() == original_index
+        # Reject tracked symlink modes before copying any content.
+        blob = subprocess.check_output(["git", "hash-object", "--stdin"], cwd=root,
+                                       env=env, input=b"").strip().decode()
+        subprocess.run(["git", "update-index", "--cacheinfo", f"120000,{blob},README.md"],
+                       cwd=root, env=env, check=True)
+        assert subprocess.run(command, cwd=root, env=env, capture_output=True,
+                              check=False).returncode != 0
+        # Also reject filesystem links whose index mode claims a regular file.
+        subprocess.run(["git", "update-index", "--cacheinfo", f"100644,{blob},README.md"],
+                       cwd=root, env=env, check=True)
+        probe.unlink()
+        try:
+            probe.symlink_to(root / ".git" / "guard-sandbox")
+        except OSError:
+            probe.write_bytes(original)  # Windows may lack symlink privileges.
+        else:
+            assert subprocess.run(command, cwd=root, env=env, capture_output=True,
+                                  check=False).returncode != 0
+            probe.unlink()
+            probe.write_bytes(original)
+        if os.name == "nt":
+            junction = root / "junction-probe"
+            result = subprocess.run(["cmd", "/c", "mklink", "/J", str(junction),
+                                     str(root / ".git")], cwd=root, capture_output=True)
+            if result.returncode == 0:
+                try:
+                    subprocess.run(["git", "update-index", "--add", "--cacheinfo",
+                                    f"100644,{blob},junction-probe/guard-sandbox"],
+                                   cwd=root, env=env, check=True)
+                    assert subprocess.run(command, cwd=root, env=env, capture_output=True,
+                                          check=False).returncode != 0
+                finally:
+                    os.rmdir(junction)
 
 
 def test_tree_doc_catches_untracked_listed_file() -> None:
+    _require_sandbox()
     TREE_PROBE.write_text("# 自检探针，不应被提交\n", encoding="utf-8")
     subprocess.run(
         ["git", "add", "--intent-to-add", str(TREE_PROBE)],
         cwd=ROOT,
+        env=_git_environment(),
         capture_output=True,
         check=False,
     )
@@ -305,6 +409,7 @@ def test_tree_doc_catches_untracked_listed_file() -> None:
         subprocess.run(
             ["git", "rm", "-q", "--cached", "--ignore-unmatch", str(TREE_PROBE)],
             cwd=ROOT,
+            env=_git_environment(),
             capture_output=True,
             check=False,
         )
@@ -415,28 +520,9 @@ def test_test_config_rejects_interface_lookup_with_code_default() -> None:
 TEST_NAMES = sorted(name for name in globals() if name.startswith("test_"))
 
 
-# 全部探针文件：`_main` 启动时逐一比对，收拾上一轮被强杀留下的现场。
-_PROBE_FILES = (
-    STYLE_PROBE,
-    CONTRACT_PROBE,
-    PARAM_PROBE,
-    CONFIG_PROBE,
-    TEST_PROBE,
-    TREE_PROBE,
-)
-
-
 def _main() -> int:
-    """按顺序运行全部用例，返回退出码。汇总行格式见模块 docstring。"""
-    # 先收拾现场再跑：上一轮若被强杀，工作树里可能正躺着一个注入体。
-    # 不先还原，后续用例会在被污染的树上断言，结论不可信（D65）。
-    clean_versions: dict[pathlib.Path, bytes] = {}
-    for probe in _PROBE_FILES:
-        clean = _tracked_bytes(probe)
-        if clean is not None:
-            clean_versions[probe] = clean
-    _recover_stale(clean_versions)
-
+    """Run tests only inside the disposable repository."""
+    _require_sandbox()
     failures = 0
     for name in TEST_NAMES:
         try:
@@ -581,6 +667,7 @@ def _inject(
     调用方漏一次 `finally` 就在工作树里留下一个「看着像脏改动」的目录
     （本仓真发生过一次 153 个），`ignore_errors=True` 保证清理本身不会把用例弄红。
     """
+    _require_sandbox()
     temp = pathlib.Path(
         tempfile.mkdtemp(prefix="guard-injection-", dir=_tmp_dir_or_none())
     )
@@ -594,5 +681,74 @@ def _inject(
         shutil.rmtree(temp, ignore_errors=True)
 
 
+if __name__ != "__main__" and "pytest" in sys.modules:
+    import pytest
+
+    @pytest.fixture(scope="module", autouse=True)
+    def _isolated_pytest_repository():
+        original_globals = dict(globals())
+        original_cwd = pathlib.Path.cwd()
+        original_params = sys.modules.get("check_params")
+        original_config = sys.modules.get("check_test_config")
+        original_index = os.environ.get("GIT_INDEX_FILE")
+        with _sandbox() as (sandbox, environment):
+            try:
+                os.environ.pop("GIT_INDEX_FILE", None)
+                globals()["_AUTHORIZED_ROOT"] = _authorize(sandbox, environment)
+                old_root = ROOT
+                for name, value in original_globals.items():
+                    if isinstance(value, pathlib.Path) and value.is_relative_to(old_root):
+                        globals()[name] = sandbox / value.relative_to(old_root)
+                os.chdir(sandbox)
+                for module_name in ("check_params", "check_test_config"):
+                    spec = importlib.util.spec_from_file_location(
+                        module_name, sandbox / "scripts/ci" / (module_name + ".py")
+                    )
+                    if spec is None or spec.loader is None:
+                        raise RuntimeError("Cannot load isolated gate")
+                    module = importlib.util.module_from_spec(spec)
+                    sys.modules[module_name] = module
+                    spec.loader.exec_module(module)
+                globals()["check_test_config"] = module
+                yield
+            finally:
+                os.chdir(original_cwd)
+                if original_index is not None:
+                    os.environ["GIT_INDEX_FILE"] = original_index
+                if original_params is None:
+                    sys.modules.pop("check_params", None)
+                else:
+                    sys.modules["check_params"] = original_params
+                if original_config is None:
+                    sys.modules.pop("check_test_config", None)
+                else:
+                    sys.modules["check_test_config"] = original_config
+                for name, value in original_globals.items():
+                    if isinstance(value, pathlib.Path) or name in ("check_test_config", "_AUTHORIZED_ROOT"):
+                        globals()[name] = value
+
+
 if __name__ == "__main__":
-    sys.exit(_main())
+    if sys.argv[1:] == ["--sandbox-inspect"]:
+        with _sandbox():
+            pass
+        sys.exit(0)
+    if sys.argv[1:] == ["--interruption-probe"]:
+        _AUTHORIZED_ROOT = _authorize(ROOT, os.environ)
+        with _mutated(PARAM_PROBE, lambda b: b + b"\n<!-- interrupted injection -->\n"):
+            os._exit(9)
+    if len(sys.argv) == 3 and sys.argv[1] == "--isolated-test":
+        _AUTHORIZED_ROOT = _authorize(ROOT, os.environ)
+        if sys.argv[2] != "test_params_catches_readme_default_drift":
+            raise RuntimeError("Unsupported isolated test")
+        globals()[sys.argv[2]]()
+        sys.exit(0)
+    if sys.argv[1:] == ["--isolated-child"]:
+        _AUTHORIZED_ROOT = _authorize(ROOT, os.environ)
+        sys.exit(_main())
+    with _sandbox() as (sandbox, environment):
+        result = subprocess.run(
+            [sys.executable, "-B", str(sandbox / "scripts/ci/test_guards.py"), "--isolated-child"],
+            cwd=sandbox, env=environment, check=False,
+        )
+    sys.exit(result.returncode)
