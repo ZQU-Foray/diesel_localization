@@ -532,6 +532,16 @@ class LocalizationNode : public rclcpp::Node {
     bool cloud_stamp_usable_locked(std::int64_t stamp_ns) const;
     struct PlanarTrust {
         struct MotionAgreement {
+            struct Chord {
+                std::int64_t stamp_ns;
+                Eigen::Vector2d map_xy;
+                Eigen::Vector2d odom_xy;
+                double map_from_odom_yaw;
+                double residual_noise_m;
+                Eigen::Vector2d previous_residual;
+                double previous_limit_m;
+            };
+            std::optional<Chord> chord;
             /// Both directions are vectors in the fixed odometry XY plane.
             Eigen::Vector2d previous_opposition{Eigen::Vector2d::Zero()};
             Eigen::Vector2d conflict_axis{Eigen::Vector2d::Zero()};
@@ -561,8 +571,25 @@ class LocalizationNode : public rclcpp::Node {
         bool weak_geometry{false};
         bool budget_exhausted{false};
         MotionAgreement agreement;
+        struct DriftSample {
+            std::int64_t stamp_ns;
+            Eigen::Vector2d map_xy;
+            Eigen::Vector2d odom_xy;
+            double map_from_odom_yaw;
+            double noise_m;
+        };
+        // D105: four committed observations give three disjoint motion intervals.
+        std::deque<DriftSample> drift_samples;
+        Eigen::Vector2d drift_rate_map_mps{Eigen::Vector2d::Zero()};
+        void clear_drift() {
+            drift_samples.clear();
+            drift_rate_map_mps.setZero();
+        }
     };
     PlanarTrust planar_trust_;
+    void update_drift_locked(const Eigen::Isometry3d& registered,
+                             const Eigen::Isometry3d& odometry, std::int64_t stamp_ns,
+                             double noise_m, bool qualified);
     struct SpatialVerification {
         std::array<std::uint64_t, 5> generation;
         std::int64_t stamp_ns{0};
@@ -589,7 +616,8 @@ class LocalizationNode : public rclcpp::Node {
     bool weak_motion_exhausted_locked() const;
     void assess_planar_odometry_agreement_locked(const Eigen::Isometry3d& registered,
                                                 const Eigen::Isometry3d& odometry,
-                                                std::int64_t stamp_ns, bool qualified);
+                                                std::int64_t stamp_ns, bool qualified,
+                                                double residual_noise_m);
     void check_conflicted_extrapolation_locked(const Eigen::Isometry3d& odometry,
                                                std::int64_t stamp_ns);
     double conflicted_extrapolation_locked(const Eigen::Isometry3d& odometry) const;

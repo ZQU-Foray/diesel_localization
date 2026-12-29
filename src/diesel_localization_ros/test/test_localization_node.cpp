@@ -4337,6 +4337,564 @@ TEST(LocalizationNodeTest, Issue31RoundFiveBriefStrongGeometryDoesNotEndBurstEar
     EXPECT_TRUE(harness.last_state().pose_valid);
 }
 
+// Round 7 official225, 0.10 m, in arrival order up to the two unsafe publications.
+// Raw XY from the registration trace and sampled odometry, recentered and rotated
+// into the fixture axes (225 degrees), timestamps rounded to ms. Recreate the
+// constraint classes with walls instead of depending on GICP scheduling.
+void round_seven_extrapolation(bool accelerated) {
+    enum class Input { Odom, Sufficient, Weak };
+    struct Event {
+        int stamp;
+        double x;
+        double y;
+        Input input;
+    };
+    const Event common[] = {
+        {4613, 0.000000, -0.000000, Input::Odom},
+        {4712, 0.034195, 0.015402, Input::Odom},
+        {4650, -0.000003, 0.000001, Input::Sufficient},
+        {4812, 0.074900, 0.034872, Input::Odom},
+        {4752, 0.052543, 0.030889, Input::Sufficient},
+        {4911, 0.094095, 0.045664, Input::Odom},
+        {4852, 0.103299, 0.072335, Input::Sufficient},
+        {5017, 0.128635, 0.041877, Input::Odom},
+        {4954, 0.151328, 0.096334, Input::Sufficient},
+        {5116, 0.146255, 0.024267, Input::Odom},
+    };
+    const Event normal[] = {
+        {5054, 0.201371, 0.109692, Input::Sufficient},
+        {5216, 0.160207, -0.007959, Input::Odom},
+        {5156, 0.255349, 0.129372, Input::Sufficient},
+        {5315, 0.182446, -0.019188, Input::Odom},
+        {5256, 0.304376, 0.175023, Input::Sufficient},
+        {5421, 0.174444, -0.019998, Input::Odom},
+        {5358, 0.345367, 0.200054, Input::Sufficient},
+        {5520, 0.224297, -0.031719, Input::Odom},
+        {5458, 0.377432, 0.212533, Input::Sufficient},
+        {5621, 0.230950, -0.050848, Input::Odom},
+        {5560, 0.416598, 0.237400, Input::Sufficient},
+        {5719, 0.232458, -0.060893, Input::Odom},
+        {5660, 0.445756, 0.250765, Input::Weak},
+        {5824, 0.148616, -0.074938, Input::Odom},
+        {5762, 0.466819, 0.257671, Input::Weak},
+        {5924, 0.000027, -0.031299, Input::Odom},
+        {5862, 0.484633, 0.265210, Input::Sufficient},
+        {6025, -0.226776, 0.011788, Input::Odom},
+        {5964, 0.502127, 0.294171, Input::Weak},
+        {6126, -0.466074, 0.085001, Input::Odom},
+    };
+    const Event fast[] = {
+        {5054, 0.201371, 0.109692, Input::Sufficient},
+        {5216, 0.160207, -0.007959, Input::Odom},
+        {5315, 0.182446, -0.019188, Input::Odom},
+        {5256, 0.302176, 0.169939, Input::Sufficient},
+        {5421, 0.174444, -0.019998, Input::Odom},
+        {5520, 0.224297, -0.031719, Input::Odom},
+        {5458, 0.381789, 0.203470, Input::Sufficient},
+        {5621, 0.230950, -0.050848, Input::Odom},
+        {5560, 0.415792, 0.227242, Input::Sufficient},
+        {5719, 0.232458, -0.060893, Input::Odom},
+        {5824, 0.148616, -0.074938, Input::Odom},
+        {5762, 0.467722, 0.266662, Input::Sufficient},
+        {5924, 0.000027, -0.031299, Input::Odom},
+        {6025, -0.226776, 0.011788, Input::Odom},
+    };
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* backend = aligner.get();
+    auto overrides = round_two_observability();
+    overrides.emplace_back("registration_trace_enabled", true);
+    C2ReplayScenario replay(false, std::move(aligner), nullptr, round_two_map(), overrides);
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    const auto feed = [&](const Event& e) {
+        SCOPED_TRACE(e.stamp);
+        if (e.input == Input::Odom) {
+            ASSERT_NO_FATAL_FAILURE(replay.clock(e.stamp));
+            ASSERT_NO_FATAL_FAILURE(replay.send_odom(e.stamp, e.x, e.y));
+            return;
+        }
+        const Eigen::Vector3d position(e.x, e.y, 0.0);
+        backend->set_result(round_two_scan(position));
+        auto scan = round_two_walls();
+        if (e.input == Input::Weak) {
+            scan.erase(std::remove_if(scan.begin(), scan.end(),
+                                      [](const auto& p) { return std::abs(p.y()) == 3.5F; }),
+                       scan.end());
+        }
+        for (auto& p : scan) {
+            p -= position.cast<float>();
+        }
+        ASSERT_NO_FATAL_FAILURE(round_two_observe_scan(replay, e.stamp, scan));
+        const auto trace = harness.diagnostics().registration_trace;
+        ASSERT_TRUE(trace);
+        ASSERT_EQ(trace->cloud_stamp_ns, replay.stamp(e.stamp).nanoseconds());
+        EXPECT_EQ(trace->constraint, e.input == Input::Weak ? "weak" : "sufficient");
+    };
+    for (const auto& e : common) {
+        ASSERT_NO_FATAL_FAILURE(feed(e));
+    }
+    ASSERT_TRUE(harness.last_state().pose_valid);
+    if (accelerated) {
+        for (const auto& e : fast) {
+            ASSERT_NO_FATAL_FAILURE(feed(e));
+        }
+    } else {
+        for (const auto& e : normal) {
+            ASSERT_NO_FATAL_FAILURE(feed(e));
+        }
+    }
+    ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+    EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_DEGRADED);
+    EXPECT_FALSE(harness.last_state().pose_valid) << harness.last_state().reason;
+    EXPECT_GT(harness.diagnostics().odometry_conflict_boundary_ns, 0);
+    const auto count = harness.diagnostics().tf_published;
+    ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+    EXPECT_EQ(harness.diagnostics().tf_published, count);
+}
+
+TEST(LocalizationNodeTest, Issue31RoundSevenWeakProjection) {
+    ASSERT_NO_FATAL_FAILURE(round_seven_extrapolation(false));
+}
+
+TEST(LocalizationNodeTest, Issue31RoundSevenFirstOpposition) {
+    ASSERT_NO_FATAL_FAILURE(round_seven_extrapolation(true));
+}
+
+
+TEST(LocalizationNodeTest, Issue31RoundSevenSingleErrorDoesNotBlockFastDelayedTurns) {
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* backend = aligner.get();
+    C2ReplayScenario replay(false, std::move(aligner), nullptr, round_two_map(),
+                            round_two_observability());
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    Eigen::Vector3d position = Eigen::Vector3d::Zero();
+    const auto drive = [&](int time, double distance, double yaw) {
+        const Eigen::Quaterniond rotation(Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()));
+        position += rotation * Eigen::Vector3d(distance, 0.0, 0.0);
+        ASSERT_NO_FATAL_FAILURE(replay.clock(time));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(time, position.x(), position.y(), 0.0, rotation));
+    };
+    const auto scan = [&](int time, Eigen::Vector3d mapped, double yaw) {
+        auto result = round_two_scan(mapped);
+        result.transform.linear() = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+        backend->set_result(result);
+        auto scene = round_two_walls();
+        for (auto& point : scene) {
+            point = (result.transform.inverse() * point.cast<double>()).cast<float>();
+        }
+        ASSERT_NO_FATAL_FAILURE(round_two_observe_scan(replay, time, scene));
+        EXPECT_FALSE(harness.diagnostics().odometry_motion_disagrees);
+        if (time >= 3200) {
+            const auto state = harness.last_state();
+            EXPECT_TRUE(state.pose_valid) << state.reason;
+            if (state.state == LocalizationState::STATE_OK) {
+                // 90% inliers, 5 cm residual, 30 cm degraded residual boundary.
+                EXPECT_NEAR(state.confidence, 0.90 * (1.0 - 0.05 / 0.60), 1e-8);
+                EXPECT_NEAR(state.covariance[0], 0.05 * 0.05 / 0.90, 1e-8);
+                EXPECT_NEAR(state.covariance[7], 0.05 * 0.05 / 0.90, 1e-8);
+            }
+        }
+    };
+    for (int t : {3000, 3100, 3200, 3300, 3400}) {
+        ASSERT_NO_FATAL_FAILURE(drive(t, 0.0, 0.0));
+        ASSERT_NO_FATAL_FAILURE(scan(t, position, 0.0));
+    }
+    // Shadow counterexample: 3 cm forward reported as 5 cm backward, then
+    // accelerate at 8 m/s^2, reaching the 2.5 m/s envelope within 0.3 s.
+    ASSERT_NO_FATAL_FAILURE(drive(3500, 0.03, 0.0));
+    ASSERT_NO_FATAL_FAILURE(scan(3500, {-0.05, 0.0, 0.0}, 0.0));
+    ASSERT_NO_FATAL_FAILURE(drive(3600, 0.07, 0.0));
+    ASSERT_NO_FATAL_FAILURE(drive(3700, 0.15, 0.0));
+    ASSERT_NO_FATAL_FAILURE(drive(3800, 0.2275, 0.0));
+    ASSERT_NO_FATAL_FAILURE(replay.observe(LocalizationState::STATE_DEGRADED, true));
+    ASSERT_NO_FATAL_FAILURE(scan(3800, position, 0.0));
+    // Delay each scan by one odometry interval while turning and braking.
+    double yaw = 0.0;
+    int time = 3800;
+    ASSERT_NO_FATAL_FAILURE(drive(3900, 0.25, yaw));
+    for (double distance : {0.25, 0.25, 0.23, 0.16, 0.08, 0.0}) {
+        time += 100;
+        const Eigen::Vector3d prior = position;
+        ASSERT_NO_FATAL_FAILURE(drive(time + 100, distance, yaw + 0.24));
+        ASSERT_NO_FATAL_FAILURE(scan(time, prior, yaw));
+        yaw += 0.24;
+    }
+}
+
+
+TEST(LocalizationNodeTest, Issue31RoundSevenDriftClearsOnlyAfterFreshAgreement) {
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* backend = aligner.get();
+    C2ReplayScenario replay(false, std::move(aligner), nullptr, round_two_map(),
+                            round_two_observability());
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    const auto sample = [&](int time, double x, double offset) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(time));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(time, x));
+        auto scene = round_two_walls();
+        for (auto& point : scene) {
+            point.x() -= static_cast<float>(x + offset);
+        }
+        backend->set_result(round_two_scan({x + offset, 0.0, 0.0}));
+        ASSERT_NO_FATAL_FAILURE(round_two_observe_scan(replay, time, scene));
+    };
+    // Continuous 2.5 m/s travel with one erroneous shared endpoint. Its opposite
+    // residuals on the adjacent intervals must not count as persistent drift.
+    for (int i = 0; i <= 9; ++i) {
+        ASSERT_NO_FATAL_FAILURE(sample(3000 + i * 100, 0.25 * (i - 6), i == 5 ? -0.08 : 0.0));
+        EXPECT_FALSE(harness.diagnostics().odometry_motion_disagrees);
+        if (i >= 2) {
+            EXPECT_TRUE(harness.last_state().pose_valid);
+        }
+    }
+    ASSERT_NO_FATAL_FAILURE(sample(4100, 1.25, -0.08));
+    ASSERT_NO_FATAL_FAILURE(sample(4300, 1.75, -0.16));
+    ASSERT_TRUE(harness.diagnostics().odometry_motion_disagrees);
+    ASSERT_NO_FATAL_FAILURE(replay.clock(4400));
+    ASSERT_NO_FATAL_FAILURE(replay.send_odom(4400, 2.0));
+    ASSERT_NO_FATAL_FAILURE(replay.observe(LocalizationState::STATE_DEGRADED, false));
+    const auto count = harness.diagnostics().tf_published;
+    ASSERT_NO_FATAL_FAILURE(sample(4500, 2.25, -0.16));
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    EXPECT_EQ(harness.diagnostics().tf_published, count);
+    ASSERT_NO_FATAL_FAILURE(sample(4600, 2.5, -0.16));
+    EXPECT_FALSE(harness.diagnostics().odometry_motion_disagrees);
+    EXPECT_TRUE(harness.last_state().pose_valid);
+    ASSERT_NO_FATAL_FAILURE(replay.wait_tf(4600, -0.16));
+}
+
+
+TEST(LocalizationNodeTest, Issue31RoundSevenSparseScanInterruptsDriftEvidence) {
+    class SparseAligner : public RegistrationResultAligner {
+      public:
+        // Use the production GICP neighbourhood size to exercise the early exit.
+        std::size_t minimum_input_points() const override { return 20; }
+    };
+    auto aligner = std::make_unique<SparseAligner>();
+    auto* backend = aligner.get();
+    auto overrides = round_two_observability();
+    overrides.emplace_back("registration_trace_enabled", true);
+    C2ReplayScenario replay(false, std::move(aligner), nullptr, round_two_map(), overrides);
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    const auto sample = [&](int time, double offset) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(time));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(time, 0.0));
+        auto scene = round_two_walls();
+        for (auto& point : scene) {
+            point.x() -= static_cast<float>(offset);
+        }
+        backend->set_result(round_two_scan({offset, 0.0, 0.0}));
+        ASSERT_NO_FATAL_FAILURE(round_two_observe_scan(replay, time, scene));
+    };
+    for (int t : {3000, 3100, 3200, 3300}) {
+        ASSERT_NO_FATAL_FAILURE(sample(t, 0.0));
+    }
+    // One 8 cm drift before a cloud rejected without invoking the aligner.
+    ASSERT_NO_FATAL_FAILURE(sample(3500, 0.08));
+    ASSERT_NO_FATAL_FAILURE(replay.clock(3600));
+    ASSERT_NO_FATAL_FAILURE(replay.send_odom(3600, 0.0));
+    auto sparse = round_two_walls();
+    sparse.resize(10);
+    replay.cloud_points(3600, sparse);
+    ASSERT_TRUE(harness.wait_until(
+        [&] {
+            const auto trace = harness.diagnostics().registration_trace;
+            return trace && trace->cloud_stamp_ns == replay.stamp(3600).nanoseconds() &&
+                   trace->constraint == "rejected";
+        },
+        700ms));
+    // The first new sample must only seed a fresh interval.
+    ASSERT_NO_FATAL_FAILURE(sample(3700, 0.16));
+    EXPECT_FALSE(harness.diagnostics().odometry_motion_disagrees);
+    ASSERT_NO_FATAL_FAILURE(sample(3900, 0.24));
+    EXPECT_FALSE(harness.diagnostics().odometry_motion_disagrees);
+    ASSERT_NO_FATAL_FAILURE(sample(4100, 0.32));
+    EXPECT_TRUE(harness.diagnostics().odometry_motion_disagrees);
+}
+
+
+TEST(LocalizationNodeTest, Issue31RoundSevenCoarseWallNoiseDoesNotConfirmDrift) {
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* backend = aligner.get();
+    auto overrides = round_two_observability();
+    overrides.emplace_back("registration_trace_enabled", true);
+    C2ReplayScenario replay(false, std::move(aligner), nullptr, round_two_map(), overrides);
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    // c-180-wrap-drive-1: recentered XY and rounded intervals from the two
+    // corrections preceding the false rejection. Reproduce their point-to-plane
+    // noise scale with symmetric offsets on the wall fixture.
+    const auto sample = [&](int t, double x, double y, double mx, double my, double noise) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(t));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(t, x, y));
+        auto scene = round_two_walls();
+        backend->set_result(round_two_scan({mx, my, 0.0}));
+        for (std::size_t i = 0; i < scene.size(); ++i) {
+            // Invert the MAD scale in assess_spatial_modes. Each group of five
+            // points contains opposing X walls, Y walls and the ceiling.
+            const int axis = static_cast<int>((i % 5) / 2);
+            scene[i][axis] += static_cast<float>((i % 2 ? noise : -noise) / 1.4826);
+            scene[i] -= Eigen::Vector3f(static_cast<float>(mx), static_cast<float>(my), 0.0F);
+        }
+        ASSERT_NO_FATAL_FAILURE(round_two_observe_scan(replay, t, scene));
+        const auto trace = harness.diagnostics().registration_trace;
+        ASSERT_TRUE(trace);
+        ASSERT_EQ(trace->constraint, "sufficient");
+        EXPECT_NEAR(trace->spatial_residual_noise_m, noise, 0.002);
+    };
+    for (int t : {3036, 3136, 3236, 3338}) {
+        ASSERT_NO_FATAL_FAILURE(sample(t, 0.0, 0.0, 0.0, 0.0, 0.0647));
+    }
+    ASSERT_NO_FATAL_FAILURE(sample(3540, 0.0009, -0.0005, -0.0106, 0.0556, 0.0747));
+    ASSERT_NO_FATAL_FAILURE(sample(3740, 0.0282, 0.0102, 0.0520, 0.1050, 0.0705));
+    EXPECT_FALSE(harness.diagnostics().odometry_motion_disagrees);
+    ASSERT_NO_FATAL_FAILURE(replay.clock(3904));
+    ASSERT_NO_FATAL_FAILURE(replay.send_odom(3904, 0.105, 0.055));
+    ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+    EXPECT_TRUE(harness.last_state().pose_valid);
+}
+
+
+TEST(LocalizationNodeTest, Issue31ConfidenceOfficial225BeforeConflictConfirmation) {
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* backend = aligner.get();
+    auto overrides = round_two_observability();
+    overrides.emplace_back("registration_trace_enabled", true);
+    overrides.emplace_back("lidar_timeout_sec", 2.5);
+    C2ReplayScenario replay(false, std::move(aligner), nullptr, round_two_map(), overrides);
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+
+    // Round 7 official225 0.10 m: latest odometry available at each committed
+    // cloud, XY recentered as in round_seven_extrapolation, stamps rounded to
+    // ms. Use the recorded plane noise and the final registration's rounded
+    // quality. The later 5256 ms result must not be visible to the publisher.
+    constexpr double kResidual = 0.0537;
+    struct Pair {
+        int odom_ms;
+        double x, y;
+        int cloud_ms;
+        double mx, my, noise;
+    };
+    const Pair frames[] = {
+        {4408, -0.074310, -0.042900, 4348, -0.150966, -0.075498, 0.040947},
+        {4507, -0.042710, -0.022943, 4448, -0.102119, -0.028823, 0.028558},
+        {4613, 0.000000, 0.000000, 4550, -0.048871, -0.002638, 0.043118},
+        {4712, 0.034195, 0.015402, 4650, -0.000003, 0.000001, 0.050202},
+        {4812, 0.074900, 0.034872, 4752, 0.052543, 0.030889, 0.033616},
+        {4911, 0.094095, 0.045664, 4852, 0.103299, 0.072335, 0.041285},
+        {5017, 0.128635, 0.041877, 4954, 0.151328, 0.096334, 0.043495},
+        {5116, 0.146255, 0.024267, 5054, 0.201371, 0.109692, 0.045111},
+    };
+    ASSERT_NO_FATAL_FAILURE(replay.clock(4307));
+    ASSERT_NO_FATAL_FAILURE(replay.send_odom(4307, -0.111292, -0.067779));
+    for (const auto& frame : frames) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(frame.odom_ms));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(frame.odom_ms, frame.x, frame.y));
+        auto result = round_two_scan({frame.mx, frame.my, 0.0});
+        result.mean_residual_m = kResidual;
+        result.inlier_ratio = 1.0;
+        backend->set_result(result);
+        auto scene = round_two_walls();
+        for (std::size_t i = 0; i < scene.size(); ++i) {
+            // Same five-plane MAD fixture as the coarse-wall regression.
+            scene[i][(i % 5) / 2] += static_cast<float>((i % 2 ? 1 : -1) * frame.noise / 1.4826);
+            scene[i] -= Eigen::Vector3f(frame.mx, frame.my, 0.0F);
+        }
+        ASSERT_NO_FATAL_FAILURE(round_two_observe_scan(replay, frame.cloud_ms, scene));
+    }
+    const auto early = harness.last_state();
+    ASSERT_NO_FATAL_FAILURE(replay.clock(5220));
+    ASSERT_NO_FATAL_FAILURE(replay.send_odom(5216, 0.160207, -0.007959));
+    ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+    const auto first = harness.last_state();
+    ASSERT_NO_FATAL_FAILURE(replay.clock(5380));
+    ASSERT_NO_FATAL_FAILURE(replay.send_odom(5315, 0.182446, -0.019188));
+    ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+    const auto peak = harness.last_state();
+    ASSERT_FALSE(harness.diagnostics().odometry_motion_disagrees);
+    ASSERT_EQ(harness.diagnostics().accepted_correction.sample.stamp_ns,
+              replay.stamp(5054).nanoseconds());
+    EXPECT_TRUE(peak.pose_valid);
+    EXPECT_EQ(peak.state, LocalizationState::STATE_OK);
+    EXPECT_EQ(peak.stamp_ns, replay.stamp(5380).nanoseconds());
+    EXPECT_LT(first.confidence, early.confidence);
+    EXPECT_LT(peak.confidence, first.confidence);
+    EXPECT_LT(peak.confidence, 0.8);
+    EXPECT_GT(peak.covariance[0], first.covariance[0]);
+    EXPECT_GT(peak.covariance[7], first.covariance[7]);
+    EXPECT_NEAR(peak.covariance[14], kResidual * kResidual, 1e-8);
+    EXPECT_DOUBLE_EQ(peak.covariance[1], 0.0);
+    std::printf("CONFIDENCE_R7 early=%.6f first=%.6f peak=%.6f xx=%.8f yy=%.8f\n",
+                early.confidence, first.confidence, peak.confidence, peak.covariance[0],
+                peak.covariance[7]);
+    // A newer publication clock with no new odometry must not invent more travel.
+    ASSERT_NO_FATAL_FAILURE(replay.clock(5400));
+    ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+    EXPECT_DOUBLE_EQ(harness.last_state().confidence, peak.confidence);
+    EXPECT_DOUBLE_EQ(harness.last_state().covariance[0], peak.covariance[0]);
+}
+
+
+TEST(LocalizationNodeTest, Issue31ConfidenceUsesMeasuredDriftOnlyAndClearsOnRecovery) {
+    auto aligner = std::make_unique<RegistrationResultAligner>();
+    auto* backend = aligner.get();
+    auto overrides = round_two_observability();
+    overrides.emplace_back("lidar_timeout_sec", 1.0);
+    C2ReplayScenario replay(false, std::move(aligner), nullptr, round_two_map(), overrides);
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    const auto sample = [&](int t, double offset, bool weak = false) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(t));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(t, 0.0));
+        backend->set_result(round_two_scan({0.0, offset, 0.0}));
+        auto scene = round_two_walls();
+        if (weak) {
+            scene.erase(std::remove_if(scene.begin(), scene.end(),
+                                       [](const auto& p) { return std::abs(p.y()) == 3.5F; }),
+                        scene.end());
+        }
+        for (auto& p : scene) {
+            p.y() -= static_cast<float>(offset);
+        }
+        ASSERT_NO_FATAL_FAILURE(round_two_observe_scan(replay, t, scene));
+    };
+    const auto hold = [&](int t) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(t));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(t, 0.0));
+        ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+    };
+    for (int t : {3000, 3100, 3200, 3300, 3400, 3500}) {
+        ASSERT_NO_FATAL_FAILURE(sample(t, 0.0));
+    }
+    const auto baseline = harness.last_state();
+    ASSERT_TRUE(baseline.pose_valid);
+    ASSERT_NO_FATAL_FAILURE(hold(3700));
+    EXPECT_DOUBLE_EQ(harness.last_state().confidence, baseline.confidence);
+    EXPECT_DOUBLE_EQ(harness.last_state().covariance[7], baseline.covariance[7]);
+
+    // A steady 0.2 m/s discrepancy along map Y for three disjoint intervals.
+    for (int i = 0; i <= 3; ++i) {
+        ASSERT_NO_FATAL_FAILURE(sample(3800 + 100 * i, i * 0.02));
+    }
+    EXPECT_DOUBLE_EQ(harness.last_state().confidence, baseline.confidence);
+    ASSERT_NO_FATAL_FAILURE(hold(4300));
+    const auto drift = harness.last_state();
+    ASSERT_TRUE(drift.pose_valid);
+    EXPECT_EQ(drift.state, LocalizationState::STATE_OK);
+    EXPECT_DOUBLE_EQ(drift.covariance[0], baseline.covariance[0]);
+    EXPECT_NEAR(drift.covariance[7], baseline.covariance[7] + 0.04 * 0.04, 1e-8);
+    EXPECT_LT(drift.confidence, baseline.confidence);
+    ASSERT_NO_FATAL_FAILURE(sample(4400, 0.06));
+    ASSERT_NO_FATAL_FAILURE(hold(4500));
+    EXPECT_DOUBLE_EQ(harness.last_state().confidence, baseline.confidence);
+    EXPECT_DOUBLE_EQ(harness.last_state().covariance[7], baseline.covariance[7]);
+
+    // Weak geometry retains its original discount. No drift penalty is carried
+    // across the weak scan or the first subsequent strong confirmations.
+    ASSERT_NO_FATAL_FAILURE(sample(4600, 0.06, true));
+    ASSERT_NO_FATAL_FAILURE(hold(4700));
+    EXPECT_TRUE(harness.last_state().pose_valid);
+    EXPECT_EQ(harness.last_state().state, LocalizationState::STATE_DEGRADED);
+    EXPECT_NEAR(harness.last_state().confidence, baseline.confidence * 0.5, 1e-8);
+    EXPECT_GT(harness.last_state().covariance[7], baseline.covariance[7]);
+    for (int t : {4800, 4900, 5000}) {
+        ASSERT_NO_FATAL_FAILURE(sample(t, 0.06));
+    }
+    ASSERT_NO_FATAL_FAILURE(hold(5100));
+    EXPECT_DOUBLE_EQ(harness.last_state().confidence, baseline.confidence);
+    EXPECT_DOUBLE_EQ(harness.last_state().covariance[7], baseline.covariance[7]);
+    ASSERT_NO_FATAL_FAILURE(hold(5600));
+    EXPECT_FALSE(harness.last_state().pose_valid);
+    EXPECT_DOUBLE_EQ(harness.last_state().confidence, 0.0);
+    EXPECT_DOUBLE_EQ(harness.last_state().covariance[7], 1000.0);
+}
+
+
+TEST(LocalizationNodeTest, Issue31ConfidenceSparseInputAndRelocalizationBreakHistory) {
+    class MinimumAligner : public RegistrationResultAligner {
+      public:
+        std::size_t minimum_input_points() const override { return 20; }
+    };
+    auto aligner = std::make_unique<MinimumAligner>();
+    auto* backend = aligner.get();
+    auto overrides = round_two_observability();
+    overrides.emplace_back("registration_trace_enabled", true);
+    // Isolate the drift reset from the normal multi-frame health recovery discount.
+    overrides.emplace_back("recover_frames", 1);
+    C2ReplayScenario replay(false, std::move(aligner), nullptr, round_two_map(), overrides);
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    const auto sample = [&](int t, double offset) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(t));
+        const double x = (t - 3000) * 0.0001; // Steady 0.1 m/s travel.
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(t, x));
+        auto scene = round_two_walls();
+        backend->set_result(round_two_scan({x + offset, 0.0, 0.0}));
+        for (auto& p : scene) {
+            p.x() -= static_cast<float>(x + offset);
+        }
+        ASSERT_NO_FATAL_FAILURE(round_two_observe_scan(replay, t, scene));
+    };
+    const auto extrapolate = [&](int t) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(t));
+        ASSERT_NO_FATAL_FAILURE(replay.send_odom(t, (t - 3000) * 0.0001));
+        ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+        ASSERT_TRUE(harness.last_state().pose_valid);
+    };
+    for (int t : {3000, 3100, 3200, 3300, 3400, 3500}) {
+        ASSERT_NO_FATAL_FAILURE(sample(t, 0.0));
+    }
+    const auto baseline = harness.last_state();
+    ASSERT_NO_FATAL_FAILURE(extrapolate(3550));
+    EXPECT_DOUBLE_EQ(harness.last_state().confidence, baseline.confidence);
+    ASSERT_NO_FATAL_FAILURE(sample(3600, 0.02));
+    ASSERT_NO_FATAL_FAILURE(sample(3700, 0.04));
+    ASSERT_NO_FATAL_FAILURE(extrapolate(3750));
+    auto sparse = round_two_walls();
+    sparse.resize(10);
+    replay.cloud_points(3750, sparse);
+    ASSERT_TRUE(harness.wait_until(
+        [&] {
+            const auto trace = harness.diagnostics().registration_trace;
+            return trace && trace->cloud_stamp_ns == replay.stamp(3750).nanoseconds() &&
+                   trace->constraint == "rejected";
+        },
+        700ms));
+    ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+    EXPECT_DOUBLE_EQ(harness.last_state().confidence, 0.0);
+    EXPECT_DOUBLE_EQ(harness.last_state().covariance[0], 1000.0);
+    ASSERT_NO_FATAL_FAILURE(sample(3800, 0.06));
+    ASSERT_NO_FATAL_FAILURE(extrapolate(3850));
+    EXPECT_DOUBLE_EQ(harness.last_state().confidence, baseline.confidence);
+    ASSERT_NO_FATAL_FAILURE(sample(3900, 0.08));
+    ASSERT_NO_FATAL_FAILURE(sample(4000, 0.10));
+    ASSERT_NO_FATAL_FAILURE(sample(4100, 0.12));
+    ASSERT_NO_FATAL_FAILURE(extrapolate(4150));
+    EXPECT_LT(harness.last_state().confidence, baseline.confidence);
+
+    using Service = diesel_localization_ros::srv::Relocalize;
+    auto client = harness.spy().create_client<Service>("/localization/relocalize");
+    ASSERT_TRUE(harness.wait_until([&] { return client->service_is_ready(); }, 700ms));
+    auto request = std::make_shared<Service::Request>();
+    request->mode = Service::Request::MODE_GEOMETRIC;
+    request->initial_pose.pose.position.x = 0.115;
+    request->initial_pose.pose.orientation.w = 1.0;
+    auto response = client->async_send_request(request);
+    ASSERT_EQ(response.wait_for(700ms), std::future_status::ready);
+    ASSERT_TRUE(response.get()->accepted);
+    for (int t : {4200, 4300, 4400}) {
+        ASSERT_NO_FATAL_FAILURE(sample(t, 0.0));
+    }
+    ASSERT_NO_FATAL_FAILURE(extrapolate(4500));
+    EXPECT_DOUBLE_EQ(harness.last_state().confidence, baseline.confidence);
+    EXPECT_DOUBLE_EQ(harness.last_state().covariance[0], baseline.covariance[0]);
+}
+
+
 TEST(LocalizationNodeTest, Issue31RoundSixStrongScansExposeUntrustedOdometryExtrapolation) {
     auto aligner = std::make_unique<RegistrationResultAligner>();
     auto* backend = aligner.get();
@@ -4409,6 +4967,47 @@ TEST(LocalizationNodeTest, Issue31RoundSixStrongScansExposeUntrustedOdometryExtr
     ASSERT_NO_FATAL_FAILURE(replay.send_odom(4000, -0.46));
     ASSERT_NO_FATAL_FAILURE(replay.observe(LocalizationState::STATE_OK, true));
     EXPECT_FALSE(harness.diagnostics().odometry_motion_disagrees);
+}
+
+TEST(LocalizationNodeTest, Issue31UnpairedSeedTimesOutOnRosClockAndRecoversWithFreshSeed) {
+    C2ReplayScenario replay;
+    ASSERT_NO_FATAL_FAILURE(replay.ready());
+    auto& harness = replay.harness();
+    using Service = diesel_localization_ros::srv::Relocalize;
+    auto client = harness.spy().create_client<Service>("/localization/relocalize");
+    ASSERT_TRUE(harness.wait_until([&] { return client->service_is_ready(); }, 700ms));
+    const auto seed = [&] {
+        auto request = std::make_shared<Service::Request>();
+        request->mode = Service::Request::MODE_GEOMETRIC;
+        request->initial_pose.pose.orientation.w = 1.0;
+        auto response = client->async_send_request(request);
+        ASSERT_EQ(response.wait_for(700ms), std::future_status::ready);
+        ASSERT_TRUE(response.get()->accepted);
+    };
+    ASSERT_NO_FATAL_FAILURE(replay.clock(3000));
+    ASSERT_NO_FATAL_FAILURE(seed());
+    // The first odometry measurement is newer than the request. Every subsequent cloud
+    // has its own exact odometry match, but none can anchor that older request.
+    for (int t = 3100; t < 4000; t += 100) {
+        ASSERT_NO_FATAL_FAILURE(replay.clock(t));
+        ASSERT_NO_FATAL_FAILURE(replay.send_pair(t, 0.0));
+    }
+    ASSERT_NO_FATAL_FAILURE(replay.clock(3999));
+    ASSERT_NO_FATAL_FAILURE(replay.send_pair(3999, 0.0));
+    // Several wall timer callbacks at a paused /clock must not consume the last millisecond.
+    ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
+    ASSERT_NO_FATAL_FAILURE(replay.observe(LocalizationState::STATE_INITIALIZING, false));
+    ASSERT_NO_FATAL_FAILURE(replay.clock(4000));
+    ASSERT_NO_FATAL_FAILURE(replay.observe(LocalizationState::STATE_LOST, false));
+    EXPECT_EQ(harness.last_state().reason, "waiting for odometry at relocalization request");
+    EXPECT_EQ(harness.diagnostics().tf_published, 0U);
+    EXPECT_EQ(harness.diagnostics().align_runs, 0U);
+    // Late delivery of the upper bracket for this new seed still works.
+    ASSERT_NO_FATAL_FAILURE(seed());
+    ASSERT_NO_FATAL_FAILURE(replay.frame(4100, 0.0, LocalizationState::STATE_INITIALIZING, false));
+    ASSERT_NO_FATAL_FAILURE(replay.frame(4200, 0.0, LocalizationState::STATE_INITIALIZING, false));
+    ASSERT_NO_FATAL_FAILURE(replay.frame(4300, 0.0, LocalizationState::STATE_OK, true));
+    ASSERT_NO_FATAL_FAILURE(replay.wait_tf(4300, 0.0));
 }
 
 TEST(LocalizationNodeTest, Issue31RoundSixHardJumpNeedsFreshSeedAndThreeNewScans) {
@@ -7286,6 +7885,68 @@ TEST(LocalizationNodeTest, C3ExpiredUnpairedCloudRetriesWithOriginalPayload) {
     EXPECT_EQ(harness.diagnostics().last_cloud_arrival_steady_ns,
               first.last_cloud_arrival_steady_ns);
     EXPECT_TRUE(harness.diagnostics().cloud_tf_error.empty());
+}
+
+TEST(LocalizationNodeTest, C2CloudPairingUsesSteadyTimeoutAtBoundary) {
+    C2ReplayScenario scenario;
+    ASSERT_NO_FATAL_FAILURE(scenario.ready());
+    ASSERT_NO_FATAL_FAILURE(scenario.clock(12000));
+    auto& harness = scenario.harness();
+
+    // ROS time is held fixed. A bracket arriving inside the 200 ms default
+    // steady-clock wait must pair the queued cloud without a retry.
+    const auto inside = harness.diagnostics();
+    scenario.cloud(12000);
+    ASSERT_TRUE(harness.wait_until(
+        [&] { return harness.diagnostics().last_cloud_measurement_ns == scenario.stamp(12000).nanoseconds(); },
+        700ms));
+    const auto inside_begin = std::chrono::steady_clock::now();
+    std::this_thread::sleep_for(120ms);
+    scenario.send_odom(12000, 1.0);
+    ASSERT_TRUE(harness.wait_until(
+        [&] { return harness.diagnostics().align_runs == inside.align_runs + 1; }, 700ms));
+    const auto inside_done = harness.diagnostics();
+    const auto inside_pair_ns = inside_done.last_odom_processed_steady_ns -
+                                inside_done.last_cloud_arrival_steady_ns;
+    const auto inside_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - inside_begin).count();
+    EXPECT_GE(inside_pair_ns, 100'000'000);
+    EXPECT_LT(inside_pair_ns, 200'000'000)
+        << "inside-threshold case must be measured at the node's receive/process timestamps";
+
+    // A second cloud has no bracket until after the same wall-clock deadline.
+    // Its first late odometry packet expires the pending pair; retransmitting
+    // the cloud must then let the fresh, exact pair proceed.
+    ASSERT_NO_FATAL_FAILURE(scenario.clock(12100));
+    const auto outside = harness.diagnostics();
+    scenario.cloud(12100);
+    ASSERT_TRUE(harness.wait_until(
+        [&] { return harness.diagnostics().last_cloud_measurement_ns == scenario.stamp(12100).nanoseconds(); },
+        700ms));
+    const auto outside_begin = std::chrono::steady_clock::now();
+    std::this_thread::sleep_for(260ms);
+    scenario.send_odom(12100, 1.1);
+    ASSERT_TRUE(harness.wait_until(
+        [&] { return harness.diagnostics().expired_unpaired_clouds > outside.expired_unpaired_clouds; },
+        700ms));
+    EXPECT_EQ(harness.diagnostics().align_runs, inside.align_runs + 1);
+    const auto outside_done = harness.diagnostics();
+    const auto outside_pair_ns = outside_done.last_odom_processed_steady_ns -
+                                 outside_done.last_cloud_arrival_steady_ns;
+    EXPECT_GE(outside_pair_ns, 200'000'000)
+        << "outside-threshold case must cross the default steady-clock deadline";
+    const auto outside_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - outside_begin).count();
+    scenario.cloud(12100);
+    ASSERT_TRUE(harness.wait_until(
+        [&] { return harness.diagnostics().align_runs == inside.align_runs + 2; }, 700ms));
+    EXPECT_EQ(harness.node().now().nanoseconds(), scenario.stamp(12100).nanoseconds());
+    std::printf("C2_PAIR_BOUNDARY ros_ns=%" PRId64 " inside_pair_ms=%.3f outside_pair_ms=%.3f "
+                "inside_wall_ms=%lld outside_wall_ms=%lld expired=%" PRIu64 "\n",
+                harness.node().now().nanoseconds(), static_cast<double>(inside_pair_ns) / 1e6,
+                static_cast<double>(outside_pair_ns) / 1e6, static_cast<long long>(inside_ms),
+                static_cast<long long>(outside_ms),
+                harness.diagnostics().expired_unpaired_clouds);
 }
 
 TEST(LocalizationNodeTest, C3AutoDoesNotAcceptExternalBeforeLatestLidarCorrection) {

@@ -129,12 +129,12 @@
 │   │   ├── include/diesel/localization_ros/
 │   │   │   ├── adapters.hpp           点云/里程计/外部位姿校验与转换
 │   │   │   ├── conversion.hpp         ROS ↔ core/map 类型转换
-│   │   │   ├── localization_node.hpp  主节点、输入配对、切源边界、运动窗口、弱方向预算、恢复观察与逐帧诊断
+│   │   │   ├── localization_node.hpp  主节点、输入配对、切源边界、运动窗口、配准与里程计分段残差、弱方向预算、恢复观察与逐帧诊断
 │   │   │   └── map_server_node.hpp    地图服务节点
 │   │   ├── src/
 │   │   │   ├── adapters.cpp                  ROS 输入头、点云布局/字节序与位姿校验转换
 │   │   │   ├── conversion.cpp
-│   │   │   ├── localization_node.cpp  输入时序、位姿源仲裁、配准与校正发布
+│   │   │   ├── localization_node.cpp  输入时序、人工种子配对等待、位姿源仲裁、配准与校正发布、外推不确定性
 │   │   │   ├── localization_node_main.cpp  localization_node 可执行入口
 │   │   │   ├── map_server_node.cpp    地图服务节点，启动日志记录配置来源
 │   │   │   └── map_server_node_main.cpp    map_server_node 可执行入口

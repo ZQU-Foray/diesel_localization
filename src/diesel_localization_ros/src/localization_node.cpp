@@ -800,6 +800,8 @@ void LocalizationNode::record_tf_failure(std::string& route_error, const std::st
         cloud_tf_failure_stamp_ns_ = query_stamp_ns;
     }
     ++tf_fault_epoch_;
+    planar_trust_.clear_drift();
+    planar_trust_.agreement.chord.reset();
     // 不能让故障之前的配准在恢复之后提交，也不能跨故障累积启动预热。
     first_warmup_correction_.reset();
     planar_trust_.previous_constraint.reset();
@@ -1301,14 +1303,80 @@ bool LocalizationNode::weak_motion_exhausted_locked() const {
     return planar_trust_.budget_exhausted;
 }
 
+void LocalizationNode::update_drift_locked(const Eigen::Isometry3d& registered,
+                                           const Eigen::Isometry3d& odometry,
+                                           std::int64_t stamp_ns, double noise_m, bool qualified) {
+    auto& trust = planar_trust_;
+    auto& history = trust.drift_samples;
+    if (!qualified || !std::isfinite(noise_m) || noise_m <= 0.0) {
+        trust.clear_drift();
+        return;
+    }
+    // Do not count near-duplicate observations as separate drift evidence.
+    if (!history.empty()) {
+        const double gap = static_cast<double>(stamp_ns - history.back().stamp_ns) / 1e9;
+        if (gap < odometry_motion_window_sec_ / 8.0 || gap > odometry_motion_window_sec_) {
+            trust.clear_drift();
+        }
+    }
+    history.push_back({stamp_ns, registered.translation().head<2>(),
+                       odometry.translation().head<2>(),
+                       diesel::localization::yaw_of(registered) - diesel::localization::yaw_of(odometry),
+                       noise_m});
+    // Three increments: a single faulty pose can contaminate both adjacent
+    // increments, but cannot account for a third one. Never predict past data.
+    constexpr std::size_t kIntervals = 3;
+    trust.drift_rate_map_mps.setZero();
+    if (history.size() <= kIntervals) {
+        return;
+    }
+    if (history.size() > kIntervals + 1) {
+        history.pop_front();
+    }
+    const double span = static_cast<double>(stamp_ns - history.front().stamp_ns) / 1e9;
+    if (span > odometry_motion_window_sec_) {
+        return;
+    }
+    std::array<Eigen::Vector2d, kIntervals> errors;
+    Eigen::Vector2d drift = Eigen::Vector2d::Zero();
+    for (std::size_t i = 0; i < kIntervals; ++i) {
+        const auto& a = history[i];
+        const auto& b = history[i + 1];
+        errors[i] = (b.map_xy - a.map_xy) -
+                    Eigen::Rotation2Dd(a.map_from_odom_yaw) * (b.odom_xy - a.odom_xy);
+        drift += errors[i];
+    }
+    const double floor = std::max(odometry_motion_config_.translation_slack_m,
+                                  std::hypot(history.front().noise_m, noise_m));
+    if (!drift.allFinite() || drift.norm() <= floor) {
+        return;
+    }
+    const Eigen::Vector2d axis = drift.normalized();
+    double rate = drift.norm() / span;
+    for (std::size_t i = 0; i < kIntervals; ++i) {
+        const double along = errors[i].dot(axis);
+        // Reuse D104's directional agreement. The slowest supported rate
+        // prevents one large correction from setting the uncertainty scale.
+        if (along <= 0.0 || along < 0.5 * errors[i].norm()) {
+            return;
+        }
+        const double dt = static_cast<double>(history[i + 1].stamp_ns - history[i].stamp_ns) / 1e9;
+        rate = std::min(rate, along / dt);
+    }
+    if (rate * span > floor) {
+        trust.drift_rate_map_mps = rate * axis;
+    }
+}
+
 void LocalizationNode::assess_planar_odometry_agreement_locked(
     const Eigen::Isometry3d& registered, const Eigen::Isometry3d& odometry,
-    std::int64_t stamp_ns, bool qualified) {
+    std::int64_t stamp_ns, bool qualified, double residual_noise_m) {
     auto& agreement = planar_trust_.agreement;
     const auto& correction = trusted_correction_;
     const auto interval_sec = static_cast<double>(stamp_ns - correction.metadata.sample.stamp_ns) / 1e9;
     if (!qualified || !correction.odom_to_base || interval_sec <= 0.0 ||
         interval_sec > 2.0 * odometry_motion_window_sec_) {
+        agreement.chord.reset();
         agreement.opposing_stamp_ns = 0;
         agreement.agreeing_stamp_ns = 0;
         return;
@@ -1326,6 +1394,41 @@ void LocalizationNode::assess_planar_odometry_agreement_locked(
     const double distance = odometry_step.norm();
     const Eigen::Vector2d direction = distance > noise ? (odometry_step / distance).eval()
                                                        : Eigen::Vector2d::Zero().eval();
+    // D104: test signed drift over adjacent, non-overlapping intervals. A single
+    // bad shared endpoint enters the two increments with opposite signs.
+    auto& chord = agreement.chord;
+    if (!std::isfinite(residual_noise_m) || residual_noise_m <= 0.0) {
+        chord.reset();
+    } else if (agreement.conflict_axis.isZero(0.0)) {
+        const double elapsed = chord ? static_cast<double>(stamp_ns - chord->stamp_ns) / 1e9 : 0.0;
+        if (!chord || elapsed >= odometry_motion_window_sec_ / 2.0) {
+            const Eigen::Vector2d map_xy = registered.translation().head<2>();
+            const Eigen::Vector2d odom_xy = odometry.translation().head<2>();
+            Eigen::Vector2d residual = Eigen::Vector2d::Zero();
+            double limit = odometry_motion_config_.translation_slack_m;
+            if (chord && elapsed <= odometry_motion_window_sec_) {
+                residual = odom_xy - chord->odom_xy -
+                           Eigen::Rotation2Dd(-chord->map_from_odom_yaw) * (map_xy - chord->map_xy);
+                // Coarse surfaces can move the fit even when odometry is sound.
+                // Use both scans' robust residual scales as a noise floor, not a
+                // calibrated pose covariance. Test only the axis we would block.
+                limit = std::max(limit, std::hypot(chord->residual_noise_m, residual_noise_m));
+                const auto& previous = chord->previous_residual;
+                if (residual.norm() > limit && previous.norm() > chord->previous_limit_m &&
+                    residual.normalized().dot(previous.normalized()) >= 0.5) {
+                    const Eigen::Vector2d axis = (residual + previous).normalized();
+                    if (residual.dot(axis) > limit &&
+                        previous.dot(axis) > chord->previous_limit_m) {
+                        agreement.conflict_axis = axis;
+                    }
+                }
+            }
+            chord = PlanarTrust::MotionAgreement::Chord{
+                stamp_ns, map_xy, odom_xy,
+                diesel::localization::yaw_of(registered) - diesel::localization::yaw_of(odometry),
+                residual_noise_m, residual, limit};
+        }
+    }
     const double observed_step = geometry_step.dot(direction);
     if (distance > noise && observed_step <= 0.0 && distance - observed_step > noise) {
         const bool same_direction = direction.dot(agreement.previous_opposition) >= 0.5;
@@ -1379,6 +1482,7 @@ void LocalizationNode::clear_recovery_evidence_locked() {
 void LocalizationNode::mark_weak_geometry_exhausted_locked(std::int64_t stamp_ns) {
     if (!planar_trust_.budget_exhausted) {
         planar_trust_.budget_exhausted = true;
+        planar_trust_.clear_drift();
         weak_exhausted_ns_ = stamp_ns;
         spatial_verification_.reset();
         clear_recovery_evidence_locked();
@@ -2100,6 +2204,7 @@ void LocalizationNode::record_registration_attempt_locked(
 }
 
 void LocalizationNode::reject_registration_locked(const char* reason) {
+    planar_trust_.clear_drift();
     clear_recovery_evidence_locked();
     spatial_verification_.reset();
     planar_trust_.previous_constraint.reset();
@@ -2421,6 +2526,8 @@ void LocalizationNode::on_align_timer() {
         const bool insufficient_return_points =
             ordinary_lidar_return && source_size < health_config_.min_source_points;
         if (insufficient_backend_points || insufficient_return_points) {
+            planar_trust_.clear_drift();
+            planar_trust_.agreement.chord.reset();
             // D94：只更新健康状态，保留已接纳校正及待用的人工初值。
             if (insufficient_backend_points) {
                 RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
@@ -2833,7 +2940,8 @@ void LocalizationNode::on_align_timer() {
         health_.ever_ok() && observability_ratio_threshold_ > 0.0) {
         assess_planar_odometry_agreement_locked(result.transform, odom_to_base_at_cloud, stamp_ns,
                                                 !rejection && lidar_health_allows_recovery &&
-                                                    qualifies_independent);
+                                                    qualifies_independent,
+                                                observability.residual_noise_m);
     }
     if (!rejection && observability_enabled && !recovering && lidar_health_allows_recovery) {
         if (!health_.ever_ok() && !warmup_quality_ok) {
@@ -2901,9 +3009,9 @@ void LocalizationNode::on_align_timer() {
                 return;
             }
         } else {
-            const auto agreement = planar_trust_.agreement;
-            planar_trust_ = {};
-            planar_trust_.agreement = agreement;
+            PlanarTrust recovered{};
+            recovered.agreement = planar_trust_.agreement;
+            planar_trust_ = std::move(recovered);
             planar_trust_.checkpoint = odom_to_base_at_cloud;
             planar_trust_.checkpoint_ns = stamp_ns;
             planar_trust_.last_motion_ns = stamp_ns;
@@ -3044,6 +3152,9 @@ void LocalizationNode::on_align_timer() {
             metadata.unobservable_fraction = observability.unobservable_axis_fractions();
         }
         trust_refreshed = trust_refreshed && planar_trust_.agreement.conflict_axis.isZero(0.0);
+        update_drift_locked(result.transform, odom_to_base_at_cloud, stamp_ns,
+                            observability.residual_noise_m,
+                            trust_refreshed && qualifies_independent && !recovering);
         const std::int64_t independent_stamp =
             trust_refreshed ? stamp_ns : trusted_correction_.independent_stamp_ns;
         const auto independent_anchor = trust_refreshed
@@ -3234,6 +3345,9 @@ void LocalizationNode::publish_state() {
             startup_wait = "waiting for odometry";
         } else if (!lidar_available) {
             startup_wait = "waiting for point cloud";
+        } else if (pending_relocalization_ && !pending_relocalization_->anchored) {
+            // Fresh pairs after the request cannot supply its missing lower odometry bracket.
+            startup_wait = "waiting for odometry at relocalization request";
         }
     }
     std::string prerequisite_reason;
@@ -3385,8 +3499,22 @@ void LocalizationNode::publish_state() {
     if (!diesel::localization::is_finite(pose.transform)) {
         pose.transform.setIdentity();
     }
-    state_pub_->publish(
-        to_msg_state(status, pose, output.source, now_ns, uncertainty, output.pose_valid));
+    auto message = to_msg_state(status, pose, output.source, now_ns, uncertainty, output.pose_valid);
+    // D105: model only the extrapolated part of this published pose. A delayed
+    // clock tick without another odometry sample cannot add another increment.
+    if (uncertainty.has_registration_quality && status.state == diesel::localization::HealthState::kOk &&
+        output.pose_stamp_ns > output.correction_stamp_ns &&
+        !planar_trust_.drift_rate_map_mps.isZero(0.0)) {
+        const double dt = static_cast<double>(output.pose_stamp_ns - output.correction_stamp_ns) / 1e9;
+        const Eigen::Vector2d extra = dt * planar_trust_.drift_rate_map_mps;
+        auto& covariance = message.pose.covariance;
+        const double variance = covariance[0] + covariance[7];
+        covariance[0] += extra.x() * extra.x();
+        covariance[7] += extra.y() * extra.y();
+        // Ratio of pre/post planar RMS uncertainty; this is not a probability.
+        message.confidence *= std::sqrt(variance / (covariance[0] + covariance[7]));
+    }
+    state_pub_->publish(message);
     last_state_published_ros_ns_ = now_ns;
     last_state_published_steady_ns_ = steady_now_ns();
     last_state_pose_measurement_ns_ = output.pose_valid ? output.pose_stamp_ns : 0;
@@ -3645,6 +3773,11 @@ void LocalizationNode::on_relocalize(
         // 清除上一代滤波历史。临时估计不参与配准/TF；同戳锚定时重新硬切到真实初始校正。
         pose_filter_.reset(correction);
         match_relocalization_locked();
+        if (!pending_relocalization_->anchored &&
+            policy_ != diesel::localization::PoseSourcePolicy::kExternal) {
+            // Count ROS time from acceptance even if the next state callback is delayed.
+            health_status_ = health_.wait_for_startup(health_status_.reason, now_ns);
+        }
     }
     response->accepted = true;
     response->message = "已接受初始位姿，等待请求同戳里程计及请求后点云";
