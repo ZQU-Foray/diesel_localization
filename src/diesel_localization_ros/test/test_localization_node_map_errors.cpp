@@ -1,9 +1,9 @@
 // Copyright 2026 ZQU-Foray
 //
-// 节点级测试：地图不可用时「一帧 TF 都不发」（审计 L2 / decision.md D36）。
+// 节点级测试：地图故障的状态和 TF 闸门，以及 GICP 故障与外部位姿的隔离。
 // 父提交上 `load_map()` 只打一行 ERROR 就 return，健康状态停在 `INITIALIZING`，
 // 而 `publish_tf()` 的闸门只挡 `LOST`，于是没有地图的节点照样以 20 Hz 广播单位阵
-// `map → odom`。三条用例分别覆盖三种地图失败成因，断言完全一致：
+// `map → odom`。各类地图失败沿用一致的断言（审计 L2 / decision.md D36）：
 // state 转 `LOST`、`pose_valid == false`、`reason` 以 `map unavailable:` 开头、
 // `/tf` 上没有任何 `map → odom`（既看节点自己的计数，也看订阅侧的 TF 树）。
 
@@ -57,7 +57,7 @@ std::string oversized_point_count_pcd() {
            "0 0 0\n";
 }
 
-/// 地图不可用时的共同断言。`fragment` 用来钉住「哪一种成因」，避免三条用例互相顶替。
+/// 地图不可用时的共同断言。`fragment` 用来区分不同成因。
 void expect_map_unavailable(NodeHarness& harness, const std::string& fragment) {
     // 必须先让里程计在流：`publish_tf()` 还有 `!has_odom_` 这道前置 return，
     // 不给里程计时父提交也发不出 TF，用例就测不到闸门本身。
@@ -103,6 +103,76 @@ TEST(LocalizationNodeMapErrors, OversizedPointCountSendsNoTransform) {
     map.rewrite_pcd(oversized_point_count_pcd());
     NodeHarness harness({rclcpp::Parameter("map_manifest", map.manifest_path())}, milliseconds(5));
     expect_map_unavailable(harness, "上限");
+}
+
+TEST(LocalizationNodeMapErrors, InvalidGicpKPreservesExplicitExternalPose) {
+    TempMapDir map;
+    NodeHarness harness({rclcpp::Parameter("map_manifest", map.manifest_path()),
+                         rclcpp::Parameter("pose_source", "external"),
+                         rclcpp::Parameter("gicp_k_correspondences", 2)},
+                        milliseconds(0), 2, false, nullptr, "", true);
+    harness.drive(milliseconds(800), milliseconds(20),
+                  [&](std::int64_t) { harness.publish_external_pose(5.0, 0.0); });
+    const auto state = harness.last_state();
+    EXPECT_EQ(state.state, LocalizationState::STATE_OK) << state.reason;
+    EXPECT_EQ(state.source, LocalizationState::SOURCE_EXTERNAL_ODOM);
+    EXPECT_TRUE(state.pose_valid);
+    EXPECT_NEAR(state.x, 5.0, 1e-6);
+    EXPECT_EQ(harness.diagnostics().tf_published, 0U);
+}
+
+TEST(LocalizationNodeMapErrors, InvalidGicpKAllowsAutoExternalWithMatchedOdometry) {
+    TempMapDir map(make_pcd_text(40));
+    const bool uses_gicp = diesel::localization_map::make_aligner({})->minimum_input_points() != 0;
+    NodeHarness harness({rclcpp::Parameter("map_manifest", map.manifest_path()),
+                         rclcpp::Parameter("gicp_k_correspondences", 2),
+                         rclcpp::Parameter("align_rate_hz", 20.0)},
+                        milliseconds(0), 2, false, nullptr, "", true);
+    harness.drive(milliseconds(800), milliseconds(20), [&](std::int64_t) {
+        const auto stamp = harness.spy().now();
+        harness.publish_odom_at(1.0, 0.0, stamp);
+        harness.publish_cloud_at(40, stamp);
+    });
+    if (uses_gicp) {
+        EXPECT_FALSE(harness.last_state().pose_valid);
+        EXPECT_EQ(harness.diagnostics().align_runs, 0U);
+        EXPECT_EQ(harness.diagnostics().tf_published, 0U);
+    } else {
+        EXPECT_GT(harness.diagnostics().align_runs, 0U);
+    }
+
+    harness.drive(milliseconds(800), milliseconds(20), [&](std::int64_t) {
+        const auto stamp = harness.spy().now();
+        harness.publish_odom_at(1.0, 0.0, stamp);
+        harness.publish_cloud_at(40, stamp);
+        harness.publish_external_pose_at(5.0, 0.0, stamp);
+    });
+    const auto state = harness.last_state();
+    if (uses_gicp) {
+        EXPECT_EQ(state.state, LocalizationState::STATE_OK) << state.reason;
+        EXPECT_EQ(state.source, LocalizationState::SOURCE_EXTERNAL_ODOM);
+        EXPECT_TRUE(state.pose_valid);
+        EXPECT_NEAR(state.x, 5.0, 1e-6);
+        EXPECT_EQ(harness.diagnostics().align_runs, 0U);
+        geometry_msgs::msg::TransformStamped transform;
+        ASSERT_TRUE(harness.lookup_map_to_odom(&transform));
+        EXPECT_NEAR(transform.transform.translation.x, 4.0, 1e-6);
+    } else {
+        EXPECT_EQ(state.source, LocalizationState::SOURCE_SENTRY_LIDAR);
+        EXPECT_GT(harness.diagnostics().align_runs, 0U);
+    }
+}
+
+TEST(LocalizationNodeMapErrors, InvalidGicpKDoesNotHideCorruptMap) {
+    TempMapDir map;
+    map.tamper_pcd(make_pcd_text(4));
+    NodeHarness harness({rclcpp::Parameter("map_manifest", map.manifest_path()),
+                         rclcpp::Parameter("gicp_k_correspondences", 2)},
+                        milliseconds(0), 2, false, nullptr, "", true);
+    harness.drive(milliseconds(800), milliseconds(20),
+                  [&](std::int64_t) { harness.publish_external_pose(5.0, 0.0); });
+    expect_map_unavailable(harness, "sha256");
+    EXPECT_EQ(harness.last_state().source, LocalizationState::SOURCE_UNKNOWN);
 }
 
 } // namespace

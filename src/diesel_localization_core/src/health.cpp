@@ -75,6 +75,22 @@ std::string odom_failure_reason(Timestamp now_ns, Timestamp last_odom_ns, double
 
 } // namespace
 
+PoseMotion pose_motion(const Eigen::Isometry3d& from, const Eigen::Isometry3d& to) {
+    return {(to.translation() - from.translation()).stableNorm(),
+            Eigen::Quaterniond(from.linear()).angularDistance(Eigen::Quaterniond(to.linear()))};
+}
+
+bool within_motion_bounds(const PoseMotion& motion, double elapsed_sec,
+                          const OdometryMotionConfig& config) {
+    return std::isfinite(elapsed_sec) && elapsed_sec >= 0.0 &&
+           std::isfinite(motion.translation_m) && motion.translation_m >= 0.0 &&
+           std::isfinite(motion.rotation_rad) && motion.rotation_rad >= 0.0 &&
+           motion.translation_m <=
+               config.max_linear_speed_mps * elapsed_sec + config.translation_slack_m &&
+           motion.rotation_rad <=
+               config.max_angular_speed_radps * elapsed_sec + config.rotation_slack_rad;
+}
+
 const char* to_string(HealthState state) {
     switch (state) {
     case HealthState::kInitializing:
@@ -194,20 +210,10 @@ namespace {
 
 /// 一帧样本的质量判据（decision.md D23）：只算结论、不改状态，
 /// 让「启动期自恢复」与「稳态判定」共用同一套阈值，改一处不会两边漂移（D57）。
-struct SampleQuality {
-    /// 样本是否带可测的配准质量。不带的只剩「新鲜」这一条判据（D38）。
-    bool quality_known{false};
-    bool points_ok{true};
-    bool observable_ok{true};
-    bool good{true};
-    bool degraded_ok{true};
-};
-
-SampleQuality evaluate_quality(const RegistrationSample& sample, const HealthConfig& config) {
-    SampleQuality quality;
-    quality.quality_known = sample.has_registration_quality;
-
-    if (!quality.quality_known) {
+RegistrationQuality evaluate_quality(const RegistrationSample& sample, const HealthConfig& config) {
+    RegistrationQuality quality;
+    if (!sample.has_registration_quality) {
+        // 外部位姿质量不可测，只判新鲜度（D38）。
         return quality;
     }
 
@@ -216,9 +222,8 @@ SampleQuality evaluate_quality(const RegistrationSample& sample, const HealthCon
     quality.points_ok =
         config.min_source_points == 0 || sample.source_points >= config.min_source_points;
     quality.observable_ok = sample.unobservable_count <= config.max_unobservable_dofs;
-    quality.good = sample.mean_residual_m <= config.ok_mean_residual_m &&
-                   sample.inlier_ratio >= config.ok_inlier_ratio && quality.points_ok &&
-                   quality.observable_ok;
+    quality.residual_ok = sample.mean_residual_m <= config.ok_mean_residual_m;
+    quality.inlier_ok = sample.inlier_ratio >= config.ok_inlier_ratio;
     quality.degraded_ok = sample.mean_residual_m <= config.degraded_mean_residual_m &&
                           sample.inlier_ratio >= config.degraded_inlier_ratio;
     return quality;
@@ -241,6 +246,18 @@ bool HealthMonitor::registration_timed_out(Timestamp now_ns) const {
 HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp now_ns,
                                    Timestamp last_odom_ns, double odom_backlog_sec,
                                    const OdometryTiming& timing, const char* invalid_reason) {
+    return update_with_quality(sample, now_ns, last_odom_ns, odom_backlog_sec, timing,
+                               invalid_reason, nullptr);
+}
+
+HealthStatus
+HealthMonitor::update_with_quality(const RegistrationSample& sample, Timestamp now_ns,
+                                   Timestamp last_odom_ns, double odom_backlog_sec,
+                                   const OdometryTiming& timing, const char* invalid_reason,
+                                   std::optional<RegistrationQuality>* assessed_quality) {
+    if (assessed_quality) {
+        assessed_quality->reset();
+    }
     if (start_ns_ == 0) {
         start_ns_ = now_ns;
         state_since_ns_ = now_ns;
@@ -270,6 +287,13 @@ HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp n
         return enter_lost("no valid registration", now_ns);
     }
 
+    const bool valid = sample.valid && sample.stamp_ns > 0;
+    const bool assess = valid && (state_ != HealthState::kLost || !ever_ok_);
+    const auto quality = assess ? evaluate_quality(sample, config_) : RegistrationQuality{};
+    if (assessed_quality && assess && sample.has_registration_quality) {
+        *assessed_quality = quality;
+    }
+
     // LOST 分两档（decision.md D57）：
     //   从未成功过 → 缺的是「还没跑起来」（TF 晚到、点云晚到、地图晚加载），
     //                连续 warmup_frames 帧合格配准就自恢复；
@@ -281,10 +305,7 @@ HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp n
             return snapshot(now_ns);
         }
 
-        const bool valid = sample.valid && sample.stamp_ns > 0;
-        const SampleQuality quality = evaluate_quality(sample, config_);
-
-        if (valid && quality.good) {
+        if (valid && quality.good()) {
             last_valid_ns_ = std::max(last_valid_ns_, sample.stamp_ns);
             last_valid_acceptance_ns_ = now_ns;
             ++good_frames_;
@@ -300,12 +321,10 @@ HealthStatus HealthMonitor::update(const RegistrationSample& sample, Timestamp n
         return snapshot(now_ns);
     }
 
-    const bool valid = sample.valid && sample.stamp_ns > 0;
     if (valid) {
         last_valid_ns_ = std::max(last_valid_ns_, sample.stamp_ns);
         last_valid_acceptance_ns_ = now_ns;
-        const SampleQuality quality = evaluate_quality(sample, config_);
-        const bool good = quality.good;
+        const bool good = quality.good();
 
         if (good) {
             ++good_frames_;

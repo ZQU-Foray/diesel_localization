@@ -2,6 +2,7 @@
 
 #include "diesel/localization/health.hpp"
 
+#include <cmath>
 #include <gtest/gtest.h>
 #include <limits>
 
@@ -28,6 +29,35 @@ HealthConfig test_config() {
     config.odom_timeout_sec = 0.5;
     config.degraded_hold_sec = 0.0;
     return config;
+}
+
+TEST(OdometryMotion, UsesThreeDimensionalTranslationAndShortestRotationAcrossWrap) {
+    const double radians_per_degree = std::acos(-1.0) / 180.0;
+    Eigen::Isometry3d from = Eigen::Isometry3d::Identity();
+    from.linear() =
+        Eigen::AngleAxisd(179.0 * radians_per_degree, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    Eigen::Isometry3d to = Eigen::Isometry3d::Identity();
+    to.linear() =
+        Eigen::AngleAxisd(-179.0 * radians_per_degree, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    // Reverse with a vertical component to exercise a tilted drive path.
+    to.translation() = Eigen::Vector3d(-0.03, 0.0, 0.04);
+    const auto motion = pose_motion(from, to);
+    EXPECT_NEAR(motion.translation_m, 0.05, 1e-12);
+    EXPECT_NEAR(motion.rotation_rad, 2.0 * radians_per_degree, 1e-12);
+    const OdometryMotionConfig bounds{1.0, 1.0, 0.0, 0.0}; // SI test limits for this sample.
+    EXPECT_TRUE(within_motion_bounds(motion, 0.1, bounds));
+    EXPECT_FALSE(within_motion_bounds(motion, -0.1, bounds));
+}
+
+TEST(OdometryMotion, RejectsCapturedStepAndNonFiniteMotion) {
+    // Default physical envelope for the RMUL sentry is documented in README.
+    const OdometryMotionConfig config{2.5, 12.6, 0.05, 0.12};
+    // Issue #31 synthetic lateral step and captured 4.812–4.911 s translation.
+    EXPECT_FALSE(within_motion_bounds(PoseMotion{3.185, 0.0}, 0.1, config));
+    EXPECT_FALSE(within_motion_bounds(PoseMotion{0.3161, 0.0}, 0.099, config));
+    EXPECT_TRUE(within_motion_bounds(PoseMotion{0.3161, 0.0}, 0.2, config));
+    EXPECT_FALSE(within_motion_bounds(PoseMotion{0.0, std::numeric_limits<double>::quiet_NaN()},
+                                      0.1, config));
 }
 
 TEST(HealthMonitor, WarmsUpThenStaysOk) {

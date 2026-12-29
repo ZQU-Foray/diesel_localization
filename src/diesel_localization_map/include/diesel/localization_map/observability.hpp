@@ -97,6 +97,15 @@ struct ObservabilityReport {
     std::array<bool, kDofCount> observable{};
     /// 不可观方向个数，等于 `observable` 中 false 的个数。
     int unobservable_count{static_cast<int>(kDofCount)};
+    /// Origin and equivalent metres per radian for the vehicle-centred analysis.
+    Eigen::Vector3d reference_point{Eigen::Vector3d::Zero()};
+    double rotation_reference_m{1.0};
+    /// Per-feature displacement uncertainty from spatially balanced point-plane support.
+    Eigen::Matrix<double, kDofCount, 1> supported_sigma_m{
+        Eigen::Matrix<double, kDofCount, 1>::Constant(kAbsentSupport)};
+    std::array<std::size_t, kDofCount> supporting_regions{};
+    double residual_noise_m{0.0};
+    static constexpr double kAbsentSupport = 1e12;
 
     /// 是否退化：只要有一个方向不可观就算退化（是否因此降级由健康状态机决定）。
     bool degenerate() const { return unobservable_count > 0; }
@@ -105,6 +114,44 @@ struct ObservabilityReport {
     /// 特征方向按特征值排列，不能将 observable[i] 直接当作第 i 个坐标轴的掩码。
     std::array<double, kDofCount> unobservable_axis_fractions() const;
 };
+
+/// Decompose one point-plane metric centred on the registered base, with rotational
+/// motion expressed in equivalent metres. Optional spatial support measures the strength
+/// of each eigenmode after downweighting neighbouring returns on the same patch.
+ObservabilityReport
+analyze_vehicle_observability(const PointCloud& source, const Eigen::Isometry3d& registered,
+                              const PointCloudIndex& index, const NormalCache& normals,
+                              double correspondence_distance_m, double eigenvalue_ratio_threshold,
+                              double rotation_reference_m, bool assess_spatial_support);
+
+/// Update the observable mask after validating additional eigenmodes against independent evidence.
+void set_observable_modes(ObservabilityReport& report, std::array<bool, kDofCount> modes);
+
+/// Effective weak subspace on vehicle forward, lateral and heading directions.
+/// The three projected axes can individually look usable while a linear combination is weak.
+struct PlanarObservability {
+    Eigen::Matrix3d weak{Eigen::Matrix3d::Identity()};
+    Eigen::Vector3d constrained_fraction{Eigen::Vector3d::Zero()};
+    double minimum_fraction{0.0};
+};
+
+/// Recenter the six-dimensional information at the vehicle, normalize the rotation lever scale,
+/// and restrict its weak eigenspace to the vehicle's planar directions.
+/// `heading_reference_m` expresses heading perturbations in a common scale (m/rad) across frames.
+PlanarObservability
+planar_observability(const ObservabilityReport& report, const Eigen::Isometry3d& map_to_base,
+                     const Eigen::Vector3d& lever_origin, double eigenvalue_ratio_threshold,
+                     double minimum_constraint_fraction, double heading_reference_m = 1.0);
+
+/// Restrict exactly the vehicle-centred feature mask used by correction projection.
+PlanarObservability planar_observability(const ObservabilityReport& report,
+                                         const Eigen::Isometry3d& map_to_base,
+                                         double minimum_constraint_fraction);
+
+/// Mark a direction whose measured innovation was materially removed by correction projection.
+/// The finite nonzero direction uses the same vehicle axes and common metre scale as `weak`.
+void include_unapplied_planar_direction(PlanarObservability& geometry,
+                                        const Eigen::Vector3d& direction);
 
 /// 条件数上限的哨兵值：最小特征值为 0（即某个方向完全没有约束）时用它代替 inf，
 /// 免得下游拿 inf 做比较得到 NaN。
@@ -154,6 +201,11 @@ Eigen::Isometry3d project_registration_correction(const Eigen::Isometry3d& guess
                                                   const Eigen::Isometry3d& registered,
                                                   const ObservabilityReport& report,
                                                   const Eigen::Vector3d& lever_origin);
+
+/// Project a same-stamp guess-to-registered correction in the report's vehicle-centred metric.
+Eigen::Isometry3d project_registration_correction(const Eigen::Isometry3d& guess,
+                                                  const Eigen::Isometry3d& registered,
+                                                  const ObservabilityReport& report);
 
 } // namespace diesel::localization_map
 

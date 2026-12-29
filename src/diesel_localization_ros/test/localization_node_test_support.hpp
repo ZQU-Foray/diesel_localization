@@ -80,10 +80,10 @@ class TempMapDir {
         const auto suffix = std::chrono::steady_clock::now().time_since_epoch().count();
         path_ = fs::temp_directory_path() / ("diesel_localization_test_" + std::to_string(suffix));
         fs::create_directories(path_);
-        // 2x2 灰度图：只要求尺寸与 manifest 一致，聚类不使用栅格。
+        // 1 m/pixel 灰度图：覆盖节点测试的正负坐标和显式重定位种子。
         std::ofstream grid(path_ / "map.pgm", std::ios::binary);
-        grid << "P5\n2 2\n255\n";
-        const std::vector<unsigned char> pixels{255, 255, 255, 255};
+        grid << "P5\n" << kGridCells << ' ' << kGridCells << "\n255\n";
+        const std::vector<unsigned char> pixels(kGridCells * kGridCells, 255);
         grid.write(reinterpret_cast<const char*>(pixels.data()),
                    static_cast<std::streamsize>(pixels.size()));
         grid.close();
@@ -107,6 +107,8 @@ class TempMapDir {
     void tamper_pcd(const std::string& pcd_text) { write_file(path_ / "map.pcd", pcd_text); }
 
   private:
+    static constexpr std::size_t kGridCells = 32;
+
     static void write_file(const fs::path& path, const std::string& content) {
         std::ofstream out(path, std::ios::binary);
         out.write(content.data(), static_cast<std::streamsize>(content.size()));
@@ -119,10 +121,12 @@ class TempMapDir {
         const std::string grid_sha = sha256_file(path_ / "map.pgm", &error);
         std::string manifest = "version: 2027_3v3_test\n"
                                "frame_id: map\n"
-                               "origin: [0.0, 0.0, 0.0]\n"
-                               "resolution: 0.5\n"
-                               "width: 2\n"
-                               "height: 2\n"
+                               "origin: [-16.0, -16.0, 0.0]\n"
+                               "resolution: 1.0\n"
+                               "width: " +
+                               std::to_string(kGridCells) +
+                               "\nheight: " + std::to_string(kGridCells) +
+                               "\n"
                                "pcd_file: map.pcd\n"
                                "grid_file: map.pgm\n"
                                "pcd_sha256: " +

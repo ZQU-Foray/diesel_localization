@@ -104,10 +104,11 @@ if(BUILD_TESTING)
     diesel_add_test(test_conversion test/test_conversion.cpp)
 
     # 节点级测试自带 main（要先 rclcpp::init 再跑 gtest），不能用 diesel_add_test。
+    # 保留完整 ROS 定时器回归的执行余量，Issue #31 新增用例使 Humble 双档超过 180 秒。
     ament_add_gtest(
         test_localization_node test/test_localization_node.cpp
         SKIP_LINKING_MAIN_LIBRARIES
-        TIMEOUT 180
+        TIMEOUT 300
     )
     target_link_libraries(test_localization_node ${PROJECT_NAME}_lib)
     ament_target_dependencies(test_localization_node rosgraph_msgs)

@@ -8,6 +8,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+
 namespace diesel::localization_map {
 namespace {
 
@@ -198,6 +200,79 @@ TEST(Observability, SingleWallRejectsTangentialTranslation) {
 
     EXPECT_GT(report.unobservable_count, 0);
     EXPECT_TRUE(report.degenerate());
+}
+
+TEST(Observability, PlanarMotionBudgetDistinguishesWallNormalFromTangentAtRobotHeading) {
+    const PointCloud wall = make_wall();
+    const NormalCache normals(wall, 0.3, 6);
+    const PointCloudIndex index(wall, 0.5);
+    const Eigen::Vector3d lever = Eigen::Vector3d::Zero();
+    const auto report =
+        analyze_observability(wall, Eigen::Isometry3d::Identity(), index, normals, 0.5, kThreshold);
+    ASSERT_GT(report.inlier_count, 1000U);
+    constexpr double kPlanarConstraint = 0.5;
+    const auto aligned = planar_observability(report, Eigen::Isometry3d::Identity(), lever,
+                                              kThreshold, kPlanarConstraint);
+    EXPECT_GT(aligned.constrained_fraction.x(), 0.95);
+    EXPECT_LT(aligned.constrained_fraction.y(), 0.05);
+    EXPECT_LT((aligned.weak * Eigen::Vector3d::UnitX()).norm(), 0.05);
+    EXPECT_GT((aligned.weak * Eigen::Vector3d::UnitY()).norm(), 0.95);
+
+    Eigen::Isometry3d facing_along_wall = Eigen::Isometry3d::Identity();
+    const double right_angle = std::acos(0.0);
+    facing_along_wall.linear() =
+        Eigen::AngleAxisd(right_angle, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    const auto rotated =
+        planar_observability(report, facing_along_wall, lever, kThreshold, kPlanarConstraint);
+    EXPECT_LT(rotated.constrained_fraction.x(), 0.05);
+    EXPECT_GT(rotated.constrained_fraction.y(), 0.95);
+    EXPECT_GT((rotated.weak * Eigen::Vector3d::UnitX()).norm(), 0.95);
+    EXPECT_LT((rotated.weak * Eigen::Vector3d::UnitY()).norm(), 0.05);
+    EXPECT_LT(rotated.minimum_fraction, kPlanarConstraint);
+}
+
+TEST(Observability, PlanarMixedModeKeepsItsPhysicalDirectionAcrossHeadingScales) {
+    // A null mode that combines 1 m of x displacement and 1 rad of yaw.
+    Eigen::Matrix<double, kDofCount, 1> null_mode;
+    null_mode << 1.0, 0.0, 0.0, 0.0, 0.0, 1.0;
+    null_mode.normalize();
+    ObservabilityReport report;
+    report.information.setIdentity();
+    report.information.noalias() -= null_mode * null_mode.transpose();
+    const auto base = Eigen::Isometry3d::Identity();
+    for (double scale : {0.5, 1.0, 2.0}) {
+        SCOPED_TRACE(scale);
+        const auto planar =
+            planar_observability(report, base, Eigen::Vector3d::Zero(), kThreshold, 0.5, scale);
+        const auto weak = Eigen::Vector3d(1.0, 0.0, scale).normalized();
+        const auto perpendicular = Eigen::Vector3d(scale, 0.0, -1.0).normalized();
+        EXPECT_LT((planar.weak * weak - weak).norm(), 1e-8);
+        EXPECT_LT((planar.weak * perpendicular).norm(), 1e-8);
+        EXPECT_LT((planar.weak * Eigen::Vector3d::UnitY()).norm(), 1e-8);
+        EXPECT_NEAR(planar.minimum_fraction, 0.0, 1e-8);
+    }
+}
+
+TEST(Observability, UnappliedPlanarInnovationCannotRetainStrongEvidenceInThatDirection) {
+    PlanarObservability geometry;
+    geometry.weak.setZero();
+    geometry.constrained_fraction.setOnes();
+    geometry.minimum_fraction = 1.0;
+
+    // 20 cm of an admitted raw correction disappears in D62 projection even
+    // though the independent planar eigensystem initially classifies x as strong.
+    include_unapplied_planar_direction(geometry, Eigen::Vector3d(0.20, 0.0, 0.0));
+    EXPECT_EQ(geometry.minimum_fraction, 0.0);
+    EXPECT_TRUE(geometry.constrained_fraction.isApprox(Eigen::Vector3d(0.0, 1.0, 1.0)));
+    EXPECT_TRUE((geometry.weak * Eigen::Vector3d::UnitX()).isApprox(Eigen::Vector3d::UnitX()));
+
+    include_unapplied_planar_direction(geometry, Eigen::Vector3d(0.1, 0.1, 0.0));
+    EXPECT_TRUE(geometry.constrained_fraction.isApprox(Eigen::Vector3d(0.0, 0.0, 1.0)));
+    EXPECT_TRUE((geometry.weak * Eigen::Vector3d::UnitY()).isApprox(Eigen::Vector3d::UnitY()));
+    EXPECT_TRUE((geometry.weak * geometry.weak).isApprox(geometry.weak));
+    const auto both_weak = geometry.weak;
+    include_unapplied_planar_direction(geometry, Eigen::Vector3d(-0.1, 0.1, 0.0));
+    EXPECT_TRUE(geometry.weak.isApprox(both_weak));
 }
 
 TEST(Observability, GroundOnlyRejectsPlanarTranslation) {
@@ -449,6 +524,86 @@ TEST(Observability, D3RotatedWallWeakFractionsFollowPhysicalAxes) {
     std::printf("D3_ROTATED fractions=%.6f,%.6f,%.6f,%.6f,%.6f,%.6f tangent=%.6f normal=%.6f\n",
                 fraction[0], fraction[1], fraction[2], fraction[3], fraction[4], fraction[5],
                 tangent.norm(), normal.norm());
+}
+
+PointCloud separated_corridor_planes() {
+    // Keep normal-estimation neighbourhoods on each plane. A floor/wall
+    // intersection would otherwise add a third surface orientation in this fixture.
+    const auto x = Eigen::Vector3f::UnitX();
+    const auto y = Eigen::Vector3f::UnitY();
+    const auto z = Eigen::Vector3f::UnitZ();
+    auto corridor = make_plane({-2.0F, -3.0F, -2.0F}, x, z, 21, 0.2F);
+    merge(corridor, make_plane({-2.0F, 3.0F, -2.0F}, x, z, 21, 0.2F));
+    merge(corridor, make_plane({-2.0F, -2.0F, 0.0F}, x, y, 21, 0.2F));
+    return corridor;
+}
+
+TEST(Observability, VehicleMetricKeepsCorrectionAndWeakModesUnderMapOriginChange) {
+    const auto corridor = separated_corridor_planes();
+    Eigen::Isometry3d aligned = Eigen::Isometry3d::Identity();
+    aligned.translation() = Eigen::Vector3d(0.0, 0.0, 0.45);
+    Eigen::Isometry3d guess = aligned;
+    guess.translation() += Eigen::Vector3d(-0.20, -0.12, 0.0);
+    guess.linear() = Eigen::AngleAxisd(-0.06, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    const auto source = observed_from(corridor, aligned);
+    constexpr double kReferenceRadiusM = 1.5;
+    constexpr double kMinimumPlanarFraction = 0.5;
+    Eigen::Isometry3d far_frame = Eigen::Isometry3d::Identity();
+    far_frame.linear() = Eigen::AngleAxisd(0.37, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    // The large translation exposes any accidental map-origin rotation lever.
+    far_frame.translation() = Eigen::Vector3d(42.0, -37.0, 8.0);
+
+    Eigen::Isometry3d projected_near;
+    PlanarObservability near_planar;
+    bool first_frame = true;
+    for (const auto& frame : {Eigen::Isometry3d::Identity(), far_frame}) {
+        PointCloud target;
+        for (const auto& point : corridor.points) {
+            target.points.push_back((frame * point.cast<double>()).cast<float>());
+        }
+        const PointCloudIndex index(target, 0.5);
+        const NormalCache normals(target, 0.4, 6);
+        const Eigen::Isometry3d report_pose = frame * aligned;
+        const auto report = analyze_vehicle_observability(source, report_pose, index, normals, 0.5,
+                                                          kThreshold, kReferenceRadiusM, true);
+        ASSERT_GT(report.inlier_count, 1000U);
+        EXPECT_TRUE(report.reference_point.isApprox(report_pose.translation(), 1e-12));
+        EXPECT_DOUBLE_EQ(report.rotation_reference_m, kReferenceRadiusM);
+        const auto planar = planar_observability(report, report_pose, kMinimumPlanarFraction);
+        EXPECT_LT(planar.constrained_fraction.x(), 0.05);
+        EXPECT_GT(planar.constrained_fraction.y(), 0.95);
+        EXPECT_GT(planar.constrained_fraction.z(), 0.95);
+        const Eigen::Isometry3d projected =
+            frame.inverse() * project_registration_correction(frame * guess, report_pose, report);
+        // A tangential perturbation is lost, while wall-normal and yaw corrections survive.
+        EXPECT_NEAR(projected.translation().x(), guess.translation().x(), 0.01);
+        EXPECT_NEAR(projected.translation().y(), aligned.translation().y(), 0.01);
+        EXPECT_LT(Eigen::AngleAxisd(projected.linear()).angle(), 0.01);
+        if (first_frame) {
+            projected_near = projected;
+            near_planar = planar;
+            first_frame = false;
+        } else {
+            EXPECT_TRUE(projected.matrix().isApprox(projected_near.matrix(), 0.002));
+            EXPECT_TRUE(planar.weak.isApprox(near_planar.weak, 0.002));
+        }
+    }
+}
+
+TEST(Observability, NullCorridorDirectionHasNoSpatialSupport) {
+    const auto corridor = separated_corridor_planes();
+    const PointCloudIndex index(corridor, 0.5);
+    const NormalCache normals(corridor, 0.4, 6);
+    const Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+    const auto report =
+        analyze_vehicle_observability(corridor, pose, index, normals, 0.5, kThreshold, 1.0, true);
+    ASSERT_GT(report.inlier_count, 1000U);
+    Eigen::Index motion_along_corridor = 0;
+    report.eigenvectors.row(0).cwiseAbs().maxCoeff(&motion_along_corridor);
+    EXPECT_GT(std::abs(report.eigenvectors(0, motion_along_corridor)), 0.99);
+    EXPECT_FALSE(report.observable[motion_along_corridor]);
+    EXPECT_EQ(report.supporting_regions[motion_along_corridor], 0U);
+    EXPECT_EQ(report.supported_sigma_m(motion_along_corridor), ObservabilityReport::kAbsentSupport);
 }
 
 TEST(Observability, D3LongCorridorRejectsFalseCorrectionWithoutLosingTravel) {
