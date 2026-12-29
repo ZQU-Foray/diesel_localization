@@ -8,14 +8,18 @@ from pathlib import Path
 
 import yaml
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction, TimerAction
+from launch.actions import (
+    DeclareLaunchArgument,
+    ExecuteProcess,
+    OpaqueFunction,
+    TimerAction,
+)
 from launch.conditions import IfCondition
 from launch.logging import get_logger
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
-
 
 # EX_CONFIG (sysexits.h)，与 localization_node_main.cpp 的入口约定一致。
 _CONFIG_ERROR_EXIT = 78
@@ -47,7 +51,9 @@ def _supervise_localization():
         if delay is None:
             logger.error(f"定位进程重启次数已用尽（退出码 {event.returncode}）")
             return None
-        logger.warning(f"定位进程意外退出（退出码 {event.returncode}），{delay:.0f} 秒后重启")
+        logger.warning(
+            f"定位进程意外退出（退出码 {event.returncode}），{delay:.0f} 秒后重启"
+        )
         # Humble 的 respawn 无次数上限。沿用已展开的命令，保留外层命名空间、重映射和参数。
         retry = ExecuteProcess(
             cmd=event.cmd,
@@ -95,7 +101,9 @@ def _launch_nodes(context):
         "gicp_k_correspondences" in localization_params
         and type(localization_params["gicp_k_correspondences"]) is not int
     ):
-        raise TypeError(f"{path}: diesel_localization.gicp_k_correspondences 必须是整数")
+        raise TypeError(
+            f"{path}: diesel_localization.gicp_k_correspondences 必须是整数"
+        )
 
     nodes = []
     if IfCondition(LaunchConfiguration("start_map_server")).evaluate(context):
@@ -105,7 +113,10 @@ def _launch_nodes(context):
                 executable="map_server_node",
                 name="diesel_map_server",
                 output="screen",
-                parameters=[_node_parameters(config, path, "diesel_map_server"), overrides],
+                parameters=[
+                    _node_parameters(config, path, "diesel_map_server"),
+                    overrides,
+                ],
             )
         )
 

@@ -189,11 +189,16 @@ class LocalizationLaunchTest(unittest.TestCase):
                         f"config_name:={config_path}",
                         "start_map_server:=false",
                     )
-                    self.assertEqual(output.count("process started with pid"), 1, output)
+                    self.assertEqual(
+                        output.count("process started with pid"), 1, output
+                    )
                     self.assertIn("退出码 78", output)
                     self.assertIn("odom_parent_alias", output)
                     self.assertNotIn("秒后重启", output)
-                    print(f"ISSUE31_ALIAS alias={alias} starts=1 configured_exit=78", flush=True)
+                    print(
+                        f"ISSUE31_ALIAS alias={alias} starts=1 configured_exit=78",
+                        flush=True,
+                    )
 
     def test_live_camera_init_alias_starts_normally(self):
         """A supported parent alias survives launch and is visible at runtime."""
@@ -204,10 +209,16 @@ class LocalizationLaunchTest(unittest.TestCase):
             config = yaml.safe_load(
                 (self.share / "config" / "sentry.yaml").read_text(encoding="utf-8")
             )
-            config["diesel_localization"]["ros__parameters"]["odom_parent_alias"] = "camera_init"
+            config["diesel_localization"]["ros__parameters"][
+                "odom_parent_alias"
+            ] = "camera_init"
             config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
-            result = self._start_and_read_parameters(str(config_path), "", manifest, directory)
-        self.assertEqual(result["diesel_localization"]["odom_parent_alias"], "camera_init")
+            result = self._start_and_read_parameters(
+                str(config_path), "", manifest, directory
+            )
+        self.assertEqual(
+            result["diesel_localization"]["odom_parent_alias"], "camera_init"
+        )
 
     def test_live_unexpected_exits_use_bounded_backoff(self):
         """实际 Humble 进程异常退出后尝试 2/4/8 s 退避，重用命名空间与参数。"""
@@ -217,11 +228,15 @@ class LocalizationLaunchTest(unittest.TestCase):
         self.assertIn("__ns:=/diesel/issue31", starts[0][1])
         self.assertIn("--params-file", starts[0][1])
         measured = []
-        for (previous, _), (current, command), delay in zip(starts, starts[1:], (2, 4, 8)):
+        for (previous, _), (current, command), delay in zip(
+            starts, starts[1:], (2, 4, 8)
+        ):
             self.assertEqual(command, starts[0][1])
             self.assertGreaterEqual(current - previous, delay - 0.1)
             measured.append(round(current - previous, 3))
-        print(f"ISSUE31_RESTART started={len(starts)} backoff_sec={measured}", flush=True)
+        print(
+            f"ISSUE31_RESTART started={len(starts)} backoff_sec={measured}", flush=True
+        )
 
     def test_live_shutdown_cancels_pending_restart(self):
         """重启排队后关闭 launch，等待中的定时器不得创建新进程。"""
@@ -234,8 +249,7 @@ class LocalizationLaunchTest(unittest.TestCase):
             wrapper = Path(directory) / "crash.launch.py"
             original = str(self.share / "launch/localization.launch.py")
             wrapper.write_text(
-                textwrap.dedent(
-                    f"""\
+                textwrap.dedent(f"""\
                     import json, os, signal, time
                     from launch import LaunchDescription
                     from launch.actions import (
@@ -263,8 +277,7 @@ class LocalizationLaunchTest(unittest.TestCase):
                             actions.append(RegisterEventHandler(OnProcessExit(on_exit=[timer])))
                         actions.append(GroupAction([PushRosNamespace('/diesel/issue31'), include]))
                         return LaunchDescription(actions)
-                    """
-                ),
+                    """),
                 encoding="utf-8",
             )
             output = self._run_real_launch(str(wrapper))
@@ -543,7 +556,10 @@ class LocalizationLaunchTest(unittest.TestCase):
                         config_source=config_source,
                     )
                     actual = self._read_node_parameters(probe, name)
-                    if key == "diesel_localization" and "gicp_k_correspondences" not in expected:
+                    if (
+                        key == "diesel_localization"
+                        and "gicp_k_correspondences" not in expected
+                    ):
                         self.assertEqual(actual["gicp_k_correspondences"], 20, name)
                     for parameter, value in expected.items():
                         self.assertIn(parameter, actual, name)
@@ -661,9 +677,13 @@ class LocalizationLaunchTest(unittest.TestCase):
             config = yaml.safe_load(
                 (self.share / "config" / "sentry.yaml").read_text(encoding="utf-8")
             )
-            config["diesel_localization"]["ros__parameters"]["gicp_k_correspondences"] = 2
+            config["diesel_localization"]["ros__parameters"][
+                "gicp_k_correspondences"
+            ] = 2
             config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
-            result = self._start_and_read_parameters(str(config_path), "", manifest, directory)
+            result = self._start_and_read_parameters(
+                str(config_path), "", manifest, directory
+            )
         self.assertEqual(result["diesel_localization"]["gicp_k_correspondences"], 2)
 
 

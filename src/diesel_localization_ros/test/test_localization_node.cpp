@@ -2588,13 +2588,12 @@ TEST(LocalizationNodeTest, CloudArrivingDuringAlignmentIsNotDropped) {
     const auto stamp = harness.spy().now();
     harness.publish_odom_at(0.0, 0.0, stamp);
     harness.publish_cloud_at(kAlignmentProbePoints, stamp);
-    ASSERT_TRUE(
-        harness.wait_until(
-            [&] {
-                const auto sizes = harness.align_log()->source_sizes();
-                return std::find(sizes.begin(), sizes.end(), kAlignmentProbePoints) != sizes.end();
-            },
-            2000ms))
+    ASSERT_TRUE(harness.wait_until(
+        [&] {
+            const auto sizes = harness.align_log()->source_sizes();
+            return std::find(sizes.begin(), sizes.end(), kAlignmentProbePoints) != sizes.end();
+        },
+        2000ms))
         << "准备中的同戳点云没有进入配准";
     harness.publish_cloud(77);
     clock.trace("special_cloud_sent");
@@ -3413,8 +3412,10 @@ TEST(LocalizationNodeTest, D2ProductionRolesUseActualPostVoxelPointBoundary) {
                          sentry ? 30.0 : 360.0);
         double configured_burst_rate = 0.0;
         double configured_warmup_leaf = 0.0;
-        ASSERT_TRUE(harness.node().get_parameter("align_weak_burst_rate_hz", configured_burst_rate));
-        ASSERT_TRUE(harness.node().get_parameter("map_warmup_voxel_leaf_m", configured_warmup_leaf));
+        ASSERT_TRUE(
+            harness.node().get_parameter("align_weak_burst_rate_hz", configured_burst_rate));
+        ASSERT_TRUE(
+            harness.node().get_parameter("map_warmup_voxel_leaf_m", configured_warmup_leaf));
         EXPECT_EQ(configured_burst_rate > 5.0, sentry);
         EXPECT_EQ(configured_warmup_leaf > 0.0, sentry);
         D2CloudSender sender(harness, true);
@@ -4272,8 +4273,8 @@ TEST(LocalizationNodeTest, Issue31RoundFiveBurstConsumesFreshPairsAndStopsAfterW
         }
         if (previous) {
             EXPECT_GT(trace->cloud_stamp_ns, previous->cloud_stamp_ns);
-            const auto gap = std::chrono::nanoseconds(trace->dispatch_steady_ns -
-                                                       previous->dispatch_steady_ns);
+            const auto gap =
+                std::chrono::nanoseconds(trace->dispatch_steady_ns - previous->dispatch_steady_ns);
             if (trace->burst_dispatch) {
                 EXPECT_GE(gap, 83ms);
             } else {
@@ -4350,38 +4351,23 @@ void round_seven_extrapolation(bool accelerated) {
         Input input;
     };
     const Event common[] = {
-        {4613, 0.000000, -0.000000, Input::Odom},
-        {4712, 0.034195, 0.015402, Input::Odom},
-        {4650, -0.000003, 0.000001, Input::Sufficient},
-        {4812, 0.074900, 0.034872, Input::Odom},
-        {4752, 0.052543, 0.030889, Input::Sufficient},
-        {4911, 0.094095, 0.045664, Input::Odom},
-        {4852, 0.103299, 0.072335, Input::Sufficient},
-        {5017, 0.128635, 0.041877, Input::Odom},
-        {4954, 0.151328, 0.096334, Input::Sufficient},
-        {5116, 0.146255, 0.024267, Input::Odom},
+        {4613, 0.000000, -0.000000, Input::Odom},       {4712, 0.034195, 0.015402, Input::Odom},
+        {4650, -0.000003, 0.000001, Input::Sufficient}, {4812, 0.074900, 0.034872, Input::Odom},
+        {4752, 0.052543, 0.030889, Input::Sufficient},  {4911, 0.094095, 0.045664, Input::Odom},
+        {4852, 0.103299, 0.072335, Input::Sufficient},  {5017, 0.128635, 0.041877, Input::Odom},
+        {4954, 0.151328, 0.096334, Input::Sufficient},  {5116, 0.146255, 0.024267, Input::Odom},
     };
     const Event normal[] = {
-        {5054, 0.201371, 0.109692, Input::Sufficient},
-        {5216, 0.160207, -0.007959, Input::Odom},
-        {5156, 0.255349, 0.129372, Input::Sufficient},
-        {5315, 0.182446, -0.019188, Input::Odom},
-        {5256, 0.304376, 0.175023, Input::Sufficient},
-        {5421, 0.174444, -0.019998, Input::Odom},
-        {5358, 0.345367, 0.200054, Input::Sufficient},
-        {5520, 0.224297, -0.031719, Input::Odom},
-        {5458, 0.377432, 0.212533, Input::Sufficient},
-        {5621, 0.230950, -0.050848, Input::Odom},
-        {5560, 0.416598, 0.237400, Input::Sufficient},
-        {5719, 0.232458, -0.060893, Input::Odom},
-        {5660, 0.445756, 0.250765, Input::Weak},
-        {5824, 0.148616, -0.074938, Input::Odom},
-        {5762, 0.466819, 0.257671, Input::Weak},
-        {5924, 0.000027, -0.031299, Input::Odom},
-        {5862, 0.484633, 0.265210, Input::Sufficient},
-        {6025, -0.226776, 0.011788, Input::Odom},
-        {5964, 0.502127, 0.294171, Input::Weak},
-        {6126, -0.466074, 0.085001, Input::Odom},
+        {5054, 0.201371, 0.109692, Input::Sufficient}, {5216, 0.160207, -0.007959, Input::Odom},
+        {5156, 0.255349, 0.129372, Input::Sufficient}, {5315, 0.182446, -0.019188, Input::Odom},
+        {5256, 0.304376, 0.175023, Input::Sufficient}, {5421, 0.174444, -0.019998, Input::Odom},
+        {5358, 0.345367, 0.200054, Input::Sufficient}, {5520, 0.224297, -0.031719, Input::Odom},
+        {5458, 0.377432, 0.212533, Input::Sufficient}, {5621, 0.230950, -0.050848, Input::Odom},
+        {5560, 0.416598, 0.237400, Input::Sufficient}, {5719, 0.232458, -0.060893, Input::Odom},
+        {5660, 0.445756, 0.250765, Input::Weak},       {5824, 0.148616, -0.074938, Input::Odom},
+        {5762, 0.466819, 0.257671, Input::Weak},       {5924, 0.000027, -0.031299, Input::Odom},
+        {5862, 0.484633, 0.265210, Input::Sufficient}, {6025, -0.226776, 0.011788, Input::Odom},
+        {5964, 0.502127, 0.294171, Input::Weak},       {6126, -0.466074, 0.085001, Input::Odom},
     };
     const Event fast[] = {
         {5054, 0.201371, 0.109692, Input::Sufficient},
@@ -4460,7 +4446,6 @@ TEST(LocalizationNodeTest, Issue31RoundSevenFirstOpposition) {
     ASSERT_NO_FATAL_FAILURE(round_seven_extrapolation(true));
 }
 
-
 TEST(LocalizationNodeTest, Issue31RoundSevenSingleErrorDoesNotBlockFastDelayedTurns) {
     auto aligner = std::make_unique<RegistrationResultAligner>();
     auto* backend = aligner.get();
@@ -4477,7 +4462,8 @@ TEST(LocalizationNodeTest, Issue31RoundSevenSingleErrorDoesNotBlockFastDelayedTu
     };
     const auto scan = [&](int time, Eigen::Vector3d mapped, double yaw) {
         auto result = round_two_scan(mapped);
-        result.transform.linear() = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+        result.transform.linear() =
+            Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
         backend->set_result(result);
         auto scene = round_two_walls();
         for (auto& point : scene) {
@@ -4522,7 +4508,6 @@ TEST(LocalizationNodeTest, Issue31RoundSevenSingleErrorDoesNotBlockFastDelayedTu
     }
 }
 
-
 TEST(LocalizationNodeTest, Issue31RoundSevenDriftClearsOnlyAfterFreshAgreement) {
     auto aligner = std::make_unique<RegistrationResultAligner>();
     auto* backend = aligner.get();
@@ -4564,7 +4549,6 @@ TEST(LocalizationNodeTest, Issue31RoundSevenDriftClearsOnlyAfterFreshAgreement) 
     EXPECT_TRUE(harness.last_state().pose_valid);
     ASSERT_NO_FATAL_FAILURE(replay.wait_tf(4600, -0.16));
 }
-
 
 TEST(LocalizationNodeTest, Issue31RoundSevenSparseScanInterruptsDriftEvidence) {
     class SparseAligner : public RegistrationResultAligner {
@@ -4615,7 +4599,6 @@ TEST(LocalizationNodeTest, Issue31RoundSevenSparseScanInterruptsDriftEvidence) {
     EXPECT_TRUE(harness.diagnostics().odometry_motion_disagrees);
 }
 
-
 TEST(LocalizationNodeTest, Issue31RoundSevenCoarseWallNoiseDoesNotConfirmDrift) {
     auto aligner = std::make_unique<RegistrationResultAligner>();
     auto* backend = aligner.get();
@@ -4656,7 +4639,6 @@ TEST(LocalizationNodeTest, Issue31RoundSevenCoarseWallNoiseDoesNotConfirmDrift) 
     ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
     EXPECT_TRUE(harness.last_state().pose_valid);
 }
-
 
 TEST(LocalizationNodeTest, Issue31ConfidenceOfficial225BeforeConflictConfirmation) {
     auto aligner = std::make_unique<RegistrationResultAligner>();
@@ -4728,16 +4710,14 @@ TEST(LocalizationNodeTest, Issue31ConfidenceOfficial225BeforeConflictConfirmatio
     EXPECT_GT(peak.covariance[7], first.covariance[7]);
     EXPECT_NEAR(peak.covariance[14], kResidual * kResidual, 1e-8);
     EXPECT_DOUBLE_EQ(peak.covariance[1], 0.0);
-    std::printf("CONFIDENCE_R7 early=%.6f first=%.6f peak=%.6f xx=%.8f yy=%.8f\n",
-                early.confidence, first.confidence, peak.confidence, peak.covariance[0],
-                peak.covariance[7]);
+    std::printf("CONFIDENCE_R7 early=%.6f first=%.6f peak=%.6f xx=%.8f yy=%.8f\n", early.confidence,
+                first.confidence, peak.confidence, peak.covariance[0], peak.covariance[7]);
     // A newer publication clock with no new odometry must not invent more travel.
     ASSERT_NO_FATAL_FAILURE(replay.clock(5400));
     ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
     EXPECT_DOUBLE_EQ(harness.last_state().confidence, peak.confidence);
     EXPECT_DOUBLE_EQ(harness.last_state().covariance[0], peak.covariance[0]);
 }
-
 
 TEST(LocalizationNodeTest, Issue31ConfidenceUsesMeasuredDriftOnlyAndClearsOnRecovery) {
     auto aligner = std::make_unique<RegistrationResultAligner>();
@@ -4812,7 +4792,6 @@ TEST(LocalizationNodeTest, Issue31ConfidenceUsesMeasuredDriftOnlyAndClearsOnReco
     EXPECT_DOUBLE_EQ(harness.last_state().confidence, 0.0);
     EXPECT_DOUBLE_EQ(harness.last_state().covariance[7], 1000.0);
 }
-
 
 TEST(LocalizationNodeTest, Issue31ConfidenceSparseInputAndRelocalizationBreakHistory) {
     class MinimumAligner : public RegistrationResultAligner {
@@ -4894,7 +4873,6 @@ TEST(LocalizationNodeTest, Issue31ConfidenceSparseInputAndRelocalizationBreakHis
     EXPECT_DOUBLE_EQ(harness.last_state().covariance[0], baseline.covariance[0]);
 }
 
-
 TEST(LocalizationNodeTest, Issue31RoundSixStrongScansExposeUntrustedOdometryExtrapolation) {
     auto aligner = std::make_unique<RegistrationResultAligner>();
     auto* backend = aligner.get();
@@ -4929,7 +4907,8 @@ TEST(LocalizationNodeTest, Issue31RoundSixStrongScansExposeUntrustedOdometryExtr
     ASSERT_NO_FATAL_FAILURE(replay.clock(3360));
     ASSERT_NO_FATAL_FAILURE(replay.send_odom(3360, -0.10));
     ASSERT_NO_FATAL_FAILURE(replay.observe(LocalizationState::STATE_DEGRADED, true));
-    EXPECT_EQ(harness.last_state().reason, "odometry extrapolation following a conflicting registration");
+    EXPECT_EQ(harness.last_state().reason,
+              "odometry extrapolation following a conflicting registration");
     EXPECT_LT(harness.last_state().confidence, 0.8);
     EXPECT_EQ(harness.diagnostics().odometry_conflict_boundary_ns, 0);
 
@@ -4945,7 +4924,8 @@ TEST(LocalizationNodeTest, Issue31RoundSixStrongScansExposeUntrustedOdometryExtr
     const auto boundary = harness.diagnostics();
     EXPECT_EQ(boundary.odometry_conflict_boundary_ns, replay.stamp(3500).nanoseconds());
     ASSERT_NO_FATAL_FAILURE(replay.observe(LocalizationState::STATE_DEGRADED, false));
-    EXPECT_EQ(harness.last_state().reason, "odometry extrapolation contradicts independent geometry");
+    EXPECT_EQ(harness.last_state().reason,
+              "odometry extrapolation contradicts independent geometry");
     ASSERT_NO_FATAL_FAILURE(replay.observe_after_input());
     EXPECT_EQ(harness.diagnostics().tf_published, boundary.tf_published);
     EXPECT_DOUBLE_EQ(harness.last_state().confidence, 0.0);
@@ -7898,7 +7878,10 @@ TEST(LocalizationNodeTest, C2CloudPairingUsesSteadyTimeoutAtBoundary) {
     const auto inside = harness.diagnostics();
     scenario.cloud(12000);
     ASSERT_TRUE(harness.wait_until(
-        [&] { return harness.diagnostics().last_cloud_measurement_ns == scenario.stamp(12000).nanoseconds(); },
+        [&] {
+            return harness.diagnostics().last_cloud_measurement_ns ==
+                   scenario.stamp(12000).nanoseconds();
+        },
         700ms));
     const auto inside_begin = std::chrono::steady_clock::now();
     std::this_thread::sleep_for(120ms);
@@ -7906,10 +7889,11 @@ TEST(LocalizationNodeTest, C2CloudPairingUsesSteadyTimeoutAtBoundary) {
     ASSERT_TRUE(harness.wait_until(
         [&] { return harness.diagnostics().align_runs == inside.align_runs + 1; }, 700ms));
     const auto inside_done = harness.diagnostics();
-    const auto inside_pair_ns = inside_done.last_odom_processed_steady_ns -
-                                inside_done.last_cloud_arrival_steady_ns;
+    const auto inside_pair_ns =
+        inside_done.last_odom_processed_steady_ns - inside_done.last_cloud_arrival_steady_ns;
     const auto inside_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - inside_begin).count();
+                               std::chrono::steady_clock::now() - inside_begin)
+                               .count();
     EXPECT_GE(inside_pair_ns, 100'000'000);
     EXPECT_LT(inside_pair_ns, 200'000'000)
         << "inside-threshold case must be measured at the node's receive/process timestamps";
@@ -7921,22 +7905,28 @@ TEST(LocalizationNodeTest, C2CloudPairingUsesSteadyTimeoutAtBoundary) {
     const auto outside = harness.diagnostics();
     scenario.cloud(12100);
     ASSERT_TRUE(harness.wait_until(
-        [&] { return harness.diagnostics().last_cloud_measurement_ns == scenario.stamp(12100).nanoseconds(); },
+        [&] {
+            return harness.diagnostics().last_cloud_measurement_ns ==
+                   scenario.stamp(12100).nanoseconds();
+        },
         700ms));
     const auto outside_begin = std::chrono::steady_clock::now();
     std::this_thread::sleep_for(260ms);
     scenario.send_odom(12100, 1.1);
     ASSERT_TRUE(harness.wait_until(
-        [&] { return harness.diagnostics().expired_unpaired_clouds > outside.expired_unpaired_clouds; },
+        [&] {
+            return harness.diagnostics().expired_unpaired_clouds > outside.expired_unpaired_clouds;
+        },
         700ms));
     EXPECT_EQ(harness.diagnostics().align_runs, inside.align_runs + 1);
     const auto outside_done = harness.diagnostics();
-    const auto outside_pair_ns = outside_done.last_odom_processed_steady_ns -
-                                 outside_done.last_cloud_arrival_steady_ns;
+    const auto outside_pair_ns =
+        outside_done.last_odom_processed_steady_ns - outside_done.last_cloud_arrival_steady_ns;
     EXPECT_GE(outside_pair_ns, 200'000'000)
         << "outside-threshold case must cross the default steady-clock deadline";
     const auto outside_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - outside_begin).count();
+                                std::chrono::steady_clock::now() - outside_begin)
+                                .count();
     scenario.cloud(12100);
     ASSERT_TRUE(harness.wait_until(
         [&] { return harness.diagnostics().align_runs == inside.align_runs + 2; }, 700ms));
@@ -7945,8 +7935,7 @@ TEST(LocalizationNodeTest, C2CloudPairingUsesSteadyTimeoutAtBoundary) {
                 "inside_wall_ms=%lld outside_wall_ms=%lld expired=%" PRIu64 "\n",
                 harness.node().now().nanoseconds(), static_cast<double>(inside_pair_ns) / 1e6,
                 static_cast<double>(outside_pair_ns) / 1e6, static_cast<long long>(inside_ms),
-                static_cast<long long>(outside_ms),
-                harness.diagnostics().expired_unpaired_clouds);
+                static_cast<long long>(outside_ms), harness.diagnostics().expired_unpaired_clouds);
 }
 
 TEST(LocalizationNodeTest, C3AutoDoesNotAcceptExternalBeforeLatestLidarCorrection) {

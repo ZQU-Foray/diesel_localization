@@ -587,9 +587,8 @@ class LocalizationNode : public rclcpp::Node {
         }
     };
     PlanarTrust planar_trust_;
-    void update_drift_locked(const Eigen::Isometry3d& registered,
-                             const Eigen::Isometry3d& odometry, std::int64_t stamp_ns,
-                             double noise_m, bool qualified);
+    void update_drift_locked(const Eigen::Isometry3d& registered, const Eigen::Isometry3d& odometry,
+                             std::int64_t stamp_ns, double noise_m, bool qualified);
     struct SpatialVerification {
         std::array<std::uint64_t, 5> generation;
         std::int64_t stamp_ns{0};
@@ -615,9 +614,9 @@ class LocalizationNode : public rclcpp::Node {
     diesel::localization::PoseMotion net_weak_motion_locked() const;
     bool weak_motion_exhausted_locked() const;
     void assess_planar_odometry_agreement_locked(const Eigen::Isometry3d& registered,
-                                                const Eigen::Isometry3d& odometry,
-                                                std::int64_t stamp_ns, bool qualified,
-                                                double residual_noise_m);
+                                                 const Eigen::Isometry3d& odometry,
+                                                 std::int64_t stamp_ns, bool qualified,
+                                                 double residual_noise_m);
     void check_conflicted_extrapolation_locked(const Eigen::Isometry3d& odometry,
                                                std::int64_t stamp_ns);
     double conflicted_extrapolation_locked(const Eigen::Isometry3d& odometry) const;

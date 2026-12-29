@@ -79,9 +79,17 @@ def _run(script: str) -> int:
 
 def _git_environment() -> dict[str, str]:
     """Do not inherit an index, worktree or configuration from the caller."""
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_") and k != "LOCALIZATION_GUARD_TOKEN"}
-    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
-               GIT_OPTIONAL_LOCKS="0", PYTHONDONTWRITEBYTECODE="1")
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith("GIT_") and k != "LOCALIZATION_GUARD_TOKEN"
+    }
+    env.update(
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_OPTIONAL_LOCKS="0",
+        PYTHONDONTWRITEBYTECODE="1",
+    )
     return env
 
 
@@ -108,22 +116,32 @@ def _sandbox():
         name = os.fsdecode(raw_name)
         rel = pathlib.Path(name)
         source = ROOT / rel
-        if (mode not in (b"100644", b"100755") or stage != b"0"
-                or rel.is_absolute() or ".." in rel.parts
-                or any(part.lower() == ".git" for part in rel.parts)
-                or not source.resolve().is_relative_to(ROOT)
-                or source.resolve() != source
-                or source.is_symlink()):
+        if (
+            mode not in (b"100644", b"100755")
+            or stage != b"0"
+            or rel.is_absolute()
+            or ".." in rel.parts
+            or any(part.lower() == ".git" for part in rel.parts)
+            or not source.resolve().is_relative_to(ROOT)
+            or source.resolve() != source
+            or source.is_symlink()
+        ):
             raise RuntimeError(f"Unsafe or unsupported tracked path: {name}")
         entries.append((mode, rel, source))
     with tempfile.TemporaryDirectory(prefix="localization guards ") as directory:
         root = pathlib.Path(directory).resolve()
-        if root == ROOT or (root.is_relative_to(ROOT) and not root.is_relative_to(ROOT / "build")):
-            raise RuntimeError("Guard sandbox must be outside the source tree or under build")
+        if root == ROOT or (
+            root.is_relative_to(ROOT) and not root.is_relative_to(ROOT / "build")
+        ):
+            raise RuntimeError(
+                "Guard sandbox must be outside the source tree or under build"
+            )
+
         def git(*args, data=None):
             return subprocess.check_output(
                 ["git", *args], cwd=root, env=env, input=data
             )
+
         git("init", "--quiet", "--template=")
         empty = git("hash-object", "-w", "--stdin", data=b"").strip()
         index = bytearray()
@@ -134,7 +152,9 @@ def _sandbox():
                     raise RuntimeError(f"Not a regular file: {rel}")
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes(source.read_bytes())
-            index.extend(mode + b" " + empty + b"\t" + os.fsencode(rel.as_posix()) + b"\0")
+            index.extend(
+                mode + b" " + empty + b"\t" + os.fsencode(rel.as_posix()) + b"\0"
+            )
         git("update-index", "-z", "--index-info", data=bytes(index))
         token = secrets.token_hex(32)
         (root / ".git" / "guard-sandbox").write_text(
@@ -147,7 +167,11 @@ def _sandbox():
 def _authorize(root, env):
     marker = root / ".git" / "guard-sandbox"
     token = env.get("LOCALIZATION_GUARD_TOKEN", "")
-    if not root.name.startswith("localization guards ") or not token or not marker.is_file():
+    if (
+        not root.name.startswith("localization guards ")
+        or not token
+        or not marker.is_file()
+    ):
         raise RuntimeError("Missing guard sandbox capability")
     if marker.read_text(encoding="utf-8") != str(root) + "\n" + token:
         raise RuntimeError("Guard sandbox capability does not match its root")
@@ -313,82 +337,158 @@ def test_guards_recovers_from_killed_run() -> None:
         with tempfile.TemporaryDirectory(prefix="guard old anchors ") as temporary:
             fake = pathlib.Path(temporary) / ".guard-recovery"
             fake.mkdir()
-            anchor = fake / (hashlib.sha256(str(probe).encode("utf-8")).hexdigest()[:16] + ".anchor")
+            anchor = fake / (
+                hashlib.sha256(str(probe).encode("utf-8")).hexdigest()[:16] + ".anchor"
+            )
             anchor.write_bytes(b"old anchor")
             env.update(TEMP=temporary, TMP=temporary, TMPDIR=temporary)
-            command = [sys.executable, "-B", str(root / "scripts/ci/test_guards.py"),
-                       "--sandbox-inspect"]
+            command = [
+                sys.executable,
+                "-B",
+                str(root / "scripts/ci/test_guards.py"),
+                "--sandbox-inspect",
+            ]
             wrong = dict(env, LOCALIZATION_GUARD_TOKEN="wrong")
             denied = subprocess.run(
-                [sys.executable, "-B", str(root / "scripts/ci/test_guards.py"), "--isolated-child"],
-                cwd=root, env=wrong, capture_output=True, check=False,
+                [
+                    sys.executable,
+                    "-B",
+                    str(root / "scripts/ci/test_guards.py"),
+                    "--isolated-child",
+                ],
+                cwd=root,
+                env=wrong,
+                capture_output=True,
+                check=False,
             )
             assert denied.returncode != 0 and probe.read_bytes() == original
             script = str(root / "scripts/ci/test_guards.py")
             child = subprocess.run(
                 [sys.executable, "-B", script, "--interruption-probe"],
-                cwd=root, env=env, check=False,
+                cwd=root,
+                env=env,
+                check=False,
             )
             assert child.returncode == 9
             interrupted = original + b"\n<!-- interrupted injection -->\n"
             assert probe.read_bytes() == interrupted
             subprocess.run(
-                [sys.executable, "-B", script, "--isolated-test",
-                 "test_params_catches_readme_default_drift"],
-                cwd=root, env=env, check=True,
+                [
+                    sys.executable,
+                    "-B",
+                    script,
+                    "--isolated-test",
+                    "test_params_catches_readme_default_drift",
+                ],
+                cwd=root,
+                env=env,
+                check=True,
             )
-            assert probe.read_bytes() == interrupted and anchor.read_bytes() == b"old anchor"
+            assert (
+                probe.read_bytes() == interrupted
+                and anchor.read_bytes() == b"old anchor"
+            )
             probe.write_bytes(original)
             subprocess.run(command, cwd=root, env=env, check=True)
             assert probe.read_bytes() == original and node.read_bytes() == original_node
-            assert index.read_bytes() == original_index and anchor.read_bytes() == b"old anchor"
-            env.update(TEMP=tempfile.gettempdir(), TMP=tempfile.gettempdir(),
-                       TMPDIR=tempfile.gettempdir())
-            command = [sys.executable, "-B", str(root / "scripts/ci/test_guards.py"),
-                       "--sandbox-inspect"]
+            assert (
+                index.read_bytes() == original_index
+                and anchor.read_bytes() == b"old anchor"
+            )
+            env.update(
+                TEMP=tempfile.gettempdir(),
+                TMP=tempfile.gettempdir(),
+                TMPDIR=tempfile.gettempdir(),
+            )
+            command = [
+                sys.executable,
+                "-B",
+                str(root / "scripts/ci/test_guards.py"),
+                "--sandbox-inspect",
+            ]
         # An explicit alternate index must affect only the source listing.
         alternate = root / ".git" / "alternate-index"
         alternate.write_bytes(index.read_bytes())
         extra = root / "alternate-index-probe.txt"
         extra.write_bytes(b"alternate index content")
         alternate_env = dict(env, GIT_INDEX_FILE=str(alternate))
-        subprocess.run(["git", "add", "--", extra.name], cwd=root,
-                       env=alternate_env, check=True)
+        subprocess.run(
+            ["git", "add", "--", extra.name], cwd=root, env=alternate_env, check=True
+        )
         code = "import importlib.util\ns = importlib.util.spec_from_file_location('guard', 'scripts/ci/test_guards.py')\nm = importlib.util.module_from_spec(s)\ns.loader.exec_module(m)\nwith m._sandbox() as (p, e):\n    assert (p / 'alternate-index-probe.txt').read_bytes() == b'alternate index content'\n    assert 'GIT_INDEX_FILE' not in e\n"
-        subprocess.run([sys.executable, "-B", "-c", code], cwd=root,
-                       env=alternate_env, check=True)
+        subprocess.run(
+            [sys.executable, "-B", "-c", code], cwd=root, env=alternate_env, check=True
+        )
         assert index.read_bytes() == original_index
         # Reject tracked symlink modes before copying any content.
-        blob = subprocess.check_output(["git", "hash-object", "--stdin"], cwd=root,
-                                       env=env, input=b"").strip().decode()
-        subprocess.run(["git", "update-index", "--cacheinfo", f"120000,{blob},README.md"],
-                       cwd=root, env=env, check=True)
-        assert subprocess.run(command, cwd=root, env=env, capture_output=True,
-                              check=False).returncode != 0
+        blob = (
+            subprocess.check_output(
+                ["git", "hash-object", "--stdin"], cwd=root, env=env, input=b""
+            )
+            .strip()
+            .decode()
+        )
+        subprocess.run(
+            ["git", "update-index", "--cacheinfo", f"120000,{blob},README.md"],
+            cwd=root,
+            env=env,
+            check=True,
+        )
+        assert (
+            subprocess.run(
+                command, cwd=root, env=env, capture_output=True, check=False
+            ).returncode
+            != 0
+        )
         # Also reject filesystem links whose index mode claims a regular file.
-        subprocess.run(["git", "update-index", "--cacheinfo", f"100644,{blob},README.md"],
-                       cwd=root, env=env, check=True)
+        subprocess.run(
+            ["git", "update-index", "--cacheinfo", f"100644,{blob},README.md"],
+            cwd=root,
+            env=env,
+            check=True,
+        )
         probe.unlink()
         try:
             probe.symlink_to(root / ".git" / "guard-sandbox")
         except OSError:
             probe.write_bytes(original)  # Windows may lack symlink privileges.
         else:
-            assert subprocess.run(command, cwd=root, env=env, capture_output=True,
-                                  check=False).returncode != 0
+            assert (
+                subprocess.run(
+                    command, cwd=root, env=env, capture_output=True, check=False
+                ).returncode
+                != 0
+            )
             probe.unlink()
             probe.write_bytes(original)
         if os.name == "nt":
             junction = root / "junction-probe"
-            result = subprocess.run(["cmd", "/c", "mklink", "/J", str(junction),
-                                     str(root / ".git")], cwd=root, capture_output=True)
+            result = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junction), str(root / ".git")],
+                cwd=root,
+                capture_output=True,
+                check=False,
+            )
             if result.returncode == 0:
                 try:
-                    subprocess.run(["git", "update-index", "--add", "--cacheinfo",
-                                    f"100644,{blob},junction-probe/guard-sandbox"],
-                                   cwd=root, env=env, check=True)
-                    assert subprocess.run(command, cwd=root, env=env, capture_output=True,
-                                          check=False).returncode != 0
+                    subprocess.run(
+                        [
+                            "git",
+                            "update-index",
+                            "--add",
+                            "--cacheinfo",
+                            f"100644,{blob},junction-probe/guard-sandbox",
+                        ],
+                        cwd=root,
+                        env=env,
+                        check=True,
+                    )
+                    assert (
+                        subprocess.run(
+                            command, cwd=root, env=env, capture_output=True, check=False
+                        ).returncode
+                        != 0
+                    )
                 finally:
                     os.rmdir(junction)
 
@@ -697,7 +797,9 @@ if __name__ != "__main__" and "pytest" in sys.modules:
                 globals()["_AUTHORIZED_ROOT"] = _authorize(sandbox, environment)
                 old_root = ROOT
                 for name, value in original_globals.items():
-                    if isinstance(value, pathlib.Path) and value.is_relative_to(old_root):
+                    if isinstance(value, pathlib.Path) and value.is_relative_to(
+                        old_root
+                    ):
                         globals()[name] = sandbox / value.relative_to(old_root)
                 os.chdir(sandbox)
                 for module_name in ("check_params", "check_test_config"):
@@ -724,7 +826,10 @@ if __name__ != "__main__" and "pytest" in sys.modules:
                 else:
                     sys.modules["check_test_config"] = original_config
                 for name, value in original_globals.items():
-                    if isinstance(value, pathlib.Path) or name in ("check_test_config", "_AUTHORIZED_ROOT"):
+                    if isinstance(value, pathlib.Path) or name in (
+                        "check_test_config",
+                        "_AUTHORIZED_ROOT",
+                    ):
                         globals()[name] = value
 
 
@@ -748,7 +853,14 @@ if __name__ == "__main__":
         sys.exit(_main())
     with _sandbox() as (sandbox, environment):
         result = subprocess.run(
-            [sys.executable, "-B", str(sandbox / "scripts/ci/test_guards.py"), "--isolated-child"],
-            cwd=sandbox, env=environment, check=False,
+            [
+                sys.executable,
+                "-B",
+                str(sandbox / "scripts/ci/test_guards.py"),
+                "--isolated-child",
+            ],
+            cwd=sandbox,
+            env=environment,
+            check=False,
         )
     sys.exit(result.returncode)
